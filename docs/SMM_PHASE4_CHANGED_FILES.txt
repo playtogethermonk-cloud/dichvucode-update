@@ -1,0 +1,23 @@
+# New files this iteration
+.env.example
+src/lib/smm/agency-api.ts
+src/lib/smm/order-plan.ts
+src/models/smm-api-credential.model.ts
+src/models/smm-api-usage.model.ts
+src/services/smm/api-credential.service.ts
+src/services/smm/agency-read.service.ts
+src/services/smm/order-plan.service.ts
+src/app/api/v2/route.ts
+src/app/smm/api/page.tsx
+src/app/smm/plan/page.tsx
+tests/smm-agency-api.test.mjs
+tests/smm-order-plan.test.mjs
+docs/SMM_API_V2_READONLY.md
+docs/SMM_IMPLEMENTATION_PHASE4_PROGRESS.md
+docs/SMM_PHASE4_CHANGED_FILES.txt
+
+# Existing files edited this iteration
+src/services/smm/catalog.service.ts
+src/trpc/routers/smm.router.ts
+src/app/smm/page.tsx
+scripts/smm-db-preflight.ts

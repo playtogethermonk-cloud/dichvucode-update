@@ -1,0 +1,138 @@
+name: VNHOST - dependency security audit and noncommitting lockfile remediation candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - 'server.ts'
+      - 'src/services/passkey.service.ts'
+      - '.github/workflows/vnhost-dependency-audit.yml'
+permissions:
+  contents: read
+jobs:
+  audit-and-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: 'true'
+      NODE_ENV: development
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Reject accidental secrets from the repository
+        run: node scripts/repo-upload-preflight.mjs
+      - name: Verify and install current package lock
+        run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
+      - name: Audit all and production dependencies without masking reports
+        shell: bash
+        run: |
+          mkdir -p audit-reports
+          cp package-lock.json audit-reports/original-package-lock.json
+          npm audit --json > audit-reports/before-all.json || true
+          npm audit --omit=dev --json > audit-reports/before-production.json || true
+          node - <<'JS'
+          const fs=require('fs');
+          for (const filename of ['before-all.json','before-production.json']) {
+            const report=JSON.parse(fs.readFileSync('audit-reports/'+filename,'utf8'));
+            console.log(filename, JSON.stringify({vulnerabilities:report.metadata?.vulnerabilities,
+              vulnerablePackages:Object.keys(report.vulnerabilities||{})}));
+          }
+          JS
+      - name: Prepare NONCOMMITTING npm audit fix candidate (never --force)
+        shell: bash
+        run: |
+          npm audit fix --package-lock-only --ignore-scripts --no-fund > audit-reports/candidate-command.log 2>&1 || true
+          cp package-lock.json audit-reports/candidate-package-lock.json
+          npm audit --json > audit-reports/after-all.json || true
+          npm audit --omit=dev --json > audit-reports/after-production.json || true
+      - name: Upload dependency reports and optional lockfile candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnhost-dependency-audit-candidate
+          path: audit-reports/
+          if-no-files-found: error
+          retention-days: 14
+
+  security-upgrade-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+      NODE_OPTIONS: '--max-old-space-size=4096'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Source preflight
+        run: node scripts/repo-upload-preflight.mjs
+      - name: Build zero-known-production-vulnerability candidate (no commit)
+        shell: bash
+        run: |
+          # shadcn is a development-only scaffolding CLI; never ship it in production.
+          npm pkg delete dependencies.shadcn
+          npm pkg set 'devDependencies.shadcn=^4.7.0'
+          npm install next@16.4.6 eslint-config-next@16.4.6 nodemailer@10.6.1 @simplewebauthn/server@13.3.3 --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Reinstall exactly the candidate lockfile
+        run: npm ci --include=dev --no-audit --no-fund
+      - name: Audit candidate runtime dependencies
+        shell: bash
+        run: |
+          mkdir -p security-upgrade
+          npm audit --omit=dev --json > security-upgrade/production-audit.json || true
+          npm audit --json > security-upgrade/all-audit.json || true
+          node - <<'JS'
+          const fs = require('fs');
+          const report=JSON.parse(fs.readFileSync('security-upgrade/production-audit.json','utf8'));
+          console.log('candidate production vulnerabilities:',JSON.stringify(report.metadata?.vulnerabilities));
+          JS
+      - name: Test full P44 application compatibility with candidate upgrades
+        shell: bash
+        run: |
+          set +e
+          mkdir -p security-upgrade
+          npm run test:smm:offline > security-upgrade/smm.log 2>&1
+          a=$?
+          npm run test:marketplace > security-upgrade/marketplace.log 2>&1
+          b=$?
+          npx next typegen > security-upgrade/typegen.log 2>&1
+          c=$?
+          npm run typecheck > security-upgrade/typecheck.log 2>&1
+          d=$?
+          npm run lint > security-upgrade/lint.log 2>&1
+          e=$?
+          NODE_ENV=production npm run build > security-upgrade/build.log 2>&1
+          f=$?
+          printf 'smm=%s marketplace=%s typegen=%s typecheck=%s lint=%s build=%s\n' "$a" "$b" "$c" "$d" "$e" "$f" | tee security-upgrade/status.txt
+          tail -n 50 security-upgrade/typecheck.log
+          tail -n 50 security-upgrade/build.log
+          if [ "$a" -ne 0 ] || [ "$b" -ne 0 ] || [ "$c" -ne 0 ] || [ "$d" -ne 0 ] || [ "$e" -ne 0 ] || [ "$f" -ne 0 ]; then exit 1; fi
+      - name: Security gate - zero known production dependency vulnerabilities
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const report=JSON.parse(fs.readFileSync('security-upgrade/production-audit.json','utf8'));
+          const counts=report.metadata?.vulnerabilities;
+          if (!counts || counts.total!==0) {
+            console.error('Production dependency release gate FAILED:',JSON.stringify(counts));
+            process.exitCode=1;
+          } else console.log('Production dependency release gate PASS:',JSON.stringify(counts));
+          JS
+      - name: Upload candidate package manifest, lockfile, audit and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnhost-next-nodemailer-security-upgrade-candidate
+          path: |
+            package.json
+            package-lock.json
+            security-upgrade/
+          if-no-files-found: warn
+          retention-days: 14

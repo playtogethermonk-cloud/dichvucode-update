@@ -1,0 +1,719 @@
+diff --git a/.env.example b/.env.example
+--- a/.env.example
++++ b/.env.example
+@@ -110,3 +110,7 @@
+ # Do not set these on production or in an archived source bundle.
+ SMM_P26_RACE_ACK=
+ SMM_P26_ROLLBACK_PROBE_ACK=
++
++# P28: synthetic cancel/refill QA ONLY. Never sends NCC, never changes wallet/order.
++SMM_AFTERCARE_QA_ENABLED=false
++SMM_P28_AFTERCARE_ACK=false
+
+diff --git a/SMM_P28_RELEASE_NOTES.md b/SMM_P28_RELEASE_NOTES.md
+new file mode 100644
+--- /dev/null
++++ b/SMM_P28_RELEASE_NOTES.md
+@@ -0,0 +1,11 @@
++# VNHOST V4.5.4 + SMMPANEL2 — P28 SAFE SOURCE
++
++- Phát triển trên bản P27 đã kiểm tra; không chỉnh sửa archive VNHOST/SMMPANEL2 gốc.
++- C07: mô phỏng CANCEL/REFILL QA với intent một lần, parser ACK bảo thủ và không có khả năng gọi NCC thật.
++- Tình huống ACK `ACCEPTED` không phải NCC hoàn tất hủy, không sửa trạng thái đơn hoặc phát sinh hoàn tiền.
++- Test: 195 SMM / 175 Marketplace, static smoke và 1.124 TS/TSX parse, 0 lỗi; `tsc` module thuần PASS.
++- MongoDB staging, provider sandbox, full typecheck/build: chưa đạt/chưa chạy vì thiếu môi trường/dependencies.
++- Tiến độ: 29/29 chức năng có mã một phần, 0/29 nghiệm thu đầy đủ, 29 mục còn cần hoàn thiện/kiểm chứng.
++- `.env` vận hành, secret, file khóa và SQL nguồn không được đưa vào ZIP. Tất cả flags thay đổi dữ liệu đều mặc định khóa.
++
++Chi tiết: `docs/SMM_IMPLEMENTATION_PHASE28_PROGRESS.md` và `docs/SMM_P28_STATUS_29.md`.
+
+diff --git a/docs/SMM_IMPLEMENTATION_PHASE28_PROGRESS.md b/docs/SMM_IMPLEMENTATION_PHASE28_PROGRESS.md
+new file mode 100644
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE28_PROGRESS.md
+@@ -0,0 +1,56 @@
++# VNHOST V4.5.4 + SMM P28 — Aftercare CANCEL/REFILL QA (không gọi NCC)
++
++**Ngày:** 2026-11-22. **Nguồn nền:** `VNHOST_V454_SMM_P27_ONESHOT_WORKER_LATEST_SAFE_SOURCE.zip`.
++
++## Phạm vi thực tế
++
++C07 (hủy/Refill): tạo **bộ mô phỏng hậu mãi staging** tách biệt hoàn toàn với yêu cầu live `SmmAftercareRequest` hiện có. Chỉ tạo aftercare QA khi đơn QA đã được mô phỏng NCC chấp nhận và đã CAPTURE tiền, dịch vụ hỗ trợ đúng loại yêu cầu, không có upstream ID thật, sổ gửi đơn QA được xác minh.
++
++| Tệp | Thay đổi |
++|---|---|
++| `src/lib/smm/aftercare-protocol.ts` | Luật điều kiện QA, phân loại phản hồi cancel/refill theo allowlist; lỗi, timeout, dữ liệu không rõ → `UNKNOWN`, không retry; `ACCEPTED` chỉ là xác nhận đã nhận yêu cầu. |
++| `src/models/smm-aftercare-qa-attempt.model.ts` | Sổ riêng `smm_aftercare_qa_attempts`, unique `(orderId, kind)` và `attemptToken`; `supplierRequestSent=false` bất biến; trạng thái `PREPARED/ACCEPTED/REJECTED_BEFORE_SEND/UNKNOWN`. |
++| `src/services/smm/aftercare-qa.service.ts` | Xác minh replica set staging và unique indexes, transaction tạo ý định một lần, đối chiếu CAPTURE, CAS một chiều cho kết quả tổng hợp. Không sửa SmmOrder/ví/LogBalance. |
++| `scripts/smm-p28-aftercare-smoke.ts` | Kịch bản 10 trường hợp: 2 loại CANCEL/REFILL × 5 phản hồi giả lập, kiểm thử chống lặp, quyết định mâu thuẫn, snapshot sổ ví và đơn không thay đổi; có check flag, acknowledgement và DB staging. |
++| `tests/smm-p28-aftercare-qa.test.mjs` | 9 ca mới: gate, eligibility, response parser, UNKNOWN, idempotency, unique indexes và giới hạn không gọi NCC/không tạo route public. |
++| `.env.example`, `package.json` | Hai cờ mặc định off, thêm `smm:smoke:aftercare:staging`. |
++
++**Không phải thực thi NCC:** `provider-client.ts` vẫn từ chối `add/cancel/refill`; không có outbound HTTP, tRPC/API/cron cho QA. Luồng yêu cầu live hiện vẫn chỉ *duyệt nội bộ* và không gọi NCC. Đơn QA mô phỏng `ACCEPTED` không bị đổi thành CANCELED; tuyệt đối **không hoàn tiền** vì ACK cancel/refill, kể cả khi nhận `{cancel:1}` hoặc `{refill:123}`. Trường hợp `UNKNOWN` giữ vĩnh viễn để rà soát, không thử lại tự động. `REJECTED_BEFORE_SEND` chỉ được tạo từ kịch bản mô phỏng **không gửi**.
++
++## Kiểm thử đã thực hiện
++
++| Phép thử | Kết quả |
++|---|---|
++| `node --experimental-strip-types --import ./scripts/smm-test-register.mjs --test tests/smm-*.test.mjs` | **195/195 PASS** (P27 186 + P28 9) |
++| `node --test tests/marketplace-*.test.mjs` | **175/175 PASS** |
++| `node scripts/marketplace-static-smoke.cjs` | PASS |
++| `node scripts/marketplace-parse-check.cjs` | **1.124 TS/TSX, 0 parse errors** |
++| `tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --skipLibCheck src/lib/smm/aftercare-protocol.ts` | PASS |
++| MongoDB staging replica set + `smm:smoke:aftercare:staging` | **CHƯA CHẠY**, không có DB staging và `node_modules` |
++| Typecheck / build toàn dự án | **CHƯA ĐẠT**, dependencies không được cài trong môi trường hiện tại |
++| API NCC sandbox / live | **CHƯA CHẠY**. Không có kết nối/ủy quyền NCC staging. |
++
++## Cách chạy staging (có ghi QA, không phát sinh NCC)
++
++Chỉ trên database replica set thử nghiệm tách biệt, fixture người dùng chứa **tiền thử nghiệm**, dịch vụ SMM mock có `canCancel=true` và `canRefill=true`, provider mock, unique indexes tài chính và dispatch tồn tại. Script sau khi qua chốt staging mới tạo **hai unique index** trong `smm_aftercare_qa_attempts` (không xóa/chỉnh sửa index khác), rồi ghi 10 bộ đơn/intent QA. Không chạy trên dữ liệu khách thật hoặc database production. Lệnh sẽ thoát **trước khi kết nối database** nếu không cung cấp `--execute` và acknowledgement.
++
++```bash
++export NODE_ENV=development
++export SMM_MODE=mock
++export SMM_CHECKOUT_ENABLED=false
++export SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_AFTERCARE_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_P28_AFTERCARE_ACK=STAGING_P28_AFTERCARE_WRITES_ARE_OK
++export SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging
++# MONGODB_URI lấy từ secret manager của staging; không commit hoặc đưa vào ZIP.
++npm run smm:smoke:aftercare:staging -- --execute USER_ID SERVICE_ID
++```
++
++Cờ trong `.env.example` mặc định `false`. Không có test MongoDB thật được thực thi trong phiên lập trình này; các mệnh đề chống race/rollback ở tầng DB cần xác minh sau khi dựng staging. Kịch bản giữ lại bằng chứng để vận hành tự kiểm toán.
++
++## Trạng thái 29 chức năng và phần tiếp theo
++
++- **29/29** có mã nền hoặc triển khai một phần; **0/29** đã nghiệm thu chức năng đầy đủ; **29/29** còn phải hoàn thiện/nghiệm thu; không có mục nào chưa bắt đầu.
++- P28 làm cứng C07 nhưng chưa hoàn thành giao tiếp `cancel/refill/refill_status` thật, nhận kết quả NCC, chính sách refund của NCC, quản lý vòng đời refill và kiểm thử staging.
++- Để tiến tới nghiệm thu, cần `npm ci`, typecheck/build đầy đủ, database replica set staging với dữ liệu QA tách biệt, test chống race thực tế, NCC sandbox chính thức, kiểm thử an ninh/chống gửi trùng và thủ tục vận hành. **Không bật checkout/gửi NCC live trước khi tất cả đường tiền được chứng minh an toàn.**
+
+diff --git a/docs/SMM_P28_STATUS_29.md b/docs/SMM_P28_STATUS_29.md
+new file mode 100644
+--- /dev/null
++++ b/docs/SMM_P28_STATUS_29.md
+@@ -0,0 +1,98 @@
++# Bảng kiểm 29 chức năng SMMPANEL2 → VNHOST V4.5.4 (P28 · aftercare QA)
++
++**Ngày:** 2026-11-22. Chỉ đánh dấu “hoàn thành” khi nghiệp vụ chạy đủ và đã nghiệm thu kiểm thử tích hợp, không chỉ khi file mã nguồn xuất hiện.
++
++## P28 — 29/29 đã có mã một phần, 0/29 được nghiệm thu đầy đủ
++
++**C07 (hủy đơn và Refill):** Đã bổ sung QA `smm_aftercare_qa_attempts` duy nhất cho mỗi (đơn, loại yêu cầu), bộ kiểm tra phản hồi `cancel/refill` và kịch bản giả lập trên replica set staging. ACK NCC chỉ nghĩa là **đã nhận yêu cầu**, không làm thay đổi đơn, hoàn tiền hay tự gọi NCC. `UNKNOWN` không tự gửi lại. Bộ test 195/195 SMM và 175/175 Marketplace đạt; **chưa chạy MongoDB staging hoặc NCC thật**. Xem `docs/SMM_IMPLEMENTATION_PHASE28_PROGRESS.md`.
++
++**Số lượng P28:** 29/29 có mã nền, **0/29 đã nghiệm thu toàn phần**, **29 mục còn phải hoàn thiện/nghiệm thu**, 0 mục chưa bắt đầu. Không được suy diễn P28 là đã có cancel/refill production.
++
++## P27 — 29/29 có mã một phần, 0/29 nghiệm thu toàn phần
++
++**C05/C06:** Bổ sung trạng thái worker QA `PENDING→CLAIMED→DONE/REVIEW_REQUIRED`, claim nguyên tử theo `workerClaimToken`, đối chiếu khoản giữ trước khi nhận xử lý, cách ly claim treo sau 10 phút thành `UNKNOWN_UPSTREAM` mà không tự gửi lại hoặc tự quyết toán. Worker chỉ xử lý phản hồi **NCC giả lập**, không có HTTP/cron/route gửi NCC. Trạng thái QA `UNKNOWN` phải được hai admin duyệt trước khi quyết toán. Bộ kiểm thử SMM 186/186 và Marketplace 175/175 đạt; **staging MongoDB vẫn chưa chạy**, typecheck/build toàn dự án chưa thành công vì thiếu dependencies. Xem `docs/SMM_IMPLEMENTATION_PHASE27_PROGRESS.md`.
++
++**Tổng sau P27:** 29 chức năng có mã nền/một phần; **0 đã nghiệm thu đầy đủ**; **29 còn phải hoàn thiện/nghiệm thu**; 0 chưa bắt đầu lập trình. Mốc P27 không biến một chức năng một phần thành hoàn thành production.
++
++## P26 — Chưa thay đổi số lượng hoàn thành
++
++**C05/C06:** Đã bổ sung mã kiểm thử cạnh tranh giữ tiền, idempotency key và phê duyệt UNKNOWN đồng thời, cùng failpoint chủ động abort sau ba ghi dữ liệu trong MongoDB transaction. Kịch bản có thể chạy với replica set staging riêng qua `smm:smoke:race:staging`, nhưng **chưa chạy DB thật**. Bộ test logic/tĩnh mới đạt; NCC production vẫn khóa.
++
++**Trạng thái hiện tại:** 29/29 đã có mã một phần, **0/29 nghiệm thu đầy đủ**, 29/29 còn phải hoàn thiện hoặc nghiệm thu.
++
++| Phân loại | Số mục | Ý nghĩa |
++|---|---:|---|
++| **Đã có mã nền / triển khai một phần** | **29/29** | Toàn bộ 29 mục có dấu vết triển khai trong mã; không có nghĩa là đã chạy production |
++| **Chưa bắt đầu lập trình** | **0/29** | Toàn bộ 29 mục có mã nền từ P21 |
++| **Đã nghiệm thu đầy đủ** | **0/29** | Thiếu typecheck/build toàn dự án, kiểm thử MongoDB/NCC và nghiệm thu bảo mật |
++| **Còn phải hoàn thiện/nghiệm thu** | **29/29** | Chức năng một phần vẫn cần kiểm thử và hoàn thiện nghiệp vụ |
++
++## Bổ sung P25 (không thay đổi số mục nghiệm thu)
++
++**C05/C06**: Thêm smoke test tích hợp có thể chạy trên replica set staging thật: giữ tiền → `UNKNOWN_UPSTREAM` tổng hợp → Admin A đề xuất → Admin B duyệt chính xác bằng chứng → quyết toán nguyên tử → kiểm toán sổ. Bài test chặn tự duyệt, đổi quyết định và lặp phê duyệt. **Chưa thực thi được trên MongoDB staging**; không có lời gọi NCC thật; `checkout` production vẫn tắt.
++
++**Đếm toàn bộ tại P25:** 29/29 có mã một phần, **0/29 nghiệm thu đầy đủ**, 29/29 còn cần hoàn thiện/nghiệm thu.
++
++**Bốn đợt 11 mục đã bắt đầu đủ:** P18 (C10, A09, X03), P19 (X04, A12, A10), P20 (X05, X06, X07), P21 (A11, X08).
++
++## Thay đổi P24 (không thay đổi số mục đã nghiệm thu)
++
++**C05/C06:** Thêm bộ phân loại kết quả `add` của SMMv2: chỉ phản hồi có `order` hợp lệ, không có `error` mới được hiểu là `ACCEPTED`; mọi timeout, lỗi mạng, phản hồi không rõ hoặc `{error}` đều thành `UNKNOWN` và **không bao giờ tự retry**.
++
++Thêm service QA nối phản hồi **giả lập** tới sổ dispatch một lần và lệnh smoke staging `smm:smoke:staging` (bật đặc biệt, yêu cầu MongoDB replica set và test user/service riêng). Smoke kiểm tra idempotency, giữ/ghi nợ/hoàn tiền giả lập và ledger, không kết nối NCC thật. **Chưa chạy được staging smoke** do chưa có database/dependencies.
++
++**Đếm toàn bộ:** 29/29 có mã một phần; 0/29 đã nghiệm thu tích hợp; 29/29 còn cần hoàn thiện/nghiệm thu.
++
++## Thay đổi P23
++
++**C05/C06:** Bổ sung kiểm toán QA cho `SUBMITTING`, `UNKNOWN_UPSTREAM`, `REJECTED`, `PARTIAL`, kết quả duyệt 2 admin, tiền giữ và sổ giao dịch; có lệnh audit chỉ đọc trên MongoDB staging. **Chưa chạy staging và chưa đủ điều kiện nghiệm thu production**.
++
++## Tổng kết thay đổi P22 (giữ nguyên)
++
++**C02:** Quản trị có nút "Xem trước đồng bộ" và "Xác nhận đồng bộ". Nếu nhà cung cấp trả danh mục thiếu hơn 10% so với dịch vụ hiện tại, server từ chối đồng bộ; không áp dụng trạng thái ngừng cung cấp hàng loạt từ phản hồi nghi vấn. Có thêm fencing lease token và bộ test offline. Chưa hỗ trợ phê duyệt thay đổi danh mục lớn theo quy trình đặc biệt; chưa chạy thử với NCC/MongoDB thật.
++
++**Tổng trạng thái tại P24:** 29/29 có mã nền, 0/29 được nghiệm thu đầy đủ, 29/29 còn phải hoàn thiện và nghiệm thu.
++
++## Trạng thái 29 chức năng sau P23
++
++| Mã | Nội dung | Trạng thái | Dấu vết / phần chưa hoàn thiện |
++|---|---|---|---|
++| C01 | NCC SMMv2 | Một phần | `src/services/smm/provider-client.ts`; `src/models/smm-provider.model.ts` | Staging NCC, quản lý secret/khóa trong triển khai thực |
++| C02 | Đồng bộ danh mục và dịch vụ | Một phần | `src/services/smm/catalog.service.ts`; `src/lib/smm/catalog-snapshot.ts` | P22: preview chênh lệch và chặn rơi >10%, lease token chống race; vẫn cần nghiệm thu MongoDB và xử lý đồng bộ lỗi một phần |
++| C03 | Giá và lợi nhuận | Một phần | `src/services/smm/pricing.service.ts`; `src/lib/smm/core.ts` | Snapshot ở giao dịch mua thật, đối chiếu chi phí |
++| C04 | Giao diện đặt đơn SMM | Một phần | `src/app/smm/page.tsx` | Mẫu đơn động và checkout thật chưa mở |
++| C05 | Thanh toán ví VNHOST | Một phần | `src/services/smm/staging-finance.service.ts`; `smm-wallet-operation.model.ts`; `dispatch-worker-qa.service.ts` | P27: worker chỉ mô phỏng NCC, claim một lần và cách ly timeout; thiếu checkout production và DB transaction staging |
++| C06 | Trạng thái và hoàn tiền | Một phần | `src/services/smm/reconciliation.service.ts`; `status-scheduler.service.ts` | Chưa hoàn tiền tự động production, chưa tích hợp NCC đầu-cuối |
++| C07 | Hủy đơn và Refill | Một phần | `src/services/smm/aftercare.service.ts`; `src/services/smm/aftercare-qa.service.ts` | P28 thêm giao thức nhận ACK và sổ QA duy nhất; vẫn chưa gọi cancel/refill NCC |
++| C08 | Quản trị đơn SMM | Một phần | `src/trpc/routers/admin-smm.router.ts`; `src/app/adminPanel/smm/` | Thiếu workflow admin đầy đủ và RBAC riêng |
++| C09 | API SMMv2 khách/đại lý | Một phần | `src/app/api/v2/route.ts`; `src/services/smm/api-key.service.ts` | Chỉ đọc; chưa có `add/cancel/refill` thực |
++| C10 | Báo cáo lợi nhuận, doanh thu | Một phần | `src/lib/smm/report.ts`; `src/services/smm/report.service.ts`; `/adminPanel/smm/reports` | Có báo cáo QA/production riêng, doanh thu sổ ví, giá vốn ước tính; chưa có chi phí NCC thực và chưa kiểm thử database |
++| A01 | Đặt lịch chạy đơn | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, chưa có scheduler chạy thật |
++| A02 | Dripfeed | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, thiếu batch worker/settlement |
++| A03 | Nhiều link / bulk | Một phần | `/smm/plan` | Chưa tạo nhiều đơn hoặc giữ ngân sách production |
++| A04 | AI hỗ trợ tạo bình luận | Một phần | `src/services/smm/assistant.service.ts`; `/smm/assistant` | Đã có bản nháp 1–5 câu; chưa kiểm thử provider AI staging / kiểm duyệt thực |
++| A05 | Giá VIP/CTV/đại lý | Một phần | `src/models/smm-customer-tier.model.ts`; `pricing.service.ts` | Chưa kiểm chứng checkout, chống biến đổi snapshot |
++| A06 | AI Chat tư vấn SMM | Một phần | `src/lib/smm/ai-assistant.ts`; `/smm/assistant` | Đọc catalog công khai, chưa test AI provider thực / chính xác dữ liệu |
++| A07 | Email/Telegram đơn SMM | Một phần | `src/services/smm/notification.service.ts` | Chưa nối sự kiện production/runner gửi thật |
++| A08 | Coupon, affiliate, khuyến mãi | Một phần | `src/services/smm/catalog.service.ts` (preview coupon) | Thiếu consume/refund coupon và affiliate khi đơn thật |
++| A09 | Ticket quick replies/note/translate | Một phần | `src/models/ticket-admin-tool.model.ts`; `src/components/tickets/AdminTicketHelpers.tsx`; `adminTicket` router | Mẫu, ghi chú nội bộ và dịch bản nháp (opt-in); chưa nghiệm thu MongoDB/AI hoặc RBAC chi tiết |
++| A10 | Import SMMPANEL2 chọn lọc | Một phần | `scripts/smm-legacy-sanitize.py`; `scripts/smm-legacy-import-staging.ts`; `smm-legacy-staged-row.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| A11 | Child Panel | Một phần | `src/models/smm-tenant.model.ts`; `src/services/smm/child-panel.service.ts`; `/smm/child`, `/adminPanel/smm/child` | Mới lưu tenant + nhận diện domain DNS TXT; chưa cấp SSL, định tuyến domain, tenant checkout, phân quyền tenant và xử lý tiền |
++| A12 | API quản trị xử lý đơn thủ công | Một phần | `src/app/api/internal/smm/manual-orders/route.ts`; `smm-manual-review-event.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X02 | Đa tiền tệ | Một phần | `src/services/smm/currency.service.ts`; `smm-display-rate.model.ts` | Chỉ tỷ giá hiển thị SMM, chưa hỗ trợ toàn site |
++| X03 | Đa ngôn ngữ | Một phần | `src/lib/smm/i18n.ts`; `src/components/smm/SmmLocaleProvider.tsx`; `src/app/smm/layout.tsx` | Việt/Anh cho danh mục, batch, AI SMM; chưa phủ toàn bộ VNHOST/admin, SEO/route locale |
++| X04 | Phân quyền admin chi tiết | Một phần | `src/services/smm/admin-rbac.service.ts`; `src/app/adminPanel/smm/access` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X05 | Quản lý phiên nâng cao | Một phần | `src/models/auth-browser-session.model.ts`, `src/services/smm/session-control.service.ts`, `/smm/sessions` | Registry opt-in, cấp/thu hồi token theo thiết bị; chưa chạy DB, chưa ngắt Socket.IO đã kết nối, thiếu step-up và rollout production |
++| X06 | Menu/theme động | Một phần | `src/lib/smm/menu.ts`, `src/services/smm/menu.service.ts`, `/adminPanel/smm/menu`, `SmmNavigation` | Chỉ SMM menu + màu nhấn; chưa cấu hình toàn VNHOST; chưa nghiệm thu DB |
++| X07 | Dọn log/UTM | Một phần | `src/models/smm-utm-daily.model.ts`, `src/services/smm/utm.service.ts`, `/adminPanel/smm/attribution` | Chỉ thống kê UTM sau consent và TTL 90 ngày; chưa triển khai quy tắc dọn log tạm tổng quát |
++| X08 | Admin hỗ trợ phiên khách | Một phần | `src/models/smm-support-grant.model.ts`; `src/services/smm/support-access.service.ts`; `/smm/support`, `/adminPanel/smm/support` | Yêu cầu khách duyệt trước, admin chỉ xem snapshot SMM đã lọc 15 phút; chưa nghiệm thu MongoDB/RBAC staging; không có đăng nhập hộ vào tài khoản khách |
++
++## Cụ thể P21
++
++**A11 Child Panel**: một tenant/owner, `slug` và domain unique, tạo DNS TXT chứng minh quyền kiểm soát, trạng thái `PENDING_DOMAIN` → `VERIFIED`, admin có thể tạm dừng. Chỉ là đăng ký cấu hình và xác minh DNS, không chạy bộ máy cung cấp website, không định tuyến hostname hoặc bán hàng/thu tiền qua child domain. Flag `SMM_CHILD_PANEL_ENABLED=false`.
++
++**X08 Hỗ trợ có ủy quyền**: admin VNHOST có quyền SMM `support.view` gửi yêu cầu ghi rõ lý do; khách chỉ duyệt yêu cầu của chính mình, có quyền từ chối/thu hồi; quyền chỉ xem tồn tại 15 phút. Server chỉ trả `username`, tổng số đơn SMM, ID/trạng thái/thời gian 5 đơn gần nhất. Không có cookie/JWT, email, số dư, link đơn, mật khẩu, quyền đổi tài khoản hay hành động tài chính. Nhật ký yêu cầu/đồng ý nằm trong hồ sơ; mỗi lượt xem ghi riêng, khách thấy 30 lượt xem gần nhất. Flag `SMM_SUPPORT_ACCESS_ENABLED=false`.
++
++**Tương thích P20**: menu lưu từ P20 có 7 mục được nâng cấp thêm `child`/`support` mà không mất thứ tự/trạng thái cũ; 2 mục mới mặc định ẩn. Không sửa module thanh toán và order của VNHOST.
++
++**Kiểm thử còn thiếu**: cần chạy MongoDB replica set staging, kiểm tra unique/TTL index P21, kiểm thử đồng thời approve/revoke/view, DNS TXT thật, typecheck/Next.js build với đủ dependencies và kiểm tra an ninh. A11 đặc biệt vẫn thiếu provisioning DNS/SSL/domain routing, tenant checkout và cách ly giao dịch từng tenant.
+
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -27,7 +27,8 @@
+     "smm:smoke:staging": "tsx scripts/smm-p24-staging-smoke.ts",
+     "smm:smoke:unknown:staging": "tsx scripts/smm-p25-unknown-review-smoke.ts",
+     "smm:smoke:race:staging": "tsx scripts/smm-p26-concurrency-rollback-smoke.ts",
+-    "smm:smoke:worker:staging": "tsx scripts/smm-p27-worker-smoke.ts"
++    "smm:smoke:worker:staging": "tsx scripts/smm-p27-worker-smoke.ts",
++    "smm:smoke:aftercare:staging": "tsx scripts/smm-p28-aftercare-smoke.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+
+diff --git a/scripts/smm-p28-aftercare-smoke.ts b/scripts/smm-p28-aftercare-smoke.ts
+new file mode 100644
+--- /dev/null
++++ b/scripts/smm-p28-aftercare-smoke.ts
+@@ -0,0 +1,114 @@
++/**
++ * P28: synthetic CANCEL/REFILL QA smoke. No NCC HTTP and no wallet mutations
++ * by aftercare; only the existing P24 financial QA order fixture writes money.
++ *
++ * Requires separately acknowledged isolated MongoDB replica set staging and
++ * two unique smm_aftercare_qa_attempts indexes (orderId+kind, attemptToken)
++ * created ONLY after the existing isolated staging gate has been verified.
++ * npm run smm:smoke:aftercare:staging -- --execute USER_ID SERVICE_ID
++ */
++import { randomUUID } from "node:crypto"
++import mongoose from "mongoose"
++import { qaReserveSmmOrder, qaFinishSmmOrder } from "../src/services/smm/staging-finance.service"
++import { assertDispatchQaGate, qaPrepareSmmDispatch, qaSimulateSmmDispatchResult } from "../src/services/smm/dispatch-qa.service"
++import { qaPrepareSmmAftercareIntent, qaApplySyntheticSmmAftercareReply,
++  assertSmmAftercareQaGate } from "../src/services/smm/aftercare-qa.service"
++import { SmmAftercareQaAttempt } from "../src/models/smm-aftercare-qa-attempt.model"
++import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
++import { SmmOrder } from "../src/models/smm-order.model"
++import { SmmService } from "../src/models/smm-service.model"
++import { User } from "../src/models/user.model"
++import type { SmmAftercareAction, SmmAftercareQaScenario } from "../src/lib/smm/aftercare-protocol"
++
++function assert(value: unknown, description: string): asserts value {
++  if (!value) throw new Error(description)
++}
++async function mustReject(cb: () => Promise<unknown>, label: string) {
++  let rejected = false
++  try { await cb() } catch { rejected = true }
++  assert(rejected, `Must reject: ${label}`)
++}
++async function snapshot(orderId: string, userId: string) {
++  const [order, user, journal] = await Promise.all([
++    SmmOrder.findById(orderId).lean(), User.findById(userId).select("money reservedMoney").lean(),
++    SmmWalletOperation.find({ orderId }).sort({ businessKey: 1 }).lean(),
++  ])
++  assert(order?.qaSandbox && user, "Missing QA order or user")
++  return { status: order.status, chargedVnd: order.chargedVnd, refundedVnd: order.refundedVnd,
++    userMoney: user.money, reservedMoney: user.reservedMoney,
++    operations: journal.map(o => `${o.businessKey}:${o.kind}:${o.amountVnd}:${o.status}`),
++  }
++}
++async function scenario(userId: string, serviceId: string,
++  kind: SmmAftercareAction, reply: SmmAftercareQaScenario) {
++  const order = await qaReserveSmmOrder({
++    userId, serviceId, quantity: 100,
++    targetLink: "https://example.com/smm-p28-qa-only",
++    clientIdempotencyKey: `p28-${randomUUID().replaceAll("-", "")}`,
++  })
++  const send = await qaPrepareSmmDispatch(userId, order.orderId)
++  const accepted = await qaSimulateSmmDispatchResult({
++    userId, orderId: order.orderId, attemptToken: send.attemptToken, outcome: "ACCEPTED",
++  })
++  assert(accepted.status === "PROCESSING", "Synthetic add did not capture wallet")
++  if (kind === "REFILL") await qaFinishSmmOrder(userId, order.orderId, "COMPLETED", 0)
++  const competing = await Promise.allSettled([
++    qaPrepareSmmAftercareIntent(userId, order.orderId, kind),
++    qaPrepareSmmAftercareIntent(userId, order.orderId, kind),
++  ])
++  const successes = competing.filter(x => x.status === "fulfilled").map(x => x.value)
++  assert(successes.length >= 1, "No QA aftercare intent was created")
++  // A snapshot write conflict can reject the losing transaction; a unique index
++  // still prevents a duplicate intent. Re-read the single committed record.
++  const intent = await qaPrepareSmmAftercareIntent(userId, order.orderId, kind)
++  assert(intent.idempotent && intent.phase === "PREPARED", "Prepared intent not idempotent")
++  assert(successes.every(x => x.attemptToken === intent.attemptToken), "Competing intents disagreed")
++  const before = await snapshot(order.orderId, userId)
++  const outcome = await qaApplySyntheticSmmAftercareReply({
++    orderId: order.orderId, kind, attemptToken: intent.attemptToken, scenario: reply,
++  })
++  const repeat = await qaApplySyntheticSmmAftercareReply({
++    orderId: order.orderId, kind, attemptToken: intent.attemptToken, scenario: reply,
++  })
++  assert(repeat.idempotent && repeat.phase === outcome.phase, "Result is not idempotent")
++  const conflicting: SmmAftercareQaScenario = reply === "ACCEPTED" ? "TIMEOUT" : "ACCEPTED"
++  if (outcome.phase !== (conflicting === "ACCEPTED" ? "ACCEPTED" : "UNKNOWN")) {
++    await mustReject(() => qaApplySyntheticSmmAftercareReply({
++      orderId: order.orderId, kind, attemptToken: intent.attemptToken, scenario: conflicting,
++    }), "conflicting outcome cannot overwrite")
++  }
++  const after = await snapshot(order.orderId, userId)
++  assert(JSON.stringify(before) === JSON.stringify(after), "Aftercare altered order, journal or wallet")
++  const attempts = await SmmAftercareQaAttempt.find({ orderId: order.orderId, kind }).lean()
++  assert(attempts.length === 1 && attempts[0].supplierRequestSent === false, "Duplicate/remote aftercare intent")
++  assert(!attempts[0].reference || /^\d{1,20}$/.test(attempts[0].reference), "Unsafe reference persisted")
++  return { orderId: order.orderId, kind, scenario: reply, phase: outcome.phase, providerCalls: 0 }
++}
++async function main() {
++  if (process.argv[2] !== "--execute" ||
++      process.env.SMM_P28_AFTERCARE_ACK !== "STAGING_P28_AFTERCARE_WRITES_ARE_OK") {
++    console.log("P28 aftercare smoke locked; no DB connection opened. Use explicit staging flags and --execute.")
++    return
++  }
++  const [userId, serviceId, ...extra] = process.argv.slice(3)
++  assert(extra.length === 0 && [userId, serviceId].every(x => /^[a-f\d]{24}$/i.test(x ?? "")),
++    "Provide USER_ID SERVICE_ID")
++  // Never create indexes until the existing finance/dispatch staging gate is passed.
++  await assertDispatchQaGate()
++  if (process.env.SMM_AFTERCARE_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT") {
++    throw new Error("P28 aftercare QA not acknowledged")
++  }
++  await SmmAftercareQaAttempt.createIndexes()
++  await assertSmmAftercareQaGate()
++  const service = await SmmService.findById(serviceId).lean()
++  assert(service?.canCancel && service?.canRefill, "QA service must support BOTH cancel and refill")
++  const results = []
++  for (const kind of ["CANCEL", "REFILL"] as const) {
++    for (const response of ["ACCEPTED", "REJECTED_BEFORE_SEND", "TIMEOUT", "PANEL_ERROR", "MALFORMED"] as const) {
++      results.push(await scenario(userId, serviceId, kind, response))
++    }
++  }
++  console.log(JSON.stringify({ stagingOnly: true, allPassed: true, providerCalls: 0, cases: results }, null, 2))
++}
++main().catch(e => { console.error(e instanceof Error ? e.message : "P28 QA failed"); process.exitCode = 1 })
++  .finally(async () => { await mongoose.disconnect() })
+
+diff --git a/src/lib/smm/aftercare-protocol.ts b/src/lib/smm/aftercare-protocol.ts
+new file mode 100644
+--- /dev/null
++++ b/src/lib/smm/aftercare-protocol.ts
+@@ -0,0 +1,88 @@
++/** P28: strict, side-effect-free AFTERCARE response handling.
++ * An accepted request is NOT proof that a cancellation/refill has completed.
++ * Errors after a possible send are UNKNOWN; never infer rejection from HTTP/JSON errors.
++ */
++export type SmmAftercareAction = "CANCEL" | "REFILL"
++export type SmmAftercareResult = "ACCEPTED" | "REJECTED_BEFORE_SEND" | "UNKNOWN"
++export type SmmAftercareQaScenario = "ACCEPTED" | "REJECTED_BEFORE_SEND" | "TIMEOUT" | "PANEL_ERROR" | "MALFORMED"
++
++export function smmAftercareQaAllowed(config: {
++  nodeEnv?: string; smmMode?: string; checkoutFlag?: string
++  financeFlag?: string; dispatchFlag?: string
++  stagingDbName?: string; connectedDbName?: string
++  aftercareFlag?: string; aftercareAck?: string
++}): boolean {
++  return config.nodeEnv === "development" && config.smmMode === "mock" &&
++    config.checkoutFlag === "false" &&
++    config.financeFlag === "STAGING_ONLY_I_ACCEPT" &&
++    config.dispatchFlag === "STAGING_ONLY_I_ACCEPT" &&
++    config.aftercareFlag === "STAGING_ONLY_I_ACCEPT" &&
++    config.aftercareAck === "STAGING_P28_AFTERCARE_WRITES_ARE_OK" &&
++    typeof config.stagingDbName === "string" &&
++    /(?:^|[_-])(staging|sandbox|test|qa)(?:$|[_-])/i.test(config.stagingDbName) &&
++    config.stagingDbName === config.connectedDbName
++}
++
++export function canPrepareSmmQaAftercare(input: {
++  kind: SmmAftercareAction; qaSandbox: boolean; orderStatus: string
++  hasUpstreamId: boolean; supplierRequestSent: boolean; dispatchPhase: string
++  canCancel: boolean; canRefill: boolean
++  reservedVnd: number; chargedVnd: number; refundedVnd: number
++}): boolean {
++  if (!input.qaSandbox || input.hasUpstreamId || input.supplierRequestSent ||
++    input.dispatchPhase !== "ACCEPTED" ||
++    !Number.isSafeInteger(input.reservedVnd) || input.reservedVnd <= 0 ||
++    !Number.isSafeInteger(input.chargedVnd) || input.chargedVnd !== input.reservedVnd ||
++    !Number.isSafeInteger(input.refundedVnd) || input.refundedVnd < 0 ||
++    input.refundedVnd > input.chargedVnd) return false
++  if (input.kind === "CANCEL") return input.canCancel && input.orderStatus === "PROCESSING"
++  if (input.kind === "REFILL") return input.canRefill &&
++    (input.orderStatus === "COMPLETED" || input.orderStatus === "PARTIAL")
++  return false
++}
++
++/**
++ * Only exact known acknowledgment shapes are recognized. Never forward raw NCC JSON
++ * or echo provider error strings (may include secrets). This parser cannot certify
++ * any downstream action, and is NOT connected to an outbound provider request.
++ */
++export function parseSmmAftercareAck(kind: SmmAftercareAction, raw: unknown): {
++  result: "ACCEPTED" | "UNKNOWN"; reference: string | null
++} {
++  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return { result: "UNKNOWN", reference: null }
++  const record = raw as Record<string, unknown>
++  if (record.error !== undefined && record.error !== null && record.error !== "") {
++    return { result: "UNKNOWN", reference: null }
++  }
++  if (kind === "CANCEL") {
++    if (record.cancel === 1 || record.cancel === "1" || record.cancel === true) {
++      return { result: "ACCEPTED", reference: null }
++    }
++  } else if (kind === "REFILL") {
++    const ref = record.refill
++    const normalized = typeof ref === "number" && Number.isSafeInteger(ref) ? String(ref)
++      : typeof ref === "string" ? ref.trim() : ""
++    if (/^[1-9][0-9]{0,19}$/.test(normalized)) {
++      return { result: "ACCEPTED", reference: normalized }
++    }
++  }
++  return { result: "UNKNOWN", reference: null }
++}
++
++/** QA-only: PRE-SEND rejection can be proven only because NO request was sent. */
++export function syntheticSmmAftercareReply(kind: SmmAftercareAction, scenario: SmmAftercareQaScenario): {
++  result: SmmAftercareResult; reference: string | null
++} {
++  if (scenario === "REJECTED_BEFORE_SEND") return { result: "REJECTED_BEFORE_SEND", reference: null }
++  if (scenario === "ACCEPTED") return parseSmmAftercareAck(kind, kind === "CANCEL" ? { cancel: 1 } : { refill: "987654321" })
++  if (scenario === "PANEL_ERROR") return parseSmmAftercareAck(kind, { error: "provider refused or timed out" })
++  if (scenario === "MALFORMED") return parseSmmAftercareAck(kind, { cancel: [], refill: {} })
++  return { result: "UNKNOWN", reference: null }
++}
++
++export function reconcileSmmAftercareQaResult(phase: "PREPARED" | SmmAftercareResult, outcome: SmmAftercareResult): {
++  phase: SmmAftercareResult; idempotent: boolean; retry: false
++} {
++  if (phase !== "PREPARED" && phase !== outcome) throw new Error("Kết quả hậu mãi mâu thuẫn; phải đối soát")
++  return { phase: outcome, idempotent: phase === outcome, retry: false }
++}
+
+diff --git a/src/models/smm-aftercare-qa-attempt.model.ts b/src/models/smm-aftercare-qa-attempt.model.ts
+new file mode 100644
+--- /dev/null
++++ b/src/models/smm-aftercare-qa-attempt.model.ts
+@@ -0,0 +1,29 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++
++/** Isolated synthetic AFTERCARE intents; NEVER a provider submission. */
++export interface ISmmAftercareQaAttempt extends Document {
++  orderId: mongoose.Types.ObjectId
++  userId: mongoose.Types.ObjectId
++  providerId: mongoose.Types.ObjectId
++  kind: "CANCEL" | "REFILL"
++  attemptToken: string
++  phase: "PREPARED" | "ACCEPTED" | "REJECTED_BEFORE_SEND" | "UNKNOWN"
++  reference?: string | null
++  resultRecordedAt?: Date | null
++  supplierRequestSent: boolean
++}
++const schema = new Schema<ISmmAftercareQaAttempt>({
++  orderId: { type: Schema.Types.ObjectId, ref: "SmmOrder", required: true },
++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  providerId: { type: Schema.Types.ObjectId, ref: "SmmProvider", required: true },
++  kind: { type: String, enum: ["CANCEL", "REFILL"], required: true },
++  attemptToken: { type: String, required: true, maxlength: 70 },
++  phase: { type: String, enum: ["PREPARED", "ACCEPTED", "REJECTED_BEFORE_SEND", "UNKNOWN"], required: true },
++  reference: { type: String, maxlength: 32, default: null },
++  resultRecordedAt: { type: Date, default: null },
++  supplierRequestSent: { type: Boolean, required: true, immutable: true, default: false },
++}, { collection: "smm_aftercare_qa_attempts", timestamps: true })
++schema.index({ orderId: 1, kind: 1 }, { unique: true })
++schema.index({ attemptToken: 1 }, { unique: true })
++export const SmmAftercareQaAttempt = registerModel<ISmmAftercareQaAttempt>("SmmAftercareQaAttempt", schema)
+
+diff --git a/src/services/smm/aftercare-qa.service.ts b/src/services/smm/aftercare-qa.service.ts
+new file mode 100644
+--- /dev/null
++++ b/src/services/smm/aftercare-qa.service.ts
+@@ -0,0 +1,142 @@
++/**
++ * P28 AFTERCARE staging-only QA. Does NOT import provider-client and does NOT
++ * change SmmOrder, SmmWalletOperation, LogBalance or User money.
++ * Acknowledgment means only "NCC received request", NOT cancelled/refunded.
++ */
++import { randomUUID } from "node:crypto"
++import mongoose, { Types, type ClientSession } from "mongoose"
++import { SmmOrder } from "@/models/smm-order.model"
++import { SmmService } from "@/models/smm-service.model"
++import { SmmDispatchAttempt } from "@/models/smm-dispatch-attempt.model"
++import { SmmWalletOperation } from "@/models/smm-wallet-operation.model"
++import { SmmAftercareQaAttempt } from "@/models/smm-aftercare-qa-attempt.model"
++import { assertDispatchQaGate } from "./dispatch-qa.service"
++import {
++  canPrepareSmmQaAftercare, smmAftercareQaAllowed, syntheticSmmAftercareReply,
++  reconcileSmmAftercareQaResult, type SmmAftercareAction, type SmmAftercareQaScenario,
++} from "@/lib/smm/aftercare-protocol"
++
++function oid(raw: string): Types.ObjectId {
++  if (!/^[a-f\d]{24}$/i.test(raw)) throw new Error("ID MongoDB không hợp lệ")
++  return new Types.ObjectId(raw)
++}
++export async function assertSmmAftercareQaGate(): Promise<void> {
++  // Deny BEFORE any DB connection if this particular QA task was not acknowledged.
++  if (process.env.SMM_AFTERCARE_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      process.env.SMM_P28_AFTERCARE_ACK !== "STAGING_P28_AFTERCARE_WRITES_ARE_OK") {
++    throw new Error("P28 aftercare QA đang tắt")
++  }
++  await assertDispatchQaGate()
++  if (!smmAftercareQaAllowed({
++    nodeEnv: process.env.NODE_ENV, smmMode: process.env.SMM_MODE,
++    checkoutFlag: process.env.SMM_CHECKOUT_ENABLED,
++    financeFlag: process.env.SMM_FINANCE_QA_ENABLED,
++    dispatchFlag: process.env.SMM_DISPATCH_QA_ENABLED,
++    stagingDbName: process.env.SMM_FINANCE_STAGING_DB_NAME,
++    connectedDbName: mongoose.connection.db?.databaseName,
++    aftercareFlag: process.env.SMM_AFTERCARE_QA_ENABLED,
++    aftercareAck: process.env.SMM_P28_AFTERCARE_ACK,
++  })) throw new Error("P28 aftercare QA chỉ được chạy trên MongoDB staging tách biệt")
++  const db = mongoose.connection.db
++  if (!db) throw new Error("MongoDB chưa kết nối")
++  const indexes = await db.collection("smm_aftercare_qa_attempts").listIndexes().toArray()
++  for (const expected of [["orderId", "kind"], ["attemptToken"]]) {
++    if (!indexes.some(index => index.unique && Object.keys(index.key).length === expected.length &&
++      expected.every((field, i) => Object.keys(index.key)[i] === field && index.key[field] === 1))) {
++      throw new Error(`Thiếu unique index aftercare QA: ${expected.join("+")}`)
++    }
++  }
++}
++async function inQaTransaction<T>(cb: (session: ClientSession) => Promise<T>): Promise<T> {
++  await assertSmmAftercareQaGate()
++  const session = await mongoose.startSession()
++  try {
++    const result = await session.withTransaction(() => cb(session), {
++      readConcern: { level: "snapshot" }, writeConcern: { w: "majority" },
++    })
++    if (result === undefined) throw new Error("Transaction aftercare QA không có kết quả")
++    return result
++  } finally { await session.endSession() }
++}
++
++/** Reserve one durable synthetic intent per (order,kind); never create a second one. */
++export async function qaPrepareSmmAftercareIntent(rawUserId: string, rawOrderId: string, kind: SmmAftercareAction) {
++  if (kind !== "CANCEL" && kind !== "REFILL") throw new Error("Loại hậu mãi không hợp lệ")
++  const userId = oid(rawUserId), orderId = oid(rawOrderId)
++  try {
++    return await inQaTransaction(async session => {
++      const existing = await SmmAftercareQaAttempt.findOne({ orderId, kind }).session(session)
++      if (existing) {
++        if (String(existing.userId) !== String(userId)) throw new Error("Không đúng chủ đơn QA")
++        return { orderId: String(orderId), kind, attemptToken: existing.attemptToken,
++          phase: existing.phase, idempotent: true, supplierRequestSent: false as const }
++      }
++      const order = await SmmOrder.findOne({ _id: orderId, userId, qaSandbox: true }).session(session)
++      if (!order) throw new Error("Không tìm thấy đơn QA")
++      // Mongoose does not support parallel operations on the same transaction session.
++      const service = await SmmService.findOne({ _id: order.serviceId, providerId: order.providerId }).session(session)
++      const dispatch = await SmmDispatchAttempt.findOne({ orderId, userId, providerId: order.providerId }).session(session)
++      if (!service || !dispatch || !canPrepareSmmQaAftercare({
++        kind, qaSandbox: order.qaSandbox, orderStatus: order.status,
++        hasUpstreamId: Boolean(order.upstreamOrderId), supplierRequestSent: dispatch.supplierRequestSent,
++        dispatchPhase: dispatch.phase, canCancel: service.canCancel, canRefill: service.canRefill,
++        reservedVnd: order.reservedVnd, chargedVnd: order.chargedVnd, refundedVnd: order.refundedVnd,
++      })) throw new Error("Đơn QA chưa đủ điều kiện tạo yêu cầu hậu mãi")
++      const captured = await SmmWalletOperation.findOne({ orderId, userId,
++        businessKey: `smm:${orderId}:CAPTURE`, kind: "CAPTURE", amountVnd: order.chargedVnd, status: "APPLIED",
++      }).session(session)
++      if (!captured) throw new Error("Thiếu CAPTURE QA, không được tạo yêu cầu")
++      const attemptToken = randomUUID()
++      await SmmAftercareQaAttempt.create([{
++        orderId, userId, providerId: order.providerId, kind, attemptToken,
++        phase: "PREPARED", supplierRequestSent: false,
++      }], { session })
++      return { orderId: String(orderId), kind, attemptToken,
++        phase: "PREPARED" as const, idempotent: false, supplierRequestSent: false as const }
++    })
++  } catch (error) {
++    // A concurrent transaction may win the unique (orderId,kind) insert race.
++    // Only the same owner receives the existing immutable attempt; no second intent.
++    if ((error as { code?: number }).code === 11000) {
++      const existing = await SmmAftercareQaAttempt.findOne({ orderId, kind }).lean()
++      if (existing && String(existing.userId) === String(userId)) {
++        return { orderId: String(orderId), kind, attemptToken: existing.attemptToken,
++          phase: existing.phase, idempotent: true, supplierRequestSent: false as const }
++      }
++    }
++    throw error
++  }
++}
++
++/** One synthetic outcome only. UNKNOWN cannot be retried or overwritten. */
++export async function qaApplySyntheticSmmAftercareReply(input: {
++  orderId: string; kind: SmmAftercareAction; attemptToken: string; scenario: SmmAftercareQaScenario
++}) {
++  if (!/^[0-9a-f-]{36}$/i.test(input.attemptToken) ||
++    !["CANCEL", "REFILL"].includes(input.kind) ||
++    !["ACCEPTED", "REJECTED_BEFORE_SEND", "TIMEOUT", "PANEL_ERROR", "MALFORMED"].includes(input.scenario)) {
++    throw new Error("Phản hồi QA hậu mãi không hợp lệ")
++  }
++  const orderId = oid(input.orderId)
++  const reply = syntheticSmmAftercareReply(input.kind, input.scenario)
++  return inQaTransaction(async session => {
++    const attempt = await SmmAftercareQaAttempt.findOne({ orderId, kind: input.kind,
++      attemptToken: input.attemptToken, supplierRequestSent: false }).session(session)
++    const order = await SmmOrder.findOne({ _id: orderId, qaSandbox: true }).session(session)
++    if (!attempt || !order || String(attempt.userId) !== String(order.userId) ||
++      String(attempt.providerId) !== String(order.providerId)) throw new Error("Send-intent hậu mãi QA không khớp")
++    const state = reconcileSmmAftercareQaResult(attempt.phase, reply.result)
++    if (state.idempotent) return { orderId: String(orderId), kind: input.kind,
++      phase: attempt.phase, reference: attempt.reference ?? null,
++      idempotent: true, supplierRequestSent: false as const }
++    // CAS at the write boundary; a second concurrent worker cannot settle another result.
++    const changed = await SmmAftercareQaAttempt.findOneAndUpdate({
++      _id: attempt._id, orderId, kind: input.kind, attemptToken: input.attemptToken,
++      phase: "PREPARED", supplierRequestSent: false,
++    }, { $set: { phase: state.phase, reference: reply.reference, resultRecordedAt: new Date() } },
++    { session, new: true })
++    if (!changed) throw new Error("Yêu cầu đã được xử lý đồng thời; phải đối soát")
++    return { orderId: String(orderId), kind: input.kind, phase: changed.phase,
++      reference: changed.reference ?? null, idempotent: false, supplierRequestSent: false as const }
++  })
++}
+
+diff --git a/tests/smm-p28-aftercare-qa.test.mjs b/tests/smm-p28-aftercare-qa.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/smm-p28-aftercare-qa.test.mjs
+@@ -0,0 +1,107 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import {
++  smmAftercareQaAllowed, canPrepareSmmQaAftercare,
++  parseSmmAftercareAck, syntheticSmmAftercareReply, reconcileSmmAftercareQaResult,
++} from "../src/lib/smm/aftercare-protocol.ts"
++const read = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
++const config = { nodeEnv: "development", smmMode: "mock", checkoutFlag: "false",
++  financeFlag: "STAGING_ONLY_I_ACCEPT", dispatchFlag: "STAGING_ONLY_I_ACCEPT",
++  stagingDbName: "vnhost_smm_staging", connectedDbName: "vnhost_smm_staging",
++  aftercareFlag: "STAGING_ONLY_I_ACCEPT", aftercareAck: "STAGING_P28_AFTERCARE_WRITES_ARE_OK" }
++const order = { kind: "CANCEL", qaSandbox: true, orderStatus: "PROCESSING", hasUpstreamId: false,
++  supplierRequestSent: false, dispatchPhase: "ACCEPTED", canCancel: true, canRefill: true,
++  reservedVnd: 1200, chargedVnd: 1200, refundedVnd: 0 }
++
++test("P28: isolated staging mode only, all gates required", () => {
++  assert.equal(smmAftercareQaAllowed(config), true)
++  assert.equal(smmAftercareQaAllowed({}), false)
++  for (const change of [ {nodeEnv:"production"}, {smmMode:"live"}, {checkoutFlag:"true"},
++    {financeFlag:"false"}, {dispatchFlag:"false"}, {aftercareFlag:"false"},
++    {aftercareAck:"false"}, {connectedDbName:"vnhost_prod"}, {stagingDbName:"prod"} ]) {
++    assert.equal(smmAftercareQaAllowed({...config,...change}), false)
++  }
++})
++test("P28: cancel eligible only for captured synthetic PROCESSING", () => {
++  assert.equal(canPrepareSmmQaAftercare(order), true)
++  for (const change of [{qaSandbox:false},{orderStatus:"COMPLETED"}, {hasUpstreamId:true},
++    {supplierRequestSent:true}, {dispatchPhase:"UNKNOWN"}, {canCancel:false},
++    {reservedVnd:0}, {chargedVnd:0}, {chargedVnd:1199}, {refundedVnd:-1},
++    {refundedVnd:1201}, {refundedVnd:1.2}]) {
++    assert.equal(canPrepareSmmQaAftercare({...order,...change}), false)
++  }
++})
++test("P28: refill requires a completed/partial captured QA order with capability", () => {
++  assert.equal(canPrepareSmmQaAftercare({...order,kind:"REFILL",orderStatus:"COMPLETED"}),true)
++  assert.equal(canPrepareSmmQaAftercare({...order,kind:"REFILL",orderStatus:"PARTIAL",refundedVnd:300}),true)
++  assert.equal(canPrepareSmmQaAftercare({...order,kind:"REFILL",orderStatus:"PROCESSING"}),false)
++  assert.equal(canPrepareSmmQaAftercare({...order,kind:"REFILL",orderStatus:"COMPLETED",canRefill:false}),false)
++  assert.equal(canPrepareSmmQaAftercare({...order,kind:"UNKNOWN",orderStatus:"COMPLETED"}),false)
++})
++test("P28: recognize only explicit cancel/refill acknowledgments", () => {
++  assert.deepEqual(parseSmmAftercareAck("CANCEL",{cancel:1}),{result:"ACCEPTED",reference:null})
++  assert.deepEqual(parseSmmAftercareAck("CANCEL",{cancel:"1"}),{result:"ACCEPTED",reference:null})
++  assert.deepEqual(parseSmmAftercareAck("CANCEL",{cancel:true}),{result:"ACCEPTED",reference:null})
++  assert.deepEqual(parseSmmAftercareAck("REFILL",{refill:22}),{result:"ACCEPTED",reference:"22"})
++  assert.deepEqual(parseSmmAftercareAck("REFILL",{refill:" 123 "}),{result:"ACCEPTED",reference:"123"})
++})
++test("P28: provider error, malformed, ambiguous and secret-like IDs are UNKNOWN", () => {
++  for (const raw of [null, [], "OK", {}, {cancel:0}, {cancel:"ok"},
++    {error:"error"}, {error:"error",cancel:1}, {error:"error",refill:123},
++    {refill:0}, {refill:"01"}, {refill:-1}, {refill:1.2},
++    {refill:"123<script>"}, {refill:"1".repeat(21)}]) {
++    for (const kind of ["CANCEL","REFILL"]) {
++      const parsed=parseSmmAftercareAck(kind,raw)
++      if (raw && typeof raw==="object" && "refill" in raw && raw.refill===0) {
++        assert.equal(parsed.result,"UNKNOWN")
++      } else assert.equal(parsed.result,"UNKNOWN")
++      assert.equal(parsed.reference,null)
++    }
++  }
++})
++test("P28: outcomes from timeout/provider error always UNKNOWN, no speculative refund", () => {
++  for(const kind of ["CANCEL","REFILL"]){
++    assert.equal(syntheticSmmAftercareReply(kind,"ACCEPTED").result,"ACCEPTED")
++    assert.equal(syntheticSmmAftercareReply(kind,"REJECTED_BEFORE_SEND").result,"REJECTED_BEFORE_SEND")
++    for(const scenario of ["TIMEOUT","PANEL_ERROR","MALFORMED"]){
++      assert.equal(syntheticSmmAftercareReply(kind,scenario).result,"UNKNOWN")
++    }
++  }
++})
++test("P28: a prepared outcome is one-way and any conflicting retry is rejected", () => {
++  for(const outcome of ["ACCEPTED","REJECTED_BEFORE_SEND","UNKNOWN"]){
++    assert.deepEqual(reconcileSmmAftercareQaResult("PREPARED",outcome),{phase:outcome,idempotent:false,retry:false})
++    assert.deepEqual(reconcileSmmAftercareQaResult(outcome,outcome),{phase:outcome,idempotent:true,retry:false})
++    for(const other of ["ACCEPTED","REJECTED_BEFORE_SEND","UNKNOWN"].filter(x=>x!==outcome)) {
++      assert.throws(()=>reconcileSmmAftercareQaResult(outcome,other),/đối soát/)
++    }
++  }
++})
++test("P28: DB unique intent per kind/order, and CAS on PREPARED", () => {
++  const model=read("src/models/smm-aftercare-qa-attempt.model.ts")
++  const service=read("src/services/smm/aftercare-qa.service.ts")
++  assert.match(model,/schema\.index\(\{ orderId: 1, kind: 1 \}, \{ unique: true \}\)/)
++  assert.match(model,/schema\.index\(\{ attemptToken: 1 \}, \{ unique: true \}\)/)
++  assert.match(model,/immutable: true, default: false/)
++  assert.match(service,/SmmAftercareQaAttempt\.findOneAndUpdate/)
++  assert.match(service,/phase: "PREPARED", supplierRequestSent: false/)
++  assert.match(service,/session\.withTransaction/)
++  assert.match(service,/assertDispatchQaGate/)
++  assert.match(service,/SmmWalletOperation\.findOne/)
++  assert.match(service,/SmmDispatchAttempt\.findOne/)
++})
++test("P28: no provider call, no order change, no money mutation, no public routes", () => {
++  const service=read("src/services/smm/aftercare-qa.service.ts")
++  const script=read("scripts/smm-p28-aftercare-smoke.ts")
++  for(const src of [service,script]){
++    assert.doesNotMatch(src,/(?:^|\n)\s*(?:import\s|await\s|return\s|const\s)[^\n]*(?:callSmmProvider|provider-client|https\.request|fetch\(|axios\.)/m)
++  }
++  assert.doesNotMatch(service,/order\.save|SmmOrder\.findOneAndUpdate|SmmWalletOperation\.create|LogBalance\.create|\$inc:|User\.findOneAndUpdate/)
++  for(const route of ["src/trpc/routers/smm.router.ts","src/trpc/routers/admin-smm.router.ts", "src/app/api/v2/route.ts"]){
++    assert.doesNotMatch(read(route),/qaPrepareSmmAftercareIntent|qaApplySyntheticSmmAftercareReply|aftercare-qa\.service/)
++  }
++  assert.match(read(".env.example"),/SMM_AFTERCARE_QA_ENABLED=false/)
++  assert.match(read(".env.example"),/SMM_P28_AFTERCARE_ACK=false/)
++  assert.match(read("src/services/smm/provider-client.ts"),/action !== "services" && action !== "balance"/)
++})
+

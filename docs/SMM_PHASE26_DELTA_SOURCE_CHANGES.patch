@@ -1,0 +1,554 @@
+--- a/.env.example
++++ b/.env.example
+@@ -101,3 +101,8 @@
+ # P21 A11/X08: keep OFF until MongoDB indexes and role/consent flows have been tested.
+ SMM_CHILD_PANEL_ENABLED=false
+ SMM_SUPPORT_ACCESS_ENABLED=false
++
++# P26 opt-in STAGING smoke: only set during isolated concurrency/rollback QA.
++# Do not set these on production or in an archived source bundle.
++SMM_P26_RACE_ACK=
++SMM_P26_ROLLBACK_PROBE_ACK=
+--- /dev/null
++++ b/SMM_P26_RELEASE_NOTES.md
+@@ -0,0 +1,12 @@
++# P26 Release Notes – STAGING concurrency / rollback QA only
++
++P26 adds optional replica-set staging tests for concurrent SMM reservations, conflicting idempotency keys, transaction rollback after wallet/order/ledger writes, and competing approvals by a second administrator. **No live provider dispatch.**
++
++- Source: P25 plus P26 code.
++- New CLI: `npm run smm:smoke:race:staging` (only if explicitly acknowledged with staging flags; modifies staging data).
++- Test results: 175/175 SMM and 175/175 Marketplace passed offline; 1,117 TS/TSX parsed. Full project typecheck failed due to unavailable dependencies.
++- Not verified: real MongoDB replica-set transaction tests, Next.js build, NCC connections and production checkout.
++- Security: `.env` and private credentials excluded. Feature flags default OFF.
++- Overall: 29/29 partially implemented, 0/29 fully accepted, 29/29 still require completion/acceptance.
++
++**Not production-ready.** See `docs/SMM_IMPLEMENTATION_PHASE26_PROGRESS.md`.
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE26_PROGRESS.md
+@@ -0,0 +1,70 @@
++# VNHOST + SMMPANEL2 P26 — MongoDB QA concurrency and rollback checks
++
++**Ngày:** 2026-11-22. **Nguồn nền:** P25. **Phạm vi:** C05/C06, bổ sung smoke chạy thật trên replica set staging khi có hệ thống thử nghiệm. **Không triển khai checkout hay NCC live.**
++
++## Đã sửa mã nguồn thực tế
++
++| File | Nội dung |
++|---|---|
++| `src/services/smm/staging-finance.service.ts` | QA fault injection `qaAbortAfterLedgerWrite` khi có ACK staging riêng: lỗi được ném **sau khi** ghi User reservation, SmmOrder, SmmWalletOperation trong cùng transaction; dùng để chứng minh rollback không để lại bút toán hay tiền giữ |
++| `scripts/smm-p26-concurrency-rollback-smoke.ts` | 5 kịch bản staging: 2 yêu cầu giữ tiền cùng idempotency key; 2 nội dung khác nhau cùng key; rollback cưỡng bức sau ghi sổ; 2 phê duyệt đồng thời cho quyết định ACCEPTED và REJECTED |
++| `tests/smm-p26-concurrency-rollback.test.mjs` | 9 kiểm thử mới về điều kiện khóa, vị trí failpoint, ranh giới API, đối soát ledger và kịch bản race |
++| `package.json` | Lệnh `npm run smm:smoke:race:staging` |
++| `.env.example` | Hai biến ACK P26 để trống, không lưu thông tin kết nối/khóa mật |
++
++### Các điều kiện bắt buộc để chạy smoke staging GHI DỮ LIỆU
++
++- MongoDB **replica set staging độc lập**, tên DB đúng `SMM_FINANCE_STAGING_DB_NAME` có chuỗi `staging|test|sandbox|qa`; có đủ unique index, dịch vụ Default và nhà cung cấp mock, khách QA có số dư thử nghiệm, hai tài khoản admin VNHOST **khác nhau**.
++- Không dùng tài khoản khách, ví hoặc provider production. Không cần NCC API; **không gửi `add/cancel/refill`**.
++- Chương trình ghi các đơn, bút toán, tài liệu QA, và **giữ lại** lịch sử để đối chiếu. Không âm thầm xóa dấu vết. Các bài test reserve-race chỉ giải phóng tiền giữ bằng nghiệp vụ QA.
++- Yêu cầu đủ công tắc và ACK, có `--execute`. Trước bất kỳ kết nối MongoDB, chương trình kiểm tra ACK và các cờ tĩnh.
++
++```bash
++# Thiết lập MONGODB_URI qua secret manager/env ngoài repo.
++export NODE_ENV=development
++export SMM_MODE=mock
++export SMM_CHECKOUT_ENABLED=false
++export SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging
++export SMM_P26_RACE_ACK=STAGING_P26_WRITES_ARE_OK
++export SMM_P26_ROLLBACK_PROBE_ACK=STAGING_P26_ROLLBACK_IS_OK
++npm run smm:smoke:race:staging -- --execute USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID
++```
++
++**Các kịch bản thực thi:**
++
++1. Đồng thời tạo hai yêu cầu **giống nhau** → đúng 1 order và một khoản giữ; retry trả lại cùng đơn; giải phóng tiền giữ khớp số dư ban đầu.
++2. Đồng thời tạo hai yêu cầu **khác link, trùng key** → chỉ một nội dung thắng, nội dung thua không được chuyển thành một đơn khác; không giữ tiền hai lần.
++3. QA lỗi cưỡng bức **sau khi đã ghi cả ba thành phần** ví/đơn/sổ → MongoDB transaction bị abort, không còn order/bút toán, không thay số dư.
++4. Hai yêu cầu phê duyệt ACCEPTED cùng lúc → một CAPTURE, không quyết toán lặp, sổ khớp, NCC không được gọi.
++5. Hai yêu cầu phê duyệt REJECTED cùng lúc → một RELEASE, không quyết toán lặp, sổ khớp, NCC không được gọi.
++
++Các request thua cuộc do cạnh tranh chỉ được phép lỗi thuộc nhóm MongoDB transient/write-conflict/duplicate-key hoặc idempotency conflict; lỗi khác sẽ làm test thất bại. **Chưa xác nhận được tính đúng trên MongoDB thật ở phiên này.**
++
++## Kết quả kiểm thử đã THỰC THI
++
++| Hạng mục | Kết quả |
++|---|---|
++| `npm run test:smm:offline` | **175/175 đạt** (P25: 166 + 9 test mới) |
++| `npm run test:marketplace` | **175/175 đạt**, kèm static smoke |
++| Quét cú pháp TypeScript/TSX toàn source | **1.117 file, 0 parse errors** |
++| Parse riêng script P26 và finance service | Đạt |
++| `npm run typecheck` toàn dự án | **Thất bại**, thiếu `mongoose`, kiểu Node và nhiều dependencies vì chưa có `node_modules` |
++| Staging smoke P26 với MongoDB thật | **Chưa chạy** (chưa có kết nối/fixture riêng) |
++| `next build` và kiểm thử NCC thật | **Chưa chạy** |
++
++## Các ranh giới bảo mật và tác động
++
++- `qaAbortAfterLedgerWrite` không có trong tRPC, REST, cron, worker; chỉ service QA staging có thể sử dụng và buộc xác nhận `SMM_P26_ROLLBACK_PROBE_ACK` trong `NODE_ENV=development`.
++- Các cờ SMM mặc định tắt, `SMM_CHECKOUT_ENABLED=false` và adapter NCC vẫn chỉ hỗ trợ đọc dịch vụ/số dư/trạng thái (không gửi đơn).
++- Không thay business flow Hosting/VPS/Marketplace của VNHOST; không đổi dữ liệu production, không triển khai production.
++- Nếu stage test thất bại sau một kịch bản đã commit, cần phân tích bút toán/bản ghi QA; không xóa thủ công và không chạy lặp tùy tiện trên môi trường có người dùng khác.
++
++## Trạng thái 29 chức năng và việc còn lại
++
++- **29/29** có mã nền hoặc một phần.
++- **0/29** đã nghiệm thu end-to-end.
++- **29/29** vẫn cần hoàn thiện hoặc nghiệm thu theo tiêu chuẩn production.
++- Tiếp theo: cung cấp môi trường MongoDB replica set staging với fixtures riêng và chạy smoke P24/P25/P26; xử lý lỗi race/rollback nếu có, sau đó tích hợp NCC giả lập qua HTTP staging và hoàn thiện C05/C06/C07. Chỉ sau đó mới xét checkout live.
+--- /dev/null
++++ b/docs/SMM_P26_STATUS_29.md
+@@ -0,0 +1,86 @@
++# Bảng kiểm 29 chức năng SMMPANEL2 → VNHOST V4.5.4 (P26 · kiểm thử race/rollback trên staging)
++
++**Ngày:** 2026-11-22. Chỉ đánh dấu “hoàn thành” khi nghiệp vụ chạy đủ và đã nghiệm thu kiểm thử tích hợp, không chỉ khi file mã nguồn xuất hiện.
++
++## P26 — Chưa thay đổi số lượng hoàn thành
++
++**C05/C06:** Đã bổ sung mã kiểm thử cạnh tranh giữ tiền, idempotency key và phê duyệt UNKNOWN đồng thời, cùng failpoint chủ động abort sau ba ghi dữ liệu trong MongoDB transaction. Kịch bản có thể chạy với replica set staging riêng qua `smm:smoke:race:staging`, nhưng **chưa chạy DB thật**. Bộ test logic/tĩnh mới đạt; NCC production vẫn khóa.
++
++**Trạng thái hiện tại:** 29/29 đã có mã một phần, **0/29 nghiệm thu đầy đủ**, 29/29 còn phải hoàn thiện hoặc nghiệm thu.
++
++| Phân loại | Số mục | Ý nghĩa |
++|---|---:|---|
++| **Đã có mã nền / triển khai một phần** | **29/29** | Toàn bộ 29 mục có dấu vết triển khai trong mã; không có nghĩa là đã chạy production |
++| **Chưa bắt đầu lập trình** | **0/29** | Toàn bộ 29 mục có mã nền từ P21 |
++| **Đã nghiệm thu đầy đủ** | **0/29** | Thiếu typecheck/build toàn dự án, kiểm thử MongoDB/NCC và nghiệm thu bảo mật |
++| **Còn phải hoàn thiện/nghiệm thu** | **29/29** | Chức năng một phần vẫn cần kiểm thử và hoàn thiện nghiệp vụ |
++
++## Bổ sung P25 (không thay đổi số mục nghiệm thu)
++
++**C05/C06**: Thêm smoke test tích hợp có thể chạy trên replica set staging thật: giữ tiền → `UNKNOWN_UPSTREAM` tổng hợp → Admin A đề xuất → Admin B duyệt chính xác bằng chứng → quyết toán nguyên tử → kiểm toán sổ. Bài test chặn tự duyệt, đổi quyết định và lặp phê duyệt. **Chưa thực thi được trên MongoDB staging**; không có lời gọi NCC thật; `checkout` production vẫn tắt.
++
++**Đếm toàn bộ tại P25:** 29/29 có mã một phần, **0/29 nghiệm thu đầy đủ**, 29/29 còn cần hoàn thiện/nghiệm thu.
++
++**Bốn đợt 11 mục đã bắt đầu đủ:** P18 (C10, A09, X03), P19 (X04, A12, A10), P20 (X05, X06, X07), P21 (A11, X08).
++
++## Thay đổi P24 (không thay đổi số mục đã nghiệm thu)
++
++**C05/C06:** Thêm bộ phân loại kết quả `add` của SMMv2: chỉ phản hồi có `order` hợp lệ, không có `error` mới được hiểu là `ACCEPTED`; mọi timeout, lỗi mạng, phản hồi không rõ hoặc `{error}` đều thành `UNKNOWN` và **không bao giờ tự retry**.
++
++Thêm service QA nối phản hồi **giả lập** tới sổ dispatch một lần và lệnh smoke staging `smm:smoke:staging` (bật đặc biệt, yêu cầu MongoDB replica set và test user/service riêng). Smoke kiểm tra idempotency, giữ/ghi nợ/hoàn tiền giả lập và ledger, không kết nối NCC thật. **Chưa chạy được staging smoke** do chưa có database/dependencies.
++
++**Đếm toàn bộ:** 29/29 có mã một phần; 0/29 đã nghiệm thu tích hợp; 29/29 còn cần hoàn thiện/nghiệm thu.
++
++## Thay đổi P23
++
++**C05/C06:** Bổ sung kiểm toán QA cho `SUBMITTING`, `UNKNOWN_UPSTREAM`, `REJECTED`, `PARTIAL`, kết quả duyệt 2 admin, tiền giữ và sổ giao dịch; có lệnh audit chỉ đọc trên MongoDB staging. **Chưa chạy staging và chưa đủ điều kiện nghiệm thu production**.
++
++## Tổng kết thay đổi P22 (giữ nguyên)
++
++**C02:** Quản trị có nút "Xem trước đồng bộ" và "Xác nhận đồng bộ". Nếu nhà cung cấp trả danh mục thiếu hơn 10% so với dịch vụ hiện tại, server từ chối đồng bộ; không áp dụng trạng thái ngừng cung cấp hàng loạt từ phản hồi nghi vấn. Có thêm fencing lease token và bộ test offline. Chưa hỗ trợ phê duyệt thay đổi danh mục lớn theo quy trình đặc biệt; chưa chạy thử với NCC/MongoDB thật.
++
++**Tổng trạng thái tại P24:** 29/29 có mã nền, 0/29 được nghiệm thu đầy đủ, 29/29 còn phải hoàn thiện và nghiệm thu.
++
++## Trạng thái 29 chức năng sau P23
++
++| Mã | Nội dung | Trạng thái | Dấu vết / phần chưa hoàn thiện |
++|---|---|---|---|
++| C01 | NCC SMMv2 | Một phần | `src/services/smm/provider-client.ts`; `src/models/smm-provider.model.ts` | Staging NCC, quản lý secret/khóa trong triển khai thực |
++| C02 | Đồng bộ danh mục và dịch vụ | Một phần | `src/services/smm/catalog.service.ts`; `src/lib/smm/catalog-snapshot.ts` | P22: preview chênh lệch và chặn rơi >10%, lease token chống race; vẫn cần nghiệm thu MongoDB và xử lý đồng bộ lỗi một phần |
++| C03 | Giá và lợi nhuận | Một phần | `src/services/smm/pricing.service.ts`; `src/lib/smm/core.ts` | Snapshot ở giao dịch mua thật, đối chiếu chi phí |
++| C04 | Giao diện đặt đơn SMM | Một phần | `src/app/smm/page.tsx` | Mẫu đơn động và checkout thật chưa mở |
++| C05 | Thanh toán ví VNHOST | Một phần | `src/services/smm/staging-finance.service.ts`; `smm-wallet-operation.model.ts` | Chỉ QA; thiếu checkout production và DB transaction staging |
++| C06 | Trạng thái và hoàn tiền | Một phần | `src/services/smm/reconciliation.service.ts`; `status-scheduler.service.ts` | Chưa hoàn tiền tự động production, chưa tích hợp NCC đầu-cuối |
++| C07 | Hủy đơn và Refill | Một phần | `src/services/smm/aftercare.service.ts` | Mới yêu cầu nội bộ, chưa gọi cancel/refill NCC |
++| C08 | Quản trị đơn SMM | Một phần | `src/trpc/routers/admin-smm.router.ts`; `src/app/adminPanel/smm/` | Thiếu workflow admin đầy đủ và RBAC riêng |
++| C09 | API SMMv2 khách/đại lý | Một phần | `src/app/api/v2/route.ts`; `src/services/smm/api-key.service.ts` | Chỉ đọc; chưa có `add/cancel/refill` thực |
++| C10 | Báo cáo lợi nhuận, doanh thu | Một phần | `src/lib/smm/report.ts`; `src/services/smm/report.service.ts`; `/adminPanel/smm/reports` | Có báo cáo QA/production riêng, doanh thu sổ ví, giá vốn ước tính; chưa có chi phí NCC thực và chưa kiểm thử database |
++| A01 | Đặt lịch chạy đơn | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, chưa có scheduler chạy thật |
++| A02 | Dripfeed | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, thiếu batch worker/settlement |
++| A03 | Nhiều link / bulk | Một phần | `/smm/plan` | Chưa tạo nhiều đơn hoặc giữ ngân sách production |
++| A04 | AI hỗ trợ tạo bình luận | Một phần | `src/services/smm/assistant.service.ts`; `/smm/assistant` | Đã có bản nháp 1–5 câu; chưa kiểm thử provider AI staging / kiểm duyệt thực |
++| A05 | Giá VIP/CTV/đại lý | Một phần | `src/models/smm-customer-tier.model.ts`; `pricing.service.ts` | Chưa kiểm chứng checkout, chống biến đổi snapshot |
++| A06 | AI Chat tư vấn SMM | Một phần | `src/lib/smm/ai-assistant.ts`; `/smm/assistant` | Đọc catalog công khai, chưa test AI provider thực / chính xác dữ liệu |
++| A07 | Email/Telegram đơn SMM | Một phần | `src/services/smm/notification.service.ts` | Chưa nối sự kiện production/runner gửi thật |
++| A08 | Coupon, affiliate, khuyến mãi | Một phần | `src/services/smm/catalog.service.ts` (preview coupon) | Thiếu consume/refund coupon và affiliate khi đơn thật |
++| A09 | Ticket quick replies/note/translate | Một phần | `src/models/ticket-admin-tool.model.ts`; `src/components/tickets/AdminTicketHelpers.tsx`; `adminTicket` router | Mẫu, ghi chú nội bộ và dịch bản nháp (opt-in); chưa nghiệm thu MongoDB/AI hoặc RBAC chi tiết |
++| A10 | Import SMMPANEL2 chọn lọc | Một phần | `scripts/smm-legacy-sanitize.py`; `scripts/smm-legacy-import-staging.ts`; `smm-legacy-staged-row.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| A11 | Child Panel | Một phần | `src/models/smm-tenant.model.ts`; `src/services/smm/child-panel.service.ts`; `/smm/child`, `/adminPanel/smm/child` | Mới lưu tenant + nhận diện domain DNS TXT; chưa cấp SSL, định tuyến domain, tenant checkout, phân quyền tenant và xử lý tiền |
++| A12 | API quản trị xử lý đơn thủ công | Một phần | `src/app/api/internal/smm/manual-orders/route.ts`; `smm-manual-review-event.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X02 | Đa tiền tệ | Một phần | `src/services/smm/currency.service.ts`; `smm-display-rate.model.ts` | Chỉ tỷ giá hiển thị SMM, chưa hỗ trợ toàn site |
++| X03 | Đa ngôn ngữ | Một phần | `src/lib/smm/i18n.ts`; `src/components/smm/SmmLocaleProvider.tsx`; `src/app/smm/layout.tsx` | Việt/Anh cho danh mục, batch, AI SMM; chưa phủ toàn bộ VNHOST/admin, SEO/route locale |
++| X04 | Phân quyền admin chi tiết | Một phần | `src/services/smm/admin-rbac.service.ts`; `src/app/adminPanel/smm/access` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X05 | Quản lý phiên nâng cao | Một phần | `src/models/auth-browser-session.model.ts`, `src/services/smm/session-control.service.ts`, `/smm/sessions` | Registry opt-in, cấp/thu hồi token theo thiết bị; chưa chạy DB, chưa ngắt Socket.IO đã kết nối, thiếu step-up và rollout production |
++| X06 | Menu/theme động | Một phần | `src/lib/smm/menu.ts`, `src/services/smm/menu.service.ts`, `/adminPanel/smm/menu`, `SmmNavigation` | Chỉ SMM menu + màu nhấn; chưa cấu hình toàn VNHOST; chưa nghiệm thu DB |
++| X07 | Dọn log/UTM | Một phần | `src/models/smm-utm-daily.model.ts`, `src/services/smm/utm.service.ts`, `/adminPanel/smm/attribution` | Chỉ thống kê UTM sau consent và TTL 90 ngày; chưa triển khai quy tắc dọn log tạm tổng quát |
++| X08 | Admin hỗ trợ phiên khách | Một phần | `src/models/smm-support-grant.model.ts`; `src/services/smm/support-access.service.ts`; `/smm/support`, `/adminPanel/smm/support` | Yêu cầu khách duyệt trước, admin chỉ xem snapshot SMM đã lọc 15 phút; chưa nghiệm thu MongoDB/RBAC staging; không có đăng nhập hộ vào tài khoản khách |
++
++## Cụ thể P21
++
++**A11 Child Panel**: một tenant/owner, `slug` và domain unique, tạo DNS TXT chứng minh quyền kiểm soát, trạng thái `PENDING_DOMAIN` → `VERIFIED`, admin có thể tạm dừng. Chỉ là đăng ký cấu hình và xác minh DNS, không chạy bộ máy cung cấp website, không định tuyến hostname hoặc bán hàng/thu tiền qua child domain. Flag `SMM_CHILD_PANEL_ENABLED=false`.
++
++**X08 Hỗ trợ có ủy quyền**: admin VNHOST có quyền SMM `support.view` gửi yêu cầu ghi rõ lý do; khách chỉ duyệt yêu cầu của chính mình, có quyền từ chối/thu hồi; quyền chỉ xem tồn tại 15 phút. Server chỉ trả `username`, tổng số đơn SMM, ID/trạng thái/thời gian 5 đơn gần nhất. Không có cookie/JWT, email, số dư, link đơn, mật khẩu, quyền đổi tài khoản hay hành động tài chính. Nhật ký yêu cầu/đồng ý nằm trong hồ sơ; mỗi lượt xem ghi riêng, khách thấy 30 lượt xem gần nhất. Flag `SMM_SUPPORT_ACCESS_ENABLED=false`.
++
++**Tương thích P20**: menu lưu từ P20 có 7 mục được nâng cấp thêm `child`/`support` mà không mất thứ tự/trạng thái cũ; 2 mục mới mặc định ẩn. Không sửa module thanh toán và order của VNHOST.
++
++**Kiểm thử còn thiếu**: cần chạy MongoDB replica set staging, kiểm tra unique/TTL index P21, kiểm thử đồng thời approve/revoke/view, DNS TXT thật, typecheck/Next.js build với đủ dependencies và kiểm tra an ninh. A11 đặc biệt vẫn thiếu provisioning DNS/SSL/domain routing, tenant checkout và cách ly giao dịch từng tenant.
+--- /dev/null
++++ b/docs/SMM_PHASE26_CHANGED_FILES.md
+@@ -0,0 +1,12 @@
++# P26 files added or changed compared with P24
++
++Count: **8** paths.
++
++- `.env.example` — modified
++- `SMM_P26_RELEASE_NOTES.md` — new
++- `docs/SMM_IMPLEMENTATION_PHASE26_PROGRESS.md` — new
++- `docs/SMM_P26_STATUS_29.md` — new
++- `package.json` — modified
++- `scripts/smm-p26-concurrency-rollback-smoke.ts` — new
++- `src/services/smm/staging-finance.service.ts` — modified
++- `tests/smm-p26-concurrency-rollback.test.mjs` — new
+--- a/package.json
++++ b/package.json
+@@ -25,7 +25,8 @@
+     "test:smm:offline": "node --experimental-strip-types --import ./scripts/smm-test-register.mjs --test tests/smm-*.test.mjs",
+     "smm:audit:staging": "tsx scripts/smm-p23-staging-ledger-preflight.ts",
+     "smm:smoke:staging": "tsx scripts/smm-p24-staging-smoke.ts",
+-    "smm:smoke:unknown:staging": "tsx scripts/smm-p25-unknown-review-smoke.ts"
++    "smm:smoke:unknown:staging": "tsx scripts/smm-p25-unknown-review-smoke.ts",
++    "smm:smoke:race:staging": "tsx scripts/smm-p26-concurrency-rollback-smoke.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+--- /dev/null
++++ b/scripts/smm-p26-concurrency-rollback-smoke.ts
+@@ -0,0 +1,218 @@
++/**
++ * P26: real replica-set QA concurrency + full transaction rollback probe.
++ * MODIFIES ONLY the explicitly acknowledged staging DB. No provider network.
++ * Ledger and orders are retained as staging audit evidence; no hidden cleanup.
++ *
++ * NODE_ENV=development SMM_MODE=mock SMM_CHECKOUT_ENABLED=false \
++ * SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_P26_RACE_ACK=STAGING_P26_WRITES_ARE_OK \
++ * SMM_P26_ROLLBACK_PROBE_ACK=STAGING_P26_ROLLBACK_IS_OK \
++ * SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging MONGODB_URI=... \
++ * npm run smm:smoke:race:staging -- --execute USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID
++ */
++import { randomUUID } from "node:crypto"
++import mongoose from "mongoose"
++import { qaReserveSmmOrder, qaResolveSmmReservation, qaFinishSmmOrder } from "../src/services/smm/staging-finance.service"
++import { assertDispatchQaGate, qaPrepareSmmDispatch } from "../src/services/smm/dispatch-qa.service"
++import { qaApplySyntheticSmmAddReply } from "../src/services/smm/mock-add-qa.service"
++import { qaProposeUnknownSmmResolution, qaApproveUnknownSmmResolution } from "../src/services/smm/unknown-review-qa.service"
++import { SmmOrder } from "../src/models/smm-order.model"
++import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
++import { SmmDispatchAttempt } from "../src/models/smm-dispatch-attempt.model"
++import { SmmDispatchReview } from "../src/models/smm-dispatch-review.model"
++import { User } from "../src/models/user.model"
++import { auditSmmQaLedger } from "../src/lib/smm/staging-ledger-audit"
++
++function assert(value: unknown, msg: string): asserts value {
++  if (!value) throw new Error(msg)
++}
++const newKey = (tag: string) => `p26-${tag}-${randomUUID().replaceAll("-", "")}`
++const link = "https://example.com/smm-p26-staging-test"
++
++/** Only a known MongoDB race/idempotency conflict may be an expected loser. */
++function expectedRaceRejection(reason: unknown): boolean {
++  const err = reason as { code?: number; message?: string;
++    hasErrorLabel?: (name: string) => boolean } | null
++  if (!err) return false
++  if (err.code === 11000 || err.code === 112 || err.code === 251 ||
++      err.hasErrorLabel?.("TransientTransactionError")) return true
++  return /idempotency key.*khác|duplicate key|write.?conflict|transaction aborted|NoSuchTransaction/i.test(err.message ?? "")
++}
++function rejectUnexpectedRaceErrors(results: PromiseSettledResult<unknown>[], label: string) {
++  const unexpected = results.filter(x => x.status === "rejected" && !expectedRaceRejection(x.reason))
++  assert(unexpected.length === 0, `${label}: unexpected competing request failure`)
++}
++
++type WalletSnapshot = {
++  money: number
++  reservedMoney: number
++  reservationKeys: string[]
++}
++async function snapshotWallet(userId: string): Promise<WalletSnapshot> {
++  const row = await User.findById(userId).select("money reservedMoney balanceReservations").lean()
++  assert(row, "Staging wallet owner missing")
++  assert(Number.isSafeInteger(row.money) && Number.isSafeInteger(row.reservedMoney), "Invalid staging wallet amounts")
++  return { money: row.money, reservedMoney: row.reservedMoney,
++    reservationKeys: Object.keys(row.balanceReservations ?? {}).sort() }
++}
++function sameWallet(actual: WalletSnapshot, expected: WalletSnapshot, label: string) {
++  assert(actual.money === expected.money, `${label}: wallet.money changed`)
++  assert(actual.reservedMoney === expected.reservedMoney, `${label}: wallet.reservedMoney changed`)
++  assert(JSON.stringify(actual.reservationKeys) === JSON.stringify(expected.reservationKeys),
++    `${label}: reservation keys changed`)
++}
++async function verifyLedger(orderId: string, userId: string) {
++  const order = await SmmOrder.findById(orderId).lean()
++  assert(order && order.qaSandbox && String(order.userId) === userId.toLowerCase(), "Wrong QA order")
++  const ops = await SmmWalletOperation.find({ orderId }).lean()
++  const attempt = await SmmDispatchAttempt.findOne({ orderId }).lean()
++  const review = await SmmDispatchReview.findOne({ orderId }).lean()
++  const wallet = await User.collection.findOne({ _id: order.userId }, {
++    projection: { [`balanceReservations.${orderId}`]: 1 },
++  })
++  const reservation = (wallet?.balanceReservations as Record<string, { amount: number; status: string }> | undefined)?.[orderId] ?? null
++  const errors = auditSmmQaLedger(order, ops, reservation, attempt, review)
++  assert(errors.length === 0, `QA ledger mismatch: ${errors.join(",")}`)
++  return ops
++}
++async function identicalConcurrentReserves(userId: string, serviceId: string) {
++  const before = await snapshotWallet(userId)
++  const key = newKey("identical")
++  const input = { userId, serviceId, targetLink: link, quantity: 100, clientIdempotencyKey: key }
++  const concurrent = await Promise.allSettled([qaReserveSmmOrder(input), qaReserveSmmOrder(input)])
++  assert(concurrent.some(row => row.status === "fulfilled"), "Both parallel identical requests failed")
++  rejectUnexpectedRaceErrors(concurrent, "identical-reserve")
++  const retry = await qaReserveSmmOrder(input)
++  assert(retry.idempotent, "Retry after race must be idempotent")
++  const count = await SmmOrder.countDocuments({ userId, clientIdempotencyKey: key })
++  assert(count === 1, "Identical concurrent requests created multiple orders")
++  assert(concurrent.filter(x => x.status === "fulfilled").every(x => x.value.orderId === retry.orderId),
++    "Concurrent requests returned different orders")
++  const after = await snapshotWallet(userId)
++  assert(after.reservedMoney - before.reservedMoney === retry.reservedVnd, "Parallel hold was not exactly once")
++  assert(after.money === before.money, "Reserving must not debit money")
++  await verifyLedger(retry.orderId, userId)
++  await qaResolveSmmReservation(userId, retry.orderId, "RELEASE")
++  const released = await snapshotWallet(userId)
++  // Released reservations remain in VNHOST as immutable evidence (one new key).
++  assert(released.money === before.money && released.reservedMoney === before.reservedMoney,
++    "Release did not restore available funds")
++  await verifyLedger(retry.orderId, userId)
++  return { test: "identical-reserve-race", orderId: retry.orderId, count }
++}
++async function conflictingConcurrentReserves(userId: string, serviceId: string) {
++  const before = await snapshotWallet(userId)
++  const key = newKey("conflict")
++  const first = { userId, serviceId, targetLink: `${link}?variant=1`, quantity: 100, clientIdempotencyKey: key }
++  const second = { ...first, targetLink: `${link}?variant=2` }
++  const responses = await Promise.allSettled([qaReserveSmmOrder(first), qaReserveSmmOrder(second)])
++  assert(responses.filter(x => x.status === "fulfilled").length === 1,
++    "Conflicting concurrent requests did not select exactly one intent")
++  rejectUnexpectedRaceErrors(responses, "conflicting-reserve")
++  const order = await SmmOrder.findOne({ userId, clientIdempotencyKey: key }).lean()
++  assert(order && order.qaSandbox, "Missing winning order")
++  assert(order.targetLink.includes("variant=1") || order.targetLink.includes("variant=2"), "Wrong winner")
++  const losingInput = order.targetLink.includes("variant=1") ? second : first
++  let refused = false
++  try { await qaReserveSmmOrder(losingInput) } catch { refused = true }
++  assert(refused, "Conflicting retry was incorrectly accepted")
++  const after = await snapshotWallet(userId)
++  assert(after.reservedMoney - before.reservedMoney === order.reservedVnd, "Conflicting requests double held")
++  await verifyLedger(String(order._id), userId)
++  await qaResolveSmmReservation(userId, String(order._id), "RELEASE")
++  const released = await snapshotWallet(userId)
++  assert(released.reservedMoney === before.reservedMoney && released.money === before.money,
++    "Conflicting race cleanup failed")
++  await verifyLedger(String(order._id), userId)
++  return { test: "conflicting-reserve-race", orderId: String(order._id) }
++}
++async function forceRollback(userId: string, serviceId: string) {
++  const before = await snapshotWallet(userId)
++  const beforeOpCount = await SmmWalletOperation.countDocuments({ userId })
++  const key = newKey("rollback")
++  let thrown = false
++  try {
++    await qaReserveSmmOrder({ userId, serviceId, targetLink: link, quantity: 100,
++      clientIdempotencyKey: key, qaAbortAfterLedgerWrite: true })
++  } catch (error) {
++    thrown = error instanceof Error && error.message.includes("P26_FORCED_ROLLBACK_AFTER_LEDGER")
++  }
++  assert(thrown, "Expected abort after User, Order and SmmWalletOperation writes")
++  assert(await SmmOrder.countDocuments({ userId, clientIdempotencyKey: key }) === 0,
++    "Aborted order persisted")
++  sameWallet(await snapshotWallet(userId), before, "forced transaction rollback")
++  assert(await SmmWalletOperation.countDocuments({ userId }) === beforeOpCount,
++    "A journal entry survived a rolled-back transaction")
++  // No orphan wallet ledger entry may survive the forced failure.
++  return { test: "rollback-after-ledger", orderPersisted: false, walletRestored: true }
++}
++async function concurrentApprovals(userId: string, serviceId: string, proposerId: string, approverId: string,
++  decision: "ACCEPTED" | "REJECTED") {
++  const before = await snapshotWallet(userId)
++  const unique = randomUUID().replaceAll("-", "").toUpperCase()
++  const reserved = await qaReserveSmmOrder({ userId, serviceId, targetLink: link, quantity: 100,
++    clientIdempotencyKey: newKey("approval") })
++  const prepared = await qaPrepareSmmDispatch(userId, reserved.orderId)
++  const timeout = await qaApplySyntheticSmmAddReply({ userId, orderId: reserved.orderId,
++    attemptToken: prepared.attemptToken, scenario: "TIMEOUT" })
++  assert(timeout.classification === "UNKNOWN" && !timeout.providerCallMade, "Real provider was contacted")
++  const proposal = { adminId: proposerId, orderId: reserved.orderId, decision,
++    evidenceRef: `QA-P26_${unique}` }
++  await qaProposeUnknownSmmResolution(proposal)
++  const approval = { ...proposal, adminId: approverId }
++  const parallel = await Promise.allSettled([
++    qaApproveUnknownSmmResolution(approval), qaApproveUnknownSmmResolution(approval),
++  ])
++  assert(parallel.some(x => x.status === "fulfilled"), "Both competing approvals failed")
++  rejectUnexpectedRaceErrors(parallel, "dual-admin-approval")
++  const repeated = await qaApproveUnknownSmmResolution(approval)
++  assert(repeated.idempotent && repeated.state === "APPROVED", "Approval retry not idempotent")
++  const ops = await verifyLedger(reserved.orderId, userId)
++  const operation = decision === "ACCEPTED" ? "CAPTURE" : "RELEASE"
++  assert(ops.filter(x => x.kind === operation).length === 1, "Multiple wallet decisions")
++  assert(ops.filter(x => x.kind === "RESERVE").length === 1, "Multiple reserve entries")
++  const after = await snapshotWallet(userId)
++  assert(after.reservedMoney === before.reservedMoney, "Approval failed to settle the hold")
++  assert(after.money === before.money - (decision === "ACCEPTED" ? reserved.reservedVnd : 0),
++    "Approval wallet adjustment does not match decision")
++  if (decision === "ACCEPTED") {
++    await qaFinishSmmOrder(userId, reserved.orderId, "COMPLETED", 0)
++    await verifyLedger(reserved.orderId, userId)
++  }
++  return { test: `approval-race-${decision.toLowerCase()}`, orderId: reserved.orderId,
++    capturedOnce: true, supplierRequestSent: false }
++}
++
++async function main() {
++  // Check ACK/flags and arguments strictly BEFORE connecting to MongoDB.
++  if (process.argv[2] !== "--execute" ||
++      process.env.SMM_P26_RACE_ACK !== "STAGING_P26_WRITES_ARE_OK" ||
++      process.env.SMM_P26_ROLLBACK_PROBE_ACK !== "STAGING_P26_ROLLBACK_IS_OK") {
++    console.log("P26 smoke locked: --execute and both staging acknowledgments required; no DB connection.")
++    return
++  }
++  assert(process.env.NODE_ENV === "development" && process.env.SMM_MODE === "mock" &&
++    process.env.SMM_CHECKOUT_ENABLED === "false" &&
++    process.env.SMM_FINANCE_QA_ENABLED === "STAGING_ONLY_I_ACCEPT" &&
++    process.env.SMM_DISPATCH_QA_ENABLED === "STAGING_ONLY_I_ACCEPT" &&
++    process.env.SMM_UNKNOWN_REVIEW_QA_ENABLED === "STAGING_ONLY_I_ACCEPT", "P26 unsafe staging flags")
++  const [userId, serviceId, proposerId, approverId, ...extras] = process.argv.slice(3)
++  assert(extras.length === 0 && [userId, serviceId, proposerId, approverId].every(x => /^[a-f\d]{24}$/i.test(x ?? "")),
++    "Provide staging USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID")
++  assert(proposerId.toLowerCase() !== approverId.toLowerCase(), "Two distinct admins required")
++  await assertDispatchQaGate() // verifies isolated replica set and unique indexes
++  const results = []
++  results.push(await identicalConcurrentReserves(userId, serviceId))
++  results.push(await conflictingConcurrentReserves(userId, serviceId))
++  results.push(await forceRollback(userId, serviceId))
++  results.push(await concurrentApprovals(userId, serviceId, proposerId, approverId, "ACCEPTED"))
++  results.push(await concurrentApprovals(userId, serviceId, proposerId, approverId, "REJECTED"))
++  console.log(JSON.stringify({ stagingOnly: true, providerCallsMade: 0,
++    checks: results, allPassed: results.length === 5 }, null, 2))
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : "P26 race/rollback smoke failed")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+--- a/src/services/smm/staging-finance.service.ts
++++ b/src/services/smm/staging-finance.service.ts
+@@ -65,6 +65,8 @@
+   targetLink: string
+   quantity: number
+   clientIdempotencyKey: string
++  /** P26 QA-only fault injection. Never accepted by a public route. */
++  qaAbortAfterLedgerWrite?: boolean
+ }
+ function publicOrder(row: {
+   _id: unknown
+@@ -88,6 +90,13 @@
+ /** Reserve money and create ONE sandbox order as an all-or-nothing transaction. */
+ export async function qaReserveSmmOrder(input: QaReserveInput) {
+   assertKey(input.clientIdempotencyKey)
++  // Fault injection is available only during a separately acknowledged P26
++  // staging smoke. Production, routes and other QA scripts never enable it.
++  if (input.qaAbortAfterLedgerWrite &&
++      (process.env.NODE_ENV !== "development" ||
++       process.env.SMM_P26_ROLLBACK_PROBE_ACK !== "STAGING_P26_ROLLBACK_IS_OK")) {
++    throw new Error("P26 rollback probe không được xác nhận")
++  }
+   const userId = oid(input.userId)
+   const serviceId = oid(input.serviceId)
+   const targetLink = normalizeSmmTargetLink(input.targetLink)
+@@ -150,6 +159,11 @@
+         businessKey: `smm:${orderId}:RESERVE`, orderId, userId, kind: "RESERVE",
+         amountVnd: priceVnd, status: "APPLIED",
+       }], { session })
++      // Force a rollback AFTER all three writes (User, Order, Journal). The
++      // session abort must remove every artifact and restore reservedMoney.
++      if (input.qaAbortAfterLedgerWrite) {
++        throw new Error("P26_FORCED_ROLLBACK_AFTER_LEDGER")
++      }
+       return { orderId: String(orderId), status: "RESERVED", reservedVnd: priceVnd, chargedVnd: 0, refundedVnd: 0, idempotent: false }
+     }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } })
+     if (!output) throw new Error("Không xác định được kết quả giữ tiền")
+--- /dev/null
++++ b/tests/smm-p26-concurrency-rollback.test.mjs
+@@ -0,0 +1,78 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { smmFinanceQaAllowed, smmQaTerminalDecision } from "../src/lib/smm/staging-finance.ts"
++import { auditSmmQaLedger } from "../src/lib/smm/staging-ledger-audit.ts"
++
++const read = file => readFileSync(new URL(`../${file}`, import.meta.url), "utf8")
++const smoke = read("scripts/smm-p26-concurrency-rollback-smoke.ts")
++const finance = read("src/services/smm/staging-finance.service.ts")
++
++test("P26: explicit user opt-in before any staging DB connection", () => {
++  assert.match(smoke, /process\.argv\[2\] !== "--execute"/)
++  assert.match(smoke, /STAGING_P26_WRITES_ARE_OK/)
++  assert.match(smoke, /STAGING_P26_ROLLBACK_IS_OK/)
++  assert.ok(smoke.indexOf("SMM_P26_RACE_ACK") < smoke.indexOf("await assertDispatchQaGate()"))
++  assert.match(smoke, /process\.env\.SMM_CHECKOUT_ENABLED === "false"/)
++  assert.match(smoke, /process\.env\.NODE_ENV === "development"/)
++  assert.equal(smmFinanceQaAllowed({ nodeEnv:"production", smmMode:"mock",
++    financeFlag:"STAGING_ONLY_I_ACCEPT", checkoutFlag:"false",
++    stagingDbName:"vnhost_smm_staging", connectedDbName:"vnhost_smm_staging" }), false)
++})
++test("P26: deliberately abort AFTER wallet, order and ledger inserts", () => {
++  const wallet = finance.indexOf("const updated = await User.findOneAndUpdate")
++  const order = finance.indexOf("await SmmOrder.create")
++  const operation = finance.indexOf("await SmmWalletOperation.create")
++  const failpoint = finance.indexOf("throw new Error(\"P26_FORCED_ROLLBACK_AFTER_LEDGER\")")
++  assert.ok(wallet >= 0 && order > wallet && operation > order && failpoint > operation)
++  assert.match(finance, /input\.qaAbortAfterLedgerWrite &&[\s\S]*SMM_P26_ROLLBACK_PROBE_ACK/)
++  assert.match(finance, /session\.withTransaction/)
++})
++test("P26: stages concurrent identical intents and verifies just one order and journal", () => {
++  assert.match(smoke, /Promise\.allSettled\(\[qaReserveSmmOrder\(input\), qaReserveSmmOrder\(input\)\]\)/)
++  assert.match(smoke, /SmmOrder\.countDocuments\(\{ userId, clientIdempotencyKey: key \}\)/)
++  assert.match(smoke, /assert\(count === 1/)
++  assert.match(smoke, /after\.reservedMoney - before\.reservedMoney === retry\.reservedVnd/)
++})
++test("P26: races distinct requests on same idempotency key and rejects losing intent", () => {
++  assert.match(smoke, /Promise\.allSettled\(\[qaReserveSmmOrder\(first\), qaReserveSmmOrder\(second\)\]\)/)
++  assert.match(smoke, /conflicting-reserve-race/)
++  assert.match(smoke, /qaReserveSmmOrder\(losingInput\)/)
++})
++test("P26: rollback probe checks the wallet and no persistent order", () => {
++  assert.match(smoke, /qaAbortAfterLedgerWrite: true/)
++  assert.match(smoke, /SmmOrder\.countDocuments\(\{ userId, clientIdempotencyKey: key \}\) === 0/)
++  assert.match(smoke, /sameWallet\(await snapshotWallet\(userId\), before/)
++})
++test("P26: two concurrent second approvals cannot capture twice", () => {
++  assert.match(smoke, /qaApproveUnknownSmmResolution\(approval\), qaApproveUnknownSmmResolution\(approval\)/)
++  assert.match(smoke, /ops\.filter\(x => x\.kind === operation\)\.length === 1/)
++  assert.match(smoke, /await verifyLedger\(reserved\.orderId, userId\)/)
++  assert.match(smoke, /"ACCEPTED"\)\)/)
++  assert.match(smoke, /"REJECTED"\)\)/)
++})
++test("P26: QA staging only, no provider dispatch or public mutation route", () => {
++  for (const file of ["src/trpc/routers/smm.router.ts", "src/trpc/routers/admin-smm.router.ts",
++    "src/app/api/v2/route.ts", "src/services/smm/status-scheduler.service.ts"]) {
++    assert.doesNotMatch(read(file), /qaAbortAfterLedgerWrite|smm-p26-concurrency-rollback-smoke/)
++  }
++  assert.doesNotMatch(smoke, /callSmmProvider|https\.request|fetch\(|axios\.|\.post\(/)
++  const provider = read("src/services/smm/provider-client.ts")
++  assert.match(provider, /action !== "services" && action !== "balance"/)
++})
++test("P26: existing ledger audit rejects duplicate captures or missing reserves", () => {
++  const base = { qaSandbox:true, status:"PROCESSING", reservedVnd:1234, chargedVnd:1234, refundedVnd:0 }
++  const reserve = { kind:"RESERVE", amountVnd:1234,status:"APPLIED" }
++  const capture = { kind:"CAPTURE", amountVnd:1234,status:"APPLIED" }
++  assert.deepEqual(auditSmmQaLedger(base, [reserve,capture],{amount:1234,status:"consumed"}), [])
++  assert.ok(auditSmmQaLedger(base,[reserve,capture,capture],{amount:1234,status:"consumed"}).includes("JOURNAL_CAPTURE"))
++  assert.ok(auditSmmQaLedger(base,[capture],{amount:1234,status:"consumed"}).includes("JOURNAL_RESERVE"))
++  assert.deepEqual(smmQaTerminalDecision(1234,"PARTIAL",234),{status:"PARTIAL",refundVnd:234})
++})
++test("P26: script is opt-in and does not change default checkout flags", () => {
++  const pkg = JSON.parse(read("package.json"))
++  assert.equal(pkg.scripts["smm:smoke:race:staging"],"tsx scripts/smm-p26-concurrency-rollback-smoke.ts")
++  const env = read(".env.example")
++  assert.match(env,/SMM_CHECKOUT_ENABLED=false/)
++  assert.match(env,/SMM_FINANCE_QA_ENABLED=false/)
++})

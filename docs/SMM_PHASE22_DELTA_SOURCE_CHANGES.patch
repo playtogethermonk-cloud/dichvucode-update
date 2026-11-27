@@ -1,0 +1,534 @@
+--- /dev/null
++++ b/SMM_P22_RELEASE_NOTES.md
+@@ -0,0 +1,30 @@
++# VNHOST V4.5.4 + SMMPANEL2 — P22 (catalog synchronization safety)
++
++**Release type:** development / staging candidate only. **NOT approved for production.**
++
++## Implemented in P22
++
++- C02: read-only **preview** of a provider's incoming service catalog, showing new/unchanged/missing service counts and a capped sample of missing upstream IDs.
++- C02: fail-closed protection: reject an empty, duplicate or oversized catalog; reject a snapshot that would disable **more than 10%** of the currently available service IDs.
++- C02: repeat catalog comparison on the server immediately before writing; a stale frontend preview never overrides the server guard.
++- C02: only retire old services after successful bulk updates; newly imported services stay `visible=false`, while manually approved visibility is preserved.
++- C02: a unique sync lease token, 15-minute lease, and ownership checks prevent an expired sync from unlocking a newer sync and reduce stale-retirement races.
++- P0: add `npm run test:smm:offline` for Node.js 22.16+; this test-only loader resolves extensionless imports inside pure TypeScript modules and does not affect production Next.js runtime.
++
++**Limitations:** MongoDB writes during a catalog sync are not yet one atomic transaction; a provider outage/partial bulk failure may leave some already-updated rows, but will not run stale-service retirement. A >10% legitimate supplier catalog removal must be handled through a separately reviewed maintenance process (not provided in P22).
++
++## Validation
++
++- SMM: **146/146 tests pass**, using `npm run test:smm:offline`.
++- Marketplace: **175/175 tests pass**; static smoke passes.
++- TypeScript/TSX syntax scan: **1,111 files, 0 parse errors**.
++- Pure P22 guard TypeScript: `tsc --noEmit` passes.
++- Full project typecheck/build, MongoDB replica set, live NCC and financial E2E tests **not completed**; required dependencies are unavailable in this environment.
++
++## Features and release status
++
++- **29/29 selected features have partial source implementation.**
++- **0/29 features have completed integration and production acceptance tests.**
++- **29/29 features still require completion/acceptance.**
++- No live purchase, refund, cancel or refill requests were enabled by this release.
++- This archive omits runtime `.env` files and private-key artifacts. Configure your own `.env` from `.env.example` in a secure deployment environment.
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE22_PROGRESS.md
+@@ -0,0 +1,33 @@
++# Báo cáo tiến độ P22 — bảo vệ đồng bộ danh mục C02
++
++- Nguồn cơ sở: `VNHOST_V454_SMM_P21_BATCH4_LATEST_SAFE_SOURCE.zip`, bản mã nguồn được sửa trực tiếp trong `worktree`.
++- Cập nhật `src/lib/smm/catalog-snapshot.ts`, `src/services/smm/catalog.service.ts`, `src/models/smm-provider.model.ts`, `src/trpc/routers/admin-smm.router.ts` và `src/app/adminPanel/smm/page.tsx`.
++- Giới hạn biến mất dịch vụ tối đa 10% trên mỗi lượt; kiểm tra lại trên server, chặn rỗng/trùng/nhập thiếu bất thường, giữ cờ duyệt hiển thị hiện có.
++- Bổ sung cơ chế quản lý lease theo token ngẫu nhiên; chỉ chủ lease có quyền giải phóng; kiểm tra lease trước khi ghi và trước khi vô hiệu hóa dịch vụ cũ.
++- Thêm `tests/smm-p22-catalog-snapshot.test.mjs` và `scripts/smm-test-resolver.mjs`, `scripts/smm-test-register.mjs` để chạy tests trên Node 22 không cần `node_modules`.
++- **Không** thay đổi luồng ví VNHOST, đặt đơn production, NCC add/cancel/refill hay secret.
++
++## Xác nhận đã chạy
++
++- `npm run test:smm:offline`: 146/146 pass.
++- `node --test tests/marketplace-*.test.mjs`: 175/175 pass.
++- `node scripts/marketplace-static-smoke.cjs`: pass.
++- `node scripts/marketplace-parse-check.cjs`: 1.111 TS/TSX, 0 lỗi cú pháp.
++- `tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --skipLibCheck src/lib/smm/catalog-snapshot.ts`: pass.
++
++## Chưa thể nghiệm thu
++
++- Chưa chạy `npm ci`, typecheck và Next.js build toàn dự án vì thiếu dependencies.
++- Chưa có MongoDB replica set staging và API NCC được phép dùng cho test tích hợp.
++- Một lần cập nhật catalog vẫn là nhiều thao tác MongoDB không nguyên tử; ghi lỗi giữa chừng có thể cập nhật một số dòng (không tự xóa hàng loạt dịch vụ cũ). Cần thiết kế staging-generation / transaction hoặc rollback được kiểm thử trước khi đưa production.
++- Giới hạn rơi 10% là biện pháp phòng vệ mặc định, không chứng minh catalog NCC là chính xác.
++
++## Đếm tiến độ
++
++| Loại | Số lượng |
++|---|---:|
++| Tổng chức năng đã chọn | 29 |
++| Đã có mã triển khai một phần | 29 |
++| Chưa bắt đầu lập trình | 0 |
++| Đã nghiệm thu đủ | 0 |
++| Còn phải hoàn thiện hoặc nghiệm thu | 29 |
+--- /dev/null
++++ b/docs/SMM_P22_STATUS_29.md
+@@ -0,0 +1,62 @@
++# Bảng kiểm 29 chức năng SMMPANEL2 → VNHOST V4.5.4 (P22 · Bảo vệ đồng bộ danh mục)
++
++**Ngày:** 2026-11-22. Chỉ đánh dấu “hoàn thành” khi nghiệp vụ chạy đủ và đã nghiệm thu kiểm thử tích hợp, không chỉ khi file mã nguồn xuất hiện.
++
++| Phân loại | Số mục | Ý nghĩa |
++|---|---:|---|
++| **Đã có mã nền / triển khai một phần** | **29/29** | Toàn bộ 29 mục có dấu vết triển khai trong mã; không có nghĩa là đã chạy production |
++| **Chưa bắt đầu lập trình** | **0/29** | Toàn bộ 29 mục có mã nền từ P21 |
++| **Đã nghiệm thu đầy đủ** | **0/29** | Thiếu typecheck/build toàn dự án, kiểm thử MongoDB/NCC và nghiệm thu bảo mật |
++| **Còn phải hoàn thiện/nghiệm thu** | **29/29** | Chức năng một phần vẫn cần kiểm thử và hoàn thiện nghiệp vụ |
++
++**Bốn đợt 11 mục đã bắt đầu đủ:** P18 (C10, A09, X03), P19 (X04, A12, A10), P20 (X05, X06, X07), P21 (A11, X08).
++
++## Thay đổi P22
++
++**C02:** Quản trị có nút "Xem trước đồng bộ" và "Xác nhận đồng bộ". Nếu nhà cung cấp trả danh mục thiếu hơn 10% so với dịch vụ hiện tại, server từ chối đồng bộ; không áp dụng trạng thái ngừng cung cấp hàng loạt từ phản hồi nghi vấn. Có thêm fencing lease token và bộ test offline. Chưa hỗ trợ phê duyệt thay đổi danh mục lớn theo quy trình đặc biệt; chưa chạy thử với NCC/MongoDB thật.
++
++**Tổng trạng thái tại P22:** 29/29 có mã nền, 0/29 được nghiệm thu đầy đủ, 29/29 còn phải hoàn thiện và nghiệm thu.
++
++## Trạng thái 29 chức năng sau P22
++
++| Mã | Nội dung | Trạng thái | Dấu vết / phần chưa hoàn thiện |
++|---|---|---|---|
++| C01 | NCC SMMv2 | Một phần | `src/services/smm/provider-client.ts`; `src/models/smm-provider.model.ts` | Staging NCC, quản lý secret/khóa trong triển khai thực |
++| C02 | Đồng bộ danh mục và dịch vụ | Một phần | `src/services/smm/catalog.service.ts`; `src/lib/smm/catalog-snapshot.ts` | P22: preview chênh lệch và chặn rơi >10%, lease token chống race; vẫn cần nghiệm thu MongoDB và xử lý đồng bộ lỗi một phần |
++| C03 | Giá và lợi nhuận | Một phần | `src/services/smm/pricing.service.ts`; `src/lib/smm/core.ts` | Snapshot ở giao dịch mua thật, đối chiếu chi phí |
++| C04 | Giao diện đặt đơn SMM | Một phần | `src/app/smm/page.tsx` | Mẫu đơn động và checkout thật chưa mở |
++| C05 | Thanh toán ví VNHOST | Một phần | `src/services/smm/staging-finance.service.ts`; `smm-wallet-operation.model.ts` | Chỉ QA; thiếu checkout production và DB transaction staging |
++| C06 | Trạng thái và hoàn tiền | Một phần | `src/services/smm/reconciliation.service.ts`; `status-scheduler.service.ts` | Chưa hoàn tiền tự động production, chưa tích hợp NCC đầu-cuối |
++| C07 | Hủy đơn và Refill | Một phần | `src/services/smm/aftercare.service.ts` | Mới yêu cầu nội bộ, chưa gọi cancel/refill NCC |
++| C08 | Quản trị đơn SMM | Một phần | `src/trpc/routers/admin-smm.router.ts`; `src/app/adminPanel/smm/` | Thiếu workflow admin đầy đủ và RBAC riêng |
++| C09 | API SMMv2 khách/đại lý | Một phần | `src/app/api/v2/route.ts`; `src/services/smm/api-key.service.ts` | Chỉ đọc; chưa có `add/cancel/refill` thực |
++| C10 | Báo cáo lợi nhuận, doanh thu | Một phần | `src/lib/smm/report.ts`; `src/services/smm/report.service.ts`; `/adminPanel/smm/reports` | Có báo cáo QA/production riêng, doanh thu sổ ví, giá vốn ước tính; chưa có chi phí NCC thực và chưa kiểm thử database |
++| A01 | Đặt lịch chạy đơn | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, chưa có scheduler chạy thật |
++| A02 | Dripfeed | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, thiếu batch worker/settlement |
++| A03 | Nhiều link / bulk | Một phần | `/smm/plan` | Chưa tạo nhiều đơn hoặc giữ ngân sách production |
++| A04 | AI hỗ trợ tạo bình luận | Một phần | `src/services/smm/assistant.service.ts`; `/smm/assistant` | Đã có bản nháp 1–5 câu; chưa kiểm thử provider AI staging / kiểm duyệt thực |
++| A05 | Giá VIP/CTV/đại lý | Một phần | `src/models/smm-customer-tier.model.ts`; `pricing.service.ts` | Chưa kiểm chứng checkout, chống biến đổi snapshot |
++| A06 | AI Chat tư vấn SMM | Một phần | `src/lib/smm/ai-assistant.ts`; `/smm/assistant` | Đọc catalog công khai, chưa test AI provider thực / chính xác dữ liệu |
++| A07 | Email/Telegram đơn SMM | Một phần | `src/services/smm/notification.service.ts` | Chưa nối sự kiện production/runner gửi thật |
++| A08 | Coupon, affiliate, khuyến mãi | Một phần | `src/services/smm/catalog.service.ts` (preview coupon) | Thiếu consume/refund coupon và affiliate khi đơn thật |
++| A09 | Ticket quick replies/note/translate | Một phần | `src/models/ticket-admin-tool.model.ts`; `src/components/tickets/AdminTicketHelpers.tsx`; `adminTicket` router | Mẫu, ghi chú nội bộ và dịch bản nháp (opt-in); chưa nghiệm thu MongoDB/AI hoặc RBAC chi tiết |
++| A10 | Import SMMPANEL2 chọn lọc | Một phần | `scripts/smm-legacy-sanitize.py`; `scripts/smm-legacy-import-staging.ts`; `smm-legacy-staged-row.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| A11 | Child Panel | Một phần | `src/models/smm-tenant.model.ts`; `src/services/smm/child-panel.service.ts`; `/smm/child`, `/adminPanel/smm/child` | Mới lưu tenant + nhận diện domain DNS TXT; chưa cấp SSL, định tuyến domain, tenant checkout, phân quyền tenant và xử lý tiền |
++| A12 | API quản trị xử lý đơn thủ công | Một phần | `src/app/api/internal/smm/manual-orders/route.ts`; `smm-manual-review-event.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X02 | Đa tiền tệ | Một phần | `src/services/smm/currency.service.ts`; `smm-display-rate.model.ts` | Chỉ tỷ giá hiển thị SMM, chưa hỗ trợ toàn site |
++| X03 | Đa ngôn ngữ | Một phần | `src/lib/smm/i18n.ts`; `src/components/smm/SmmLocaleProvider.tsx`; `src/app/smm/layout.tsx` | Việt/Anh cho danh mục, batch, AI SMM; chưa phủ toàn bộ VNHOST/admin, SEO/route locale |
++| X04 | Phân quyền admin chi tiết | Một phần | `src/services/smm/admin-rbac.service.ts`; `src/app/adminPanel/smm/access` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X05 | Quản lý phiên nâng cao | Một phần | `src/models/auth-browser-session.model.ts`, `src/services/smm/session-control.service.ts`, `/smm/sessions` | Registry opt-in, cấp/thu hồi token theo thiết bị; chưa chạy DB, chưa ngắt Socket.IO đã kết nối, thiếu step-up và rollout production |
++| X06 | Menu/theme động | Một phần | `src/lib/smm/menu.ts`, `src/services/smm/menu.service.ts`, `/adminPanel/smm/menu`, `SmmNavigation` | Chỉ SMM menu + màu nhấn; chưa cấu hình toàn VNHOST; chưa nghiệm thu DB |
++| X07 | Dọn log/UTM | Một phần | `src/models/smm-utm-daily.model.ts`, `src/services/smm/utm.service.ts`, `/adminPanel/smm/attribution` | Chỉ thống kê UTM sau consent và TTL 90 ngày; chưa triển khai quy tắc dọn log tạm tổng quát |
++| X08 | Admin hỗ trợ phiên khách | Một phần | `src/models/smm-support-grant.model.ts`; `src/services/smm/support-access.service.ts`; `/smm/support`, `/adminPanel/smm/support` | Yêu cầu khách duyệt trước, admin chỉ xem snapshot SMM đã lọc 15 phút; chưa nghiệm thu MongoDB/RBAC staging; không có đăng nhập hộ vào tài khoản khách |
++
++## Cụ thể P21
++
++**A11 Child Panel**: một tenant/owner, `slug` và domain unique, tạo DNS TXT chứng minh quyền kiểm soát, trạng thái `PENDING_DOMAIN` → `VERIFIED`, admin có thể tạm dừng. Chỉ là đăng ký cấu hình và xác minh DNS, không chạy bộ máy cung cấp website, không định tuyến hostname hoặc bán hàng/thu tiền qua child domain. Flag `SMM_CHILD_PANEL_ENABLED=false`.
++
++**X08 Hỗ trợ có ủy quyền**: admin VNHOST có quyền SMM `support.view` gửi yêu cầu ghi rõ lý do; khách chỉ duyệt yêu cầu của chính mình, có quyền từ chối/thu hồi; quyền chỉ xem tồn tại 15 phút. Server chỉ trả `username`, tổng số đơn SMM, ID/trạng thái/thời gian 5 đơn gần nhất. Không có cookie/JWT, email, số dư, link đơn, mật khẩu, quyền đổi tài khoản hay hành động tài chính. Nhật ký yêu cầu/đồng ý nằm trong hồ sơ; mỗi lượt xem ghi riêng, khách thấy 30 lượt xem gần nhất. Flag `SMM_SUPPORT_ACCESS_ENABLED=false`.
++
++**Tương thích P20**: menu lưu từ P20 có 7 mục được nâng cấp thêm `child`/`support` mà không mất thứ tự/trạng thái cũ; 2 mục mới mặc định ẩn. Không sửa module thanh toán và order của VNHOST.
++
++**Kiểm thử còn thiếu**: cần chạy MongoDB replica set staging, kiểm tra unique/TTL index P21, kiểm thử đồng thời approve/revoke/view, DNS TXT thật, typecheck/Next.js build với đủ dependencies và kiểm tra an ninh. A11 đặc biệt vẫn thiếu provisioning DNS/SSL/domain routing, tenant checkout và cách ly giao dịch từng tenant.
+--- /dev/null
++++ b/docs/SMM_PHASE22_CHANGED_FILES.md
+@@ -0,0 +1,16 @@
++# P22 source files changed relative to P21
++
++Changed/new files: **12**.
++
++- `SMM_P22_RELEASE_NOTES.md` — new
++- `docs/SMM_IMPLEMENTATION_PHASE22_PROGRESS.md` — new
++- `docs/SMM_P22_STATUS_29.md` — new
++- `package.json` — modified
++- `scripts/smm-test-register.mjs` — new
++- `scripts/smm-test-resolver.mjs` — new
++- `src/app/adminPanel/smm/page.tsx` — modified
++- `src/lib/smm/catalog-snapshot.ts` — new
++- `src/models/smm-provider.model.ts` — modified
++- `src/services/smm/catalog.service.ts` — modified
++- `src/trpc/routers/admin-smm.router.ts` — modified
++- `tests/smm-p22-catalog-snapshot.test.mjs` — new
+--- a/package.json
++++ b/package.json
+@@ -21,7 +21,8 @@
+     "format:jsx-readable:check": "node scripts/format-readable-jsx.cjs --check",
+     "test:marketplace:escrow-v43": "node --test tests/marketplace-escrow-v43.test.mjs tests/marketplace-policy.test.mjs",
+     "db:preview:marketplace-escrow-v43": "tsx scripts/marketplace-escrow-v43-migration.ts",
+-    "lint:strict": "eslint --rule \"@typescript-eslint/no-explicit-any:error\" --rule \"react-hooks/set-state-in-effect:error\" --rule \"@typescript-eslint/no-require-imports:error\""
++    "lint:strict": "eslint --rule \"@typescript-eslint/no-explicit-any:error\" --rule \"react-hooks/set-state-in-effect:error\" --rule \"@typescript-eslint/no-require-imports:error\"",
++    "test:smm:offline": "node --experimental-strip-types --import ./scripts/smm-test-register.mjs --test tests/smm-*.test.mjs"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+--- /dev/null
++++ b/scripts/smm-test-register.mjs
+@@ -0,0 +1,2 @@
++import { register } from "node:module"
++register("./smm-test-resolver.mjs", import.meta.url)
+--- /dev/null
++++ b/scripts/smm-test-resolver.mjs
+@@ -0,0 +1,10 @@
++/** Node 22 test-only ESM resolver. Resolves extensionless TS *relative* imports
++ * used by pure modules; does not alter Next.js, package imports or production code.
++ */
++export async function resolve(specifier, context, nextResolve) {
++  if (context.parentURL?.endsWith(".ts") && /^\.{1,2}\//.test(specifier) &&
++      !/\.[a-z0-9]+(?:[?#]|$)/i.test(specifier)) {
++    return nextResolve(`${specifier}.ts`, context)
++  }
++  return nextResolve(specifier, context)
++}
+--- a/src/app/adminPanel/smm/page.tsx
++++ b/src/app/adminPanel/smm/page.tsx
+@@ -11,14 +11,28 @@
+   const services = useQuery(trpc.adminSmm.services.queryOptions())
+   const [form, setForm] = useState(baseInput)
+   const [message, setMessage] = useState("")
++  const [catalogPreviews, setCatalogPreviews] = useState<Record<string, {
++    incoming: number; existing: number; newServices: number; missing: number;
++    missingBps: number; missingSample: string[]; blocked: boolean; reason: string | null
++  }>>({})
+   const reload = async () => { await Promise.all([providers.refetch(), services.refetch()]) }
+   const create = useMutation(trpc.adminSmm.createProvider.mutationOptions({ onSuccess: async () => { setForm(baseInput); setMessage("Đã thêm NCC (chưa kích hoạt)"); await reload() } }))
+-  const update = useMutation(trpc.adminSmm.updateProvider.mutationOptions({ onSuccess: reload }))
++  const update = useMutation(trpc.adminSmm.updateProvider.mutationOptions({ onSuccess: async (_, variables) => {
++    setCatalogPreviews(prev => { const next = { ...prev }; delete next[variables.id]; return next })
++    await reload()
++  } }))
+   const test = useMutation(trpc.adminSmm.testConnection.mutationOptions({ onSuccess: r => setMessage(`NCC phản hồi: ${r.balance} ${r.currency}`) }))
+-  const sync = useMutation(trpc.adminSmm.sync.mutationOptions({ onSuccess: async r => { setMessage(`Đã đồng bộ ${r.processed} dịch vụ`); await reload() } }))
++  const previewSync = useMutation(trpc.adminSmm.previewSync.mutationOptions({
++    onSuccess: (r, variables) => setCatalogPreviews(prev => ({ ...prev, [variables.id]: r })),
++  }))
++  const sync = useMutation(trpc.adminSmm.sync.mutationOptions({ onSuccess: async (r, variables) => {
++    setMessage(`Đã đồng bộ ${r.processed} dịch vụ; ${r.preview.newServices} mới, ${r.preview.missing} ngừng cung cấp`)
++    setCatalogPreviews(prev => { const next = { ...prev }; delete next[variables.id]; return next })
++    await reload()
++  } }))
+   const visibility = useMutation(trpc.adminSmm.visibility.mutationOptions({ onSuccess: reload }))
+-  const error = create.error || update.error || test.error || sync.error || visibility.error || providers.error || services.error
+-  const busy = create.isPending || update.isPending || test.isPending || sync.isPending || visibility.isPending
++  const error = create.error || update.error || test.error || previewSync.error || sync.error || visibility.error || providers.error || services.error
++  const busy = create.isPending || update.isPending || test.isPending || previewSync.isPending || sync.isPending || visibility.isPending
+   return <main className="space-y-6 p-4 sm:p-6">
+     <header className="space-y-2"><h1 className="text-2xl font-semibold">SMM · Nhà cung cấp và danh mục</h1>
+       <p className="text-sm text-muted-foreground">Quản trị SMM độc lập. Chưa mở giao dịch thật, hoàn tiền hay gửi đơn. Chế độ hiện tại: <strong>{info?.mode ?? "đang tải"}</strong>.</p></header>
+@@ -56,11 +70,27 @@
+           <p className="text-xs">{p.enabled ? "Đang bật" : "Đang tắt"} · {p.currency} · FX {p.fxVndPerCurrency} · Markup {p.markupBps / 100}%</p>
+           {p.lastSyncError && <p className="text-xs text-destructive">Lỗi lần trước: {p.lastSyncError}</p>}
+         </div>
+-        <div className="flex flex-wrap gap-2"><button disabled={busy || info?.mode === "disabled"} onClick={() => test.mutate({ id: p.id })} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Kiểm tra</button><button disabled={busy || info?.mode === "disabled"} onClick={() => sync.mutate({ id: p.id })} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Đồng bộ</button>
+-          <button disabled={busy || info?.mode === "disabled"} onClick={() => update.mutate({ id: p.id, enabled: !p.enabled })} className="rounded border px-3 py-2 text-sm disabled:opacity-50">{p.enabled ? "Tắt" : "Bật"}</button></div>
++        <div className="flex flex-wrap gap-2">
++          <button disabled={busy || info?.mode === "disabled"} onClick={() => test.mutate({ id: p.id })} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Kiểm tra</button>
++          <button disabled={busy || info?.mode === "disabled"} onClick={() => previewSync.mutate({ id: p.id })} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Xem trước đồng bộ</button>
++          <button disabled={busy || info?.mode === "disabled" || !catalogPreviews[p.id] || catalogPreviews[p.id]?.blocked === true}
++            onClick={() => {
++              const diff = catalogPreviews[p.id]
++              if (!diff) return
++              if (window.confirm(`Đồng bộ ${diff.incoming} dịch vụ? ${diff.newServices} mới, ${diff.missing} sẽ ngừng khả dụng. VNHOST giữ nguyên trạng thái ẩn/hiện đã duyệt.`)) sync.mutate({ id: p.id })
++            }} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Xác nhận đồng bộ</button>
++          <button disabled={busy || info?.mode === "disabled"} onClick={() => update.mutate({ id: p.id, enabled: !p.enabled })} className="rounded border px-3 py-2 text-sm disabled:opacity-50">{p.enabled ? "Tắt" : "Bật"}</button>
++          {catalogPreviews[p.id] && <p className="w-full text-xs" role="status">
++            NCC trả {catalogPreviews[p.id].incoming} dịch vụ; hiện có {catalogPreviews[p.id].existing},
++            thêm {catalogPreviews[p.id].newServices}, thiếu {catalogPreviews[p.id].missing} ({(catalogPreviews[p.id].missingBps / 100).toFixed(2)}%).
++            {catalogPreviews[p.id].blocked
++              ? <span className="font-semibold text-destructive"> TẠM CHẶN: {catalogPreviews[p.id].reason}</span>
++              : <span> Đã vượt qua kiểm tra chênh lệch, cần xác nhận để ghi.</span>}
++          </p>}
++        </div>
+       </article>)}</section>
+     <section className="space-y-3"><h2 className="font-semibold">Dịch vụ đã đồng bộ ({services.data?.length ?? 0})</h2>
+-      <p className="text-xs text-muted-foreground">Mặc định mọi dịch vụ mới bị ẩn. Chỉ bật sau khi kiểm duyệt và xác nhận đơn giá.</p>
++      <p className="text-xs text-muted-foreground">Mặc định mọi dịch vụ mới bị ẩn. Chỉ bật sau khi kiểm duyệt và xác nhận đơn giá. Một lượt đồng bộ làm biến mất quá 10% dịch vụ đang khả dụng sẽ bị chặn tự động.</p>
+       {services.data?.map(s => <article key={s.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-sm">
+         <div><strong>{s.name}</strong><p className="text-muted-foreground">ID NCC {s.externalId} · {s.type} · {s.ratePerThousand}/1.000 · {s.min}–{s.max} · {s.available ? "Khả dụng" : "Ngừng cung cấp"}</p></div>
+         <button disabled={busy || !s.available} onClick={() => visibility.mutate({ id: s.id, visible: !s.visible })} className="rounded border px-3 py-2 text-sm disabled:opacity-50">{s.visible ? "Ẩn" : "Duyệt hiển thị"}</button>
+--- /dev/null
++++ b/src/lib/smm/catalog-snapshot.ts
+@@ -0,0 +1,54 @@
++/**
++ * Pure fail-closed snapshot guard for SMM provider catalog sync.
++ * A provider may return a syntactically valid but truncated services array.
++ * Never let that silently retire a large portion of previously available items.
++ */
++export const SMM_MAX_CATALOG_DROP_BPS = 1000 // 10% of currently available supplier IDs
++export const SMM_CATALOG_SAMPLE_LIMIT = 12
++
++export type SmmCatalogSyncPreview = {
++  incoming: number
++  existing: number
++  newServices: number
++  unchanged: number
++  missing: number
++  missingBps: number
++  missingSample: string[]
++  blocked: boolean
++  reason: string | null
++}
++
++/** Inputs are externally validated, unique upstream IDs; never accept duplicate snapshots. */
++export function planSmmCatalogSnapshot(
++  existingIds: readonly string[], incomingIds: readonly string[],
++  maxDropBps: number = SMM_MAX_CATALOG_DROP_BPS
++): SmmCatalogSyncPreview {
++  if (!Number.isSafeInteger(maxDropBps) || maxDropBps < 0 || maxDropBps > 10000) {
++    throw new Error("Giới hạn giảm danh mục không hợp lệ")
++  }
++  if (incomingIds.length < 1 || incomingIds.length > 20000 || existingIds.length > 20000) {
++    throw new Error("Danh mục NCC rỗng hoặc quá giới hạn 20.000 dịch vụ")
++  }
++  const validId = (value: unknown): value is string =>
++    typeof value === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(value)
++  if (![...existingIds, ...incomingIds].every(validId)) {
++    throw new Error("Mã dịch vụ NCC không hợp lệ")
++  }
++  const existing = new Set(existingIds)
++  const incoming = new Set(incomingIds)
++  if (existing.size !== existingIds.length || incoming.size !== incomingIds.length) {
++    throw new Error("Danh mục chứa mã dịch vụ trùng")
++  }
++  let unchanged = 0
++  for (const id of incoming) if (existing.has(id)) unchanged++
++  const missingIds = [...existing].filter(id => !incoming.has(id)).sort()
++  const missing = missingIds.length
++  const missingBps = existing.size ? Math.ceil(missing * 10000 / existing.size) : 0
++  const blocked = existing.size > 0 && missingBps > maxDropBps
++  return {
++    incoming: incoming.size, existing: existing.size,
++    newServices: incoming.size - unchanged, unchanged, missing, missingBps,
++    missingSample: missingIds.slice(0, SMM_CATALOG_SAMPLE_LIMIT), blocked,
++    reason: blocked ? `Danh mục NCC thiếu ${missing}/${existing.size} dịch vụ (${(missingBps / 100).toFixed(2)}%), vượt ngưỡng ${(maxDropBps / 100).toFixed(2)}%. Không thay đổi dữ liệu; kiểm tra nguồn NCC trước.` : null,
++  }
++}
+--- a/src/models/smm-provider.model.ts
++++ b/src/models/smm-provider.model.ts
+@@ -12,6 +12,7 @@
+   ctvDiscountBps: number
+   agencyDiscountBps: number
+   syncLeaseUntil?: Date | null
++  syncLeaseToken?: string | null
+   lastSyncedAt?: Date | null
+   lastSyncError?: string | null
+ }
+@@ -27,6 +28,7 @@
+   ctvDiscountBps: { type: Number, min: 0, max: 1000000, default: 0 },
+   agencyDiscountBps: { type: Number, min: 0, max: 1000000, default: 0 },
+   syncLeaseUntil: { type: Date, default: null },
++  syncLeaseToken: { type: String, default: null, maxlength: 50 },
+   lastSyncedAt: { type: Date, default: null },
+   lastSyncError: { type: String, default: null, maxlength: 500 },
+ }, { timestamps: true, collection: "smm_providers" })
+--- a/src/services/smm/catalog.service.ts
++++ b/src/services/smm/catalog.service.ts
+@@ -1,4 +1,5 @@
+ import { Types } from "mongoose"
++import { randomUUID } from "node:crypto"
+ import { TRPCError } from "@trpc/server"
+ import { connectDB } from "@/lib/db"
+ import { encryptValue } from "@/lib/encryption"
+@@ -9,6 +10,7 @@
+ import { callSmmProvider, parseUpstreamServices, providerAllowlist } from "./provider-client"
+ import { validateCouponForUser } from "@/services/coupon.service"
+ import { getUserSmmTier, priceMarkupForTier } from "./pricing.service"
++import { planSmmCatalogSnapshot } from "@/lib/smm/catalog-snapshot"
+ 
+ function idOrFail(id: string) {
+   if (!Types.ObjectId.isValid(id)) throw new TRPCError({ code: "BAD_REQUEST", message: "ID không hợp lệ" })
+@@ -45,17 +47,44 @@
+   return { id: String(result._id), enabled: result.enabled }
+ }
+ 
++/** Read-only preview against the currently available supplier IDs. No catalog writes. */
++export async function adminPreviewSmmProviderSync(providerId: string) {
++  await connectDB()
++  const id = idOrFail(providerId)
++  const provider = await SmmProvider.findById(id).select("+encryptedApiKey")
++  if (!provider) throw new TRPCError({ code: "NOT_FOUND", message: "Không tìm thấy NCC" })
++  const incoming = parseUpstreamServices(await callSmmProvider(provider, "services"))
++  const existing = await SmmService.find({ providerId: id, available: true }).select("externalId").lean()
++  return planSmmCatalogSnapshot(existing.map(s => s.externalId), incoming.map(s => s.externalId))
++}
++
++/**
++ * Fail-closed incremental catalog sync. The preview is ALWAYS recalculated on the
++ * server before any writes; an admin's earlier UI preview cannot override the guard.
++ * A unique lease token prevents an expired job from unlocking a newer sync.
++ * Writes are not an all-or-nothing Mongo transaction: if a bulk write fails, do
++ * not retire stale records and preserve an error for manual review.
++ */
+ export async function adminSyncSmmProvider(providerId: string) {
+   await connectDB()
+   const now = new Date()
++  const leaseToken = randomUUID()
++  const leaseUntil = new Date(now.getTime() + 15 * 60_000)
+   const lease = await SmmProvider.findOneAndUpdate({
+     _id: idOrFail(providerId),
+     $or: [{ syncLeaseUntil: null }, { syncLeaseUntil: { $lte: now } }],
+-  }, { $set: { syncLeaseUntil: new Date(now.getTime() + 120_000) } }, { new: true }).select("+encryptedApiKey")
++  }, { $set: { syncLeaseUntil: leaseUntil, syncLeaseToken: leaseToken } }, { new: true }).select("+encryptedApiKey")
+   if (!lease) throw new TRPCError({ code: "CONFLICT", message: "Đang đồng bộ hoặc NCC không tồn tại" })
+   try {
+     const result = parseUpstreamServices(await callSmmProvider(lease, "services"))
+-    if (!result.length) throw new Error("Danh mục NCC trống, tạm giữ catalog cũ")
++    const current = await SmmService.find({ providerId: lease._id, available: true }).select("externalId").lean()
++    const preview = planSmmCatalogSnapshot(current.map(s => s.externalId), result.map(s => s.externalId))
++    if (preview.blocked) throw new Error(preview.reason ?? "Danh mục thay đổi bất thường")
++    // An expired worker must never continue changing a catalog under a newer lease.
++    const ownsLeaseBeforeWrite = await SmmProvider.exists({
++      _id: lease._id, syncLeaseToken: leaseToken, syncLeaseUntil: { $gt: new Date() },
++    })
++    if (!ownsLeaseBeforeWrite) throw new Error("Lease đồng bộ NCC đã hết hạn")
+     const stamp = new Date()
+     const categories = [...new Set(result.map(s => s.category))]
+     for (const category of categories) {
+@@ -64,27 +93,37 @@
+     }
+     const categoryRows = await SmmCategory.find({ providerId: lease._id }).select("_id externalName").lean()
+     const refs = new Map(categoryRows.map(c => [c.externalName, c._id]))
+-    if (result.length) {
+-      const operations = result.map(s => ({ updateOne: {
+-        filter: { providerId: lease._id, externalId: s.externalId },
+-        update: {
+-          $set: { categoryId: refs.get(s.category), name: s.name, min: s.min, max: s.max,
+-            type: s.type, ratePerThousand: s.rate, canRefill: s.refill, canCancel: s.cancel,
+-            canDripfeed: s.dripfeed, available: true, lastSyncedAt: stamp },
+-          $setOnInsert: { providerId: lease._id, externalId: s.externalId, visible: false },
+-        }, upsert: true,
+-      } }))
+-      await SmmService.bulkWrite(operations, { ordered: false })
+-    }
+-    // Preserve visibility but mark stale upstream services unavailable.
+-    await SmmService.updateMany({ providerId: lease._id, lastSyncedAt: { $ne: stamp } }, { $set: { available: false } })
+-    await SmmProvider.updateOne({ _id: lease._id }, { $set: { lastSyncedAt: stamp, lastSyncError: null } })
+-    return { processed: result.length, categories: categories.length, syncedAt: stamp }
++    const operations = result.map(s => ({ updateOne: {
++      filter: { providerId: lease._id, externalId: s.externalId },
++      update: {
++        $set: { categoryId: refs.get(s.category), name: s.name, min: s.min, max: s.max,
++          type: s.type, ratePerThousand: s.rate, canRefill: s.refill, canCancel: s.cancel,
++          canDripfeed: s.dripfeed, available: true, lastSyncedAt: stamp },
++        $setOnInsert: { providerId: lease._id, externalId: s.externalId, visible: false },
++      }, upsert: true,
++    } }))
++    await SmmService.bulkWrite(operations, { ordered: false })
++    const ownsLeaseBeforeRetirement = await SmmProvider.exists({
++      _id: lease._id, syncLeaseToken: leaseToken, syncLeaseUntil: { $gt: new Date() },
++    })
++    if (!ownsLeaseBeforeRetirement) throw new Error("Lease NCC hết hạn trước khi vô hiệu hóa dịch vụ cũ")
++    // Retire stale entries only after a complete successful write, never on a partial supplier reply.
++    // The generation stamp keeps manually approved visibility unchanged.
++    await SmmService.updateMany({ providerId: lease._id, available: true, lastSyncedAt: { $ne: stamp } },
++      { $set: { available: false } })
++    await SmmProvider.updateOne({ _id: lease._id, syncLeaseToken: leaseToken },
++      { $set: { lastSyncedAt: stamp, lastSyncError: null } })
++    return { processed: result.length, categories: categories.length, syncedAt: stamp, preview }
+   } catch (error) {
+-    await SmmProvider.updateOne({ _id: lease._id }, { $set: { lastSyncError: error instanceof Error ? error.message.slice(0, 300) : "Lỗi đồng bộ" } })
++    // Error details never include supplier keys or raw response JSON.
++    const safeReason = error instanceof Error && /Danh mục NCC thiếu/.test(error.message)
++      ? error.message.slice(0, 300) : "Đồng bộ NCC thất bại; cần kiểm tra nguồn và thử lại"
++    await SmmProvider.updateOne({ _id: lease._id, syncLeaseToken: leaseToken },
++      { $set: { lastSyncError: safeReason } })
+     throw error
+   } finally {
+-    await SmmProvider.updateOne({ _id: lease._id }, { $set: { syncLeaseUntil: null } })
++    await SmmProvider.updateOne({ _id: lease._id, syncLeaseToken: leaseToken },
++      { $set: { syncLeaseUntil: null, syncLeaseToken: null } })
+   }
+ }
+ 
+--- a/src/trpc/routers/admin-smm.router.ts
++++ b/src/trpc/routers/admin-smm.router.ts
+@@ -8,7 +8,7 @@
+ import { getSmmAdminReport } from "@/services/smm/report.service"
+ import { createTRPCRouter, adminProcedure } from "../init"
+ import { consumeRateLimit, mutationLimiter, composeKey } from "@/lib/rate-limit"
+-import { adminCreateSmmProvider, adminListSmmProviders, adminListSmmServices, adminSetSmmVisibility, adminSyncSmmProvider, adminTestSmmProvider, adminUpdateSmmProvider } from "@/services/smm/catalog.service"
++import { adminCreateSmmProvider, adminListSmmProviders, adminListSmmServices, adminSetSmmVisibility, adminSyncSmmProvider, adminPreviewSmmProviderSync, adminTestSmmProvider, adminUpdateSmmProvider } from "@/services/smm/catalog.service"
+ import { smmMode } from "@/lib/smm/core"
+ import { insertLog } from "@/services/log.service"
+ import { adminSetSmmTierDiscounts, adminSetUserSmmTier } from "@/services/smm/pricing.service"
+@@ -101,6 +101,11 @@
+     await consumeRateLimit(mutationLimiter, composeKey("admin.smm.test", String(ctx.user._id)), "test")
+     return adminTestSmmProvider(input.id)
+   }),
++  previewSync: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.write"); return next({ ctx }) })
++    .input(z.object({ id }).strict()).mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.preview-sync", String(ctx.user._id)), "preview-sync")
++      return adminPreviewSmmProviderSync(input.id)
++    }),
+   sync: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.write"); return next({ ctx }) }).input(z.object({ id }).strict()).mutation(async ({ ctx, input }) => {
+     await consumeRateLimit(mutationLimiter, composeKey("admin.smm.sync", String(ctx.user._id)), "sync")
+     const result = await adminSyncSmmProvider(input.id)
+--- /dev/null
++++ b/tests/smm-p22-catalog-snapshot.test.mjs
+@@ -0,0 +1,65 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import {
++  planSmmCatalogSnapshot, SMM_MAX_CATALOG_DROP_BPS,
++} from "../src/lib/smm/catalog-snapshot.ts"
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++const services = count => Array.from({ length: count }, (_, index) => `service-${index}`)
++
++test("first sync creates services without false deletion alarms", () => {
++  const p = planSmmCatalogSnapshot([], ["s1", "s2"])
++  assert.deepEqual({ new: p.newServices, absent: p.missing, blocked: p.blocked }, { new: 2, absent: 0, blocked: false })
++})
++test("normal sync retains old upstream IDs and accepts small explicit removal", () => {
++  const old = services(100)
++  const incoming = [...old.slice(0, 93), "service-new"]
++  const p = planSmmCatalogSnapshot(old, incoming)
++  assert.equal(p.missing, 7)
++  assert.equal(p.newServices, 1)
++  assert.equal(p.missingBps, 700)
++  assert.equal(p.blocked, false)
++})
++test("truncated catalog fails closed and reports bounded deterministic missing sample", () => {
++  const p = planSmmCatalogSnapshot(services(1000), services(5))
++  assert.equal(p.missing, 995)
++  assert.equal(p.blocked, true)
++  assert.equal(p.missingSample.length, 12)
++  assert.equal(p.reason.includes("995/1000"), true)
++})
++test("boundary exactly 10 percent passes but above threshold is blocked", () => {
++  assert.equal(SMM_MAX_CATALOG_DROP_BPS, 1000)
++  assert.equal(planSmmCatalogSnapshot(services(10), services(9)).blocked, false)
++  assert.equal(planSmmCatalogSnapshot(services(10), services(8)).blocked, true)
++})
++test("empty or duplicate supplier responses cannot retire existing catalog", () => {
++  assert.throws(() => planSmmCatalogSnapshot(["s1"], []), /rỗng/)
++  assert.throws(() => planSmmCatalogSnapshot(["s1"], ["s1", "s1"]), /trùng/)
++  assert.throws(() => planSmmCatalogSnapshot(["s1", "s1"], ["s1"]), /trùng/)
++  assert.throws(() => planSmmCatalogSnapshot([], ["unsafe url"]), /không hợp lệ/)
++})
++test("max service count and guard thresholds are bounded", () => {
++  assert.throws(() => planSmmCatalogSnapshot([], services(20001)), /20.000/)
++  assert.throws(() => planSmmCatalogSnapshot([], ["ok"], -1), /Giới hạn/)
++  assert.throws(() => planSmmCatalogSnapshot([], ["ok"], 10001), /Giới hạn/)
++})
++test("server checks snapshot again immediately before writes and does not retire on bulk failure", () => {
++  const source = read("src/services/smm/catalog.service.ts")
++  assert.match(source, /const preview = planSmmCatalogSnapshot\(current\.map/)
++  assert.match(source, /if \(preview\.blocked\) throw/)
++  const bulk = source.indexOf("await SmmService.bulkWrite(operations")
++  const retire = source.indexOf("await SmmService.updateMany({ providerId: lease._id, available: true")
++  assert.ok(bulk > 0 && retire > bulk)
++  assert.match(source, /syncLeaseToken: leaseToken/)
++  assert.match(source, /ownsLeaseBeforeWrite/)
++  assert.match(source, /ownsLeaseBeforeRetirement/)
++})
++test("preview requires SMM admin permission and UI confirmation", () => {
++  const router = read("src/trpc/routers/admin-smm.router.ts")
++  const ui = read("src/app/adminPanel/smm/page.tsx")
++  assert.match(router, /previewSync: adminProcedure\.use/)
++  assert.match(router, /preview-sync/)
++  assert.match(ui, /Xem trước đồng bộ/)
++  assert.match(ui, /catalogPreviews\[p.id\]\?\.blocked === true/)
++  assert.match(ui, /window\.confirm/)
++})

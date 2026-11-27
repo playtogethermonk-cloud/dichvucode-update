@@ -1,0 +1,615 @@
+/*
+ * Next.js admin route isolation.
+ * The public VNHOST shell intentionally uses the same class names as the
+ * legacy cPanel template. This file is loaded last on /cpanel and restores
+ * the exact vnhost.zip layout contract without importing public shell rules.
+ */
+html.vnhost-admin-route,
+html.vnhost-admin-route body {
+  min-height: 100%;
+}
+
+html.vnhost-admin-route body.vnhost-admin-body {
+  margin: 0;
+  background-color: var(--default-body-bg-color);
+}
+
+html.vnhost-admin-route .legacy-admin-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: transparent;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .app-header {
+  max-width: 100% !important;
+  width: auto !important;
+  height: 3.75rem !important;
+  position: fixed !important;
+  inset-block-start: 0 !important;
+  inset-inline: 0 !important;
+  top: 0 !important;
+  right: 0 !important;
+  left: 0 !important;
+  overflow: visible !important;
+  transform: none !important;
+  will-change: auto !important;
+  z-index: 100 !important;
+  padding-inline-start: 0 !important;
+  background: var(--header-bg) !important;
+  border-block-end: 1px solid var(--header-border-color) !important;
+  box-shadow: none;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .main-header-container {
+  display: flex !important;
+  align-items: stretch !important;
+  justify-content: space-between !important;
+  height: 100% !important;
+  gap: 0 !important;
+  padding-inline: calc(var(--bs-gutter-x) * 0.5) !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .header-content-left,
+html.vnhost-admin-route .legacy-admin-shell .header-content-right,
+html.vnhost-admin-route .legacy-admin-shell .header-element {
+  display: flex !important;
+  align-items: stretch !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .header-link {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  flex: 0 0 auto !important;
+  margin: 0 !important;
+  padding: 1rem 0.65rem !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--header-prime-color) !important;
+  line-height: normal !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .header-link-icon {
+  width: 1.75rem !important;
+  height: 1.75rem !important;
+  padding: 0.25rem !important;
+  border-radius: 50% !important;
+  font-size: 1.25rem !important;
+  color: var(--header-prime-color) !important;
+  position: relative !important;
+  transform: none !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .layout-setting::before,
+html.vnhost-admin-route .legacy-admin-shell .layout-setting::after {
+  content: none !important;
+  display: none !important;
+}
+
+html.vnhost-admin-route[data-theme-mode='light'] .legacy-admin-shell .dark-layout,
+html.vnhost-admin-route[data-theme-mode='dark'] .legacy-admin-shell .light-layout {
+  display: none !important;
+}
+
+html.vnhost-admin-route[data-theme-mode='light'] .legacy-admin-shell .light-layout,
+html.vnhost-admin-route[data-theme-mode='dark'] .legacy-admin-shell .dark-layout {
+  display: inline-flex !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .sidemenu-toggle[type='button'],
+html.vnhost-admin-route .legacy-admin-shell .side-menu__item[type='button'] {
+  appearance: none;
+  font: inherit;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .sidemenu-toggle[type='button'] {
+  border: 0 !important;
+  background: transparent !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .app-sidebar {
+  width: 15rem !important;
+  height: 100% !important;
+  position: fixed !important;
+  inset-block-start: 0 !important;
+  inset-inline-start: 0 !important;
+  top: 0 !important;
+  bottom: auto !important;
+  left: 0 !important;
+  overflow: visible !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  z-index: 103 !important;
+  background: var(--menu-bg) !important;
+  border-inline-end: 1px solid var(--menu-border-color) !important;
+  transition: all 0.05s ease !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .main-sidebar-header {
+  width: 15rem !important;
+  height: 3.75rem !important;
+  position: fixed !important;
+  inset-block-start: 0 !important;
+  inset-inline-start: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 0.813rem 1.25rem !important;
+  border-inline-end: 1px solid var(--menu-border-color) !important;
+  border-block-end: 1px solid var(--menu-border-color) !important;
+  background: var(--menu-bg) !important;
+  z-index: 9 !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .main-sidebar-header .header-logo img {
+  width: auto !important;
+  max-width: none !important;
+  height: 2rem !important;
+  max-height: 2rem !important;
+  line-height: 2rem !important;
+  object-fit: contain !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .main-sidebar {
+  margin-block-start: 3.72rem !important;
+  padding-block-start: 0.5rem !important;
+  padding-block-end: 5rem !important;
+  height: 100vh !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  position: relative !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .main-menu {
+  margin: 0;
+  padding-inline-start: 0;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .side-menu__item[type='button'] {
+  width: 100% !important;
+  border: 0 !important;
+  background: transparent !important;
+  text-align: start !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .slide-menu[hidden] {
+  display: none !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .slide-menu:not([hidden]) {
+  display: block !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .slide.has-sub.open > .side-menu__item .side-menu__angle {
+  transform: rotate(90deg) !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .main-content.app-content {
+  min-height: calc(100vh - 7.5rem) !important;
+  margin-block-start: 3.75rem !important;
+  margin-block-end: 0 !important;
+  margin-inline-start: 15rem !important;
+  padding: 0 0.5rem !important;
+  transition: all 0.05s ease !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .card.custom-card {
+  width: 100% !important;
+  margin-block-end: 1.5rem !important;
+  position: relative !important;
+  border: 0 !important;
+  border-radius: 0.5rem !important;
+  background-color: var(--custom-white) !important;
+  box-shadow: 0 0.125rem 0 rgba(10, 10, 10, 0.04) !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .card.custom-card.hrm-main-card {
+  border-top-width: 3px !important;
+  border-top-style: solid !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .card.custom-card.hrm-main-card.primary {
+  border-color: var(--primary03) !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .card.custom-card.hrm-main-card.danger {
+  border-color: rgba(var(--danger-rgb), 0.3) !important;
+}
+
+html.vnhost-admin-route .legacy-admin-shell .footer {
+  margin-inline-start: 15rem;
+  border-block-start: 1px solid var(--default-border);
+}
+
+html.vnhost-admin-route .legacy-admin-backdrop {
+  display: none;
+}
+
+@media (min-width: 992px) {
+  html.vnhost-admin-route .legacy-admin-shell .app-header {
+    padding-inline-start: 15rem !important;
+  }
+
+  html.vnhost-admin-route .legacy-admin-shell .app-sidebar {
+    transform: translateX(0) !important;
+  }
+
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .app-sidebar {
+    width: 5rem !important;
+  }
+
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .main-sidebar-header {
+    width: 5rem !important;
+  }
+
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .main-sidebar-header .desktop-logo,
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .main-sidebar-header .desktop-dark,
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .main-sidebar-header .desktop-white,
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .side-menu__label,
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .side-menu__angle,
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .slide__category {
+    display: none !important;
+  }
+
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .main-sidebar-header .toggle-logo {
+    display: block !important;
+  }
+
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .app-header {
+    padding-inline-start: 5rem !important;
+  }
+
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .main-content.app-content,
+  html.vnhost-admin-route[data-toggled='icon-overlay-close'] .legacy-admin-shell .footer {
+    margin-inline-start: 5rem !important;
+  }
+}
+
+@media (max-width: 991.98px) {
+  html.vnhost-admin-route .legacy-admin-shell .app-header {
+    padding-inline-start: 0 !important;
+  }
+
+  html.vnhost-admin-route .legacy-admin-shell .app-sidebar {
+    transform: translateX(-15rem) !important;
+    transition: transform 300ms ease !important;
+  }
+
+  html.vnhost-admin-route[data-toggled='open'] .legacy-admin-shell .app-sidebar {
+    transform: translateX(0) !important;
+  }
+
+  html.vnhost-admin-route .legacy-admin-shell .main-content.app-content {
+    margin-inline-start: 0 !important;
+  }
+
+  html.vnhost-admin-route .legacy-admin-shell .footer {
+    margin-inline-start: 0;
+  }
+
+  html.vnhost-admin-route .legacy-admin-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 102;
+    border: 0;
+    padding: 0;
+    background: rgba(0, 0, 0, 0.45);
+  }
+}
+
+/* Ticket center parity with the legacy VNHost admin interface. */
+html.vnhost-admin-route .vnhost-admin-ticket-list-page .card-header,
+html.vnhost-admin-route .vnhost-admin-ticket-detail .card-header {
+  min-height: 3.75rem;
+}
+
+html.vnhost-admin-route .vnhost-ticket-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  min-width: 2.25rem;
+  border-radius: 50%;
+  color: #fff;
+  background: rgb(var(--primary-rgb));
+  font-size: .72rem;
+  font-weight: 700;
+  letter-spacing: .02em;
+}
+
+html.vnhost-admin-route .vnhost-ticket-avatar.avatar-sm {
+  width: 2rem;
+  height: 2rem;
+  min-width: 2rem;
+}
+
+html.vnhost-admin-route .vnhost-admin-ticket-table-wrap {
+  max-height: min(68vh, 760px);
+  overflow: auto;
+  border: 1px solid var(--default-border);
+  border-radius: .45rem;
+}
+
+html.vnhost-admin-route .vnhost-admin-ticket-table-wrap thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--custom-white);
+}
+
+html.vnhost-admin-route .vnhost-ticket-action-select {
+  width: 4.25rem;
+  min-width: 4.25rem;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+
+html.vnhost-admin-route .vnhost-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+}
+
+html.vnhost-admin-route .vnhost-ticket-customer {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+}
+
+html.vnhost-admin-route .vnhost-ticket-meta-list {
+  display: grid;
+  gap: .75rem;
+  margin: 0 0 1.25rem;
+}
+
+html.vnhost-admin-route .vnhost-ticket-meta-list > div {
+  padding-bottom: .65rem;
+  border-bottom: 1px dashed var(--default-border);
+}
+
+html.vnhost-admin-route .vnhost-ticket-meta-list dt {
+  margin-bottom: .2rem;
+  color: var(--text-muted);
+  font-size: .72rem;
+  font-weight: 500;
+  text-transform: uppercase;
+}
+
+html.vnhost-admin-route .vnhost-ticket-meta-list dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+html.vnhost-admin-route .vnhost-admin-chat-card {
+  overflow: hidden;
+}
+
+html.vnhost-admin-route .vnhost-admin-ticket-thread {
+  min-height: 28rem;
+  max-height: calc(100vh - 24rem);
+  padding: 1.25rem;
+  overflow-y: auto;
+  background: rgba(var(--light-rgb), .45);
+}
+
+html.vnhost-admin-route .vnhost-admin-ticket-thread .ticket-bubble {
+  width: min(78%, 680px);
+}
+
+html.vnhost-admin-route .vnhost-admin-chat-footer {
+  padding: 1rem 1.25rem 1.25rem;
+  background: var(--custom-white);
+}
+
+@media (max-width: 767.98px) {
+  html.vnhost-admin-route .vnhost-admin-ticket-list-page .page-header-breadcrumb,
+  html.vnhost-admin-route .vnhost-admin-ticket-detail .page-header-breadcrumb {
+    gap: .75rem;
+  }
+
+  html.vnhost-admin-route .vnhost-admin-ticket-thread {
+    min-height: 22rem;
+    max-height: 56vh;
+    padding: 1rem;
+  }
+
+  html.vnhost-admin-route .vnhost-admin-ticket-thread .ticket-bubble {
+    width: 92%;
+  }
+}
+
+/* 2026-09-13: admin dashboard recent activity/deposit feeds */
+html.vnhost-admin-route .vnhost-home-feed-card {
+  overflow: hidden;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-card .card-header {
+  min-height: 4.5rem;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-heading-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .6rem;
+  font-size: 1rem;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-heading-icon.primary {
+  color: rgb(var(--primary-rgb));
+  background: rgba(var(--primary-rgb), .12);
+}
+
+html.vnhost-admin-route .vnhost-home-feed-heading-icon.success {
+  color: rgb(var(--success-rgb));
+  background: rgba(var(--success-rgb), .12);
+}
+
+html.vnhost-admin-route .vnhost-home-feed-list {
+  max-height: 31rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-item {
+  display: flex;
+  gap: .85rem;
+  padding: .9rem 1.1rem;
+  border-bottom: 1px solid var(--default-border);
+  transition: background-color .15s ease;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-item:last-child {
+  border-bottom: 0;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-item:hover {
+  background: rgba(var(--light-rgb), .45);
+}
+
+html.vnhost-admin-route .vnhost-home-feed-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 2.45rem;
+  width: 2.45rem;
+  height: 2.45rem;
+  border-radius: .75rem;
+  color: rgb(var(--primary-rgb));
+  background: rgba(var(--primary-rgb), .11);
+  font-size: .75rem;
+  font-weight: 700;
+  letter-spacing: .02em;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-avatar.money {
+  color: rgb(var(--success-rgb));
+  background: rgba(var(--success-rgb), .11);
+  font-size: 1.15rem;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-content {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-message {
+  margin-top: .15rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-time {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: .7rem;
+  white-space: nowrap;
+}
+
+html.vnhost-admin-route .vnhost-home-feed-empty {
+  display: flex;
+  min-height: 12rem;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: .5rem;
+  color: var(--text-muted);
+}
+
+html.vnhost-admin-route .vnhost-home-feed-empty i {
+  font-size: 2rem;
+  opacity: .65;
+}
+
+/* 2026-09-13: hosting history selection, bulk actions and pagination */
+html.vnhost-admin-route .vnhost-hosting-bulkbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  margin-bottom: 1rem;
+  padding: .75rem;
+  border: 1px dashed var(--default-border);
+  border-radius: .55rem;
+  background: rgba(var(--light-rgb), .35);
+}
+
+html.vnhost-admin-route .vnhost-hosting-bulkbar.is-active {
+  border-color: rgba(var(--primary-rgb), .38);
+  background: rgba(var(--primary-rgb), .045);
+}
+
+html.vnhost-admin-route .vnhost-hosting-bulk-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: .5rem;
+  flex: 1 1 auto;
+}
+
+html.vnhost-admin-route .vnhost-hosting-bulk-actions .form-control {
+  width: min(24rem, 100%);
+}
+
+html.vnhost-admin-route .vnhost-hosting-check-cell {
+  width: 2.75rem;
+  min-width: 2.75rem;
+  text-align: center;
+  vertical-align: middle;
+}
+
+html.vnhost-admin-route .vnhost-hosting-selected-row > * {
+  background-color: rgba(var(--primary-rgb), .055) !important;
+}
+
+html.vnhost-admin-route .vnhost-hosting-history td ul {
+  margin-bottom: 0;
+  padding-left: 1.1rem;
+}
+
+html.vnhost-admin-route .vnhost-hosting-history .pagination .page-link {
+  min-width: 2rem;
+  text-align: center;
+}
+
+@media (max-width: 767.98px) {
+  html.vnhost-admin-route .vnhost-home-feed-item {
+    padding: .8rem .85rem;
+  }
+
+  html.vnhost-admin-route .vnhost-home-feed-item .d-flex.align-items-start {
+    flex-direction: column;
+    gap: .2rem !important;
+  }
+
+  html.vnhost-admin-route .vnhost-home-feed-time {
+    white-space: normal;
+  }
+
+  html.vnhost-admin-route .vnhost-hosting-bulkbar,
+  html.vnhost-admin-route .vnhost-hosting-bulk-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  html.vnhost-admin-route .vnhost-hosting-bulk-actions .form-control,
+  html.vnhost-admin-route .vnhost-hosting-bulk-actions .btn {
+    width: 100%;
+  }
+}

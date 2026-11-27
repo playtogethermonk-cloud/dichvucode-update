@@ -1,0 +1,12 @@
+# P40 SHA-256 manifest: changed code/config and new release docs
+# Does not include this manifest itself.
+
+ec21ad8e595da6c8ee4c4ae4839d79aab7c4b6681d6b358da9bac7f8966229d8  .github/workflows/smm-p37-ephemeral-replica-set.yml
+ad59905f79326b3ce2b07bb33097dc9697986cccf5e6e08ad554b7610ea9f7f1  scripts/smm-p37-ephemeral-ci-integration.ts
+a5dbce41f93de7c87567b369fdf4e4c6944a815630da06a5a33b6aa376bf315a  src/lib/smm/ephemeral-ci-balance-trail.ts
+472813349d7a8416689c91ba639975bf7bfb1564dc84f3886c8dcd9e2005430f  tests/smm-p40-balance-trail.test.mjs
+bbb103badb228ad110e32f0d20d84cd46f0d5cb44e57d825acd6f0a064901f5e  SMM_P40_RELEASE_NOTES.md
+77bec7acd1d260fb182a4dfeaea65ceb83f427cb04bf5af458de360c44549f05  docs/SMM_IMPLEMENTATION_PHASE40_PROGRESS.md
+37c2528a55c83edc5e56979346d3a59c73b2686cb70d764e29c36189d00a0e9f  docs/SMM_P40_STATUS_29.md
+b4ebe2e78e552c98ddf084fb60b8f9b7c70c44daa8a95b39523390644b28b40e  docs/SMM_PHASE40_DELTA_SOURCE_CHANGES.patch
+69516b465194b6307893a27ef23abbf5feef8656c559248fb6c51cd7e6f8ebd6  docs/SMM_PHASE40_CHANGED_FILES.md

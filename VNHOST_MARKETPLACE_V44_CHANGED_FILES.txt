@@ -1,0 +1,32 @@
+VNHOST MARKETPLACE V4.4 — DANH SACH FILE THAY DOI TU V4.3
+
+MODIFIED (14):
+src/app/adminPanel/marketplace/risk/page.tsx
+src/app/customer/orders/[id]/page.tsx
+src/app/marketplace/product/[slug]/ProductDetailClient.tsx
+src/app/seller/dashboard/page.tsx
+src/app/seller/products/page.tsx
+src/app/seller/risk/page.tsx
+src/app/seller/tools/page.tsx
+src/app/shop/[slug]/page.tsx
+src/components/marketplace/public-market.tsx
+src/features/marketplace/cart.ts
+src/features/marketplace/models.ts
+src/trpc/routers/_app.ts
+src/trpc/routers/marketplace-seller-products.router.ts
+src/trpc/routers/marketplace.router.ts
+
+NEW (9):
+VNHOST_MARKETPLACE_V44_BAO_CAO.md
+src/app/adminPanel/marketplace/safety/page.tsx
+src/app/seller/trust/page.tsx
+src/components/marketplace/trust-evidence-panel.tsx
+src/features/marketplace/trust-safety-models.ts
+src/features/marketplace/trust-safety-policy.mjs
+src/features/marketplace/trust-safety.ts
+src/trpc/routers/marketplace-safety.router.ts
+tests/marketplace-safety-v44.test.mjs
+
+REMOVED (0):
+
+Loai tru khoi ZIP: .env, tsconfig.tsbuildinfo, logs, node_modules, .next, .git.

@@ -1,0 +1,275 @@
+diff --git a/src/lib/smm/unknown-review-ledger-fence.ts b/src/lib/smm/unknown-review-ledger-fence.ts
+new file mode 100644
+--- /dev/null
++++ b/src/lib/smm/unknown-review-ledger-fence.ts
+@@ -0,0 +1,78 @@
++/**
++ * P35: Complete, deny-by-default QA journal fence for two-admin UNKNOWN review.
++ * Called inside the SAME MongoDB transaction as order/intent/wallet reads.
++ * No network access, database writes, or permission to resolve real orders.
++ */
++export type SmmUnknownJournalRow = {
++  orderId: string
++  userId: string
++  businessKey: string
++  kind: string
++  status: string
++  amountVnd: number
++}
++export type SmmUnknownJournalEvidence = {
++  orderId: string
++  userId: string
++  reservedVnd: number
++  chargedVnd: number
++  refundedVnd: number
++  walletReservationMatches: boolean
++  walletMoney: number
++  walletReservedMoney: number
++  ledgerRows: readonly SmmUnknownJournalRow[]
++}
++export type SmmUnknownApprovedEvidence = SmmUnknownJournalEvidence & {
++  decision: "ACCEPTED" | "REJECTED"
++  orderStatus: string
++}
++
++function walletAndRowsValid(i: SmmUnknownJournalEvidence): boolean {
++  if (!/^[0-9a-f]{24}$/i.test(i.orderId) || !/^[0-9a-f]{24}$/i.test(i.userId) ||
++      !Number.isSafeInteger(i.reservedVnd) || i.reservedVnd <= 0 ||
++      !Number.isSafeInteger(i.chargedVnd) || !Number.isSafeInteger(i.refundedVnd) ||
++      i.chargedVnd < 0 || i.refundedVnd < 0 || i.refundedVnd > i.chargedVnd ||
++      !i.walletReservationMatches ||
++      !Number.isSafeInteger(i.walletMoney) || !Number.isSafeInteger(i.walletReservedMoney) ||
++      i.walletMoney < 0 || i.walletReservedMoney < 0 || i.walletReservedMoney > i.walletMoney ||
++      i.ledgerRows.length < 1 || i.ledgerRows.length > 3) return false
++  return i.ledgerRows.every(row =>
++    row.orderId === i.orderId && row.userId === i.userId &&
++    ["RESERVE", "CAPTURE", "RELEASE", "REFUND"].includes(row.kind) &&
++    row.businessKey === `smm:${i.orderId}:${row.kind === "REFUND" ? "REFUND:terminal" : row.kind}` &&
++    row.status === "APPLIED" && Number.isSafeInteger(row.amountVnd) && row.amountVnd > 0
++  ) && i.ledgerRows.filter(row => row.kind === "RESERVE" && row.amountVnd === i.reservedVnd).length === 1 &&
++    i.ledgerRows.filter(row => row.kind === "RESERVE").length === 1
++}
++
++/** Pre-settlement: exactly one RESERVE; no foreign/duplicate/terminal/unknown row. */
++export function smmUnknownHeldLedgerIntact(i: SmmUnknownJournalEvidence): boolean {
++  return walletAndRowsValid(i) && i.ledgerRows.length === 1 &&
++    i.chargedVnd === 0 && i.refundedVnd === 0 &&
++    i.walletReservedMoney >= i.reservedVnd
++}
++
++/** Replay approval is READ-ONLY and must prove the entire subsequent ledger. */
++export function smmUnknownApprovedLedgerIntact(i: SmmUnknownApprovedEvidence): boolean {
++  if (!walletAndRowsValid(i)) return false
++  const debits = i.ledgerRows.filter(r => r.kind === "CAPTURE")
++  const releases = i.ledgerRows.filter(r => r.kind === "RELEASE")
++  const refunds = i.ledgerRows.filter(r => r.kind === "REFUND")
++  if (i.decision === "REJECTED") {
++    return i.orderStatus === "REJECTED" && i.chargedVnd === 0 &&
++      i.refundedVnd === 0 && i.ledgerRows.length === 2 && debits.length === 0 &&
++      releases.length === 1 && releases[0].amountVnd === i.reservedVnd && refunds.length === 0
++  }
++  if (i.decision !== "ACCEPTED" || i.chargedVnd !== i.reservedVnd ||
++      debits.length !== 1 || debits[0].amountVnd !== i.reservedVnd || releases.length !== 0 ||
++      refunds.length > 1 || i.ledgerRows.length !== 2 + refunds.length) return false
++  if (["PROCESSING", "COMPLETED"].includes(i.orderStatus)) {
++    return i.refundedVnd === 0 && refunds.length === 0
++  }
++  if (i.orderStatus === "PARTIAL") {
++    return i.refundedVnd > 0 && i.refundedVnd < i.chargedVnd && refunds.length === 1 &&
++      refunds[0].amountVnd === i.refundedVnd
++  }
++  return i.orderStatus === "CANCELED" && i.refundedVnd === i.chargedVnd &&
++    refunds.length === 1 && refunds[0].amountVnd === i.refundedVnd
++}
+diff --git a/src/services/smm/unknown-review-qa.service.ts b/src/services/smm/unknown-review-qa.service.ts
+--- a/src/services/smm/unknown-review-qa.service.ts
++++ b/src/services/smm/unknown-review-qa.service.ts
+@@ -13,6 +13,7 @@
+ import { LogBalance } from "@/models/log.model"
+ import { assertDispatchQaGate } from "./dispatch-qa.service"
+ import { smmDispatchQaAllowed } from "@/lib/smm/dispatch-qa"
++import { smmUnknownHeldLedgerIntact, smmUnknownApprovedLedgerIntact } from "@/lib/smm/unknown-review-ledger-fence"
+ import {
+   smmUnknownReviewQaAllowed, smmValidateUnknownReviewEvidence,
+   smmCanReviewUnknown, smmCanApproveUnknownReview,
+@@ -103,6 +104,10 @@
+     kind: "RESERVE", amountVnd: order.reservedVnd, status: "APPLIED",
+   }).session(session)
+   if (!reserve) throw new Error("Thiếu nhật ký giữ tiền QA")
++  // P35: read the COMPLETE journal for this order; findOne RESERVE alone
++  // cannot detect duplicate RESERVE or an unexpected ledger kind/status.
++  // A fourth row is automatically invalid; never silently truncate to a pass.
++  const ledgerRows = await SmmWalletOperation.find({ orderId }).session(session).limit(4).lean()
+   const path = `balanceReservations.${String(orderId)}`
+   const wallet = await User.findOne({ _id: order.userId,
+     [`${path}.status`]: "reserved", [`${path}.amount`]: order.reservedVnd,
+@@ -112,6 +117,17 @@
+   if (wallet.reservedMoney < order.reservedVnd) {
+     throw new Error("Tổng tiền đang giữ nhỏ hơn khoản giữ của đơn UNKNOWN")
+   }
++  if (!smmUnknownHeldLedgerIntact({
++    orderId: String(orderId), userId: String(order.userId),
++    reservedVnd: order.reservedVnd, chargedVnd: order.chargedVnd,
++    refundedVnd: order.refundedVnd, walletReservationMatches: Boolean(wallet),
++    walletMoney: wallet.money, walletReservedMoney: wallet.reservedMoney,
++    ledgerRows: ledgerRows.map(row => ({
++      orderId: String(row.orderId), userId: String(row.userId),
++      businessKey: row.businessKey, kind: row.kind,
++      status: row.status, amountVnd: row.amountVnd,
++    })),
++  })) throw new Error("Sổ RESERVE QA trùng, sai chủ hoặc có bút toán bất thường")
+   return { order, attempt }
+ }
+ 
+@@ -178,6 +194,10 @@
+         throw new Error("Trạng thái đơn không khớp bản duyệt")
+       }
+       const attempt = await SmmDispatchAttempt.findOne({ orderId }).session(session)
++      // An already approved review may be replayed only against the SAME immutable intent.
++      if (!attempt || review.attemptToken !== attempt.attemptToken) {
++        throw new Error("Bản duyệt và send-intent không còn khớp")
++      }
+       const kind = input.decision === "ACCEPTED" ? "CAPTURE" : "RELEASE"
+       const journal = await SmmWalletOperation.findOne({ orderId, kind }).session(session)
+       // Exactly one terminal debit/release is allowed; a later REFUND is a
+@@ -197,6 +217,25 @@
+         journalStatus: journal?.status, journalAmount: journal?.amountVnd,
+         reservedVnd: order.reservedVnd, captureOrReleaseRows,
+       })) throw new Error("Quyết toán QA đã duyệt không còn khớp sổ tiền hoặc send-intent")
++      // P35: a replay is not a second payment. Verify the WHOLE committed ledger,
++      // wallet reservation state and any legitimate later refund before returning.
++      const journalRows = await SmmWalletOperation.find({ orderId }).session(session).limit(4).lean()
++      const walletPath = `balanceReservations.${String(orderId)}`
++      const expectedReservationState = input.decision === "ACCEPTED" ? "consumed" : "released"
++      const wallet = await User.findOne({ _id: order.userId,
++        [`${walletPath}.status`]: expectedReservationState,
++        [`${walletPath}.amount`]: order.reservedVnd,
++      }).session(session).select("money reservedMoney")
++      if (!wallet || !smmUnknownApprovedLedgerIntact({
++        orderId: String(orderId), userId: String(order.userId),
++        reservedVnd: order.reservedVnd, chargedVnd: order.chargedVnd,
++        refundedVnd: order.refundedVnd, walletReservationMatches: Boolean(wallet),
++        walletMoney: wallet.money, walletReservedMoney: wallet.reservedMoney,
++        orderStatus: order.status, decision: input.decision,
++        ledgerRows: journalRows.map(row => ({ orderId: String(row.orderId),
++          userId: String(row.userId), businessKey: row.businessKey,
++          kind: row.kind, status: row.status, amountVnd: row.amountVnd })),
++      })) throw new Error("Bút toán hoặc trạng thái ví của bản duyệt cũ không hợp lệ")
+       return { orderId: String(orderId), state: "APPROVED" as const, status: order.status, idempotent: true }
+     }
+     if (!smmCanApproveUnknownReview({
+diff --git a/tests/smm-p35-unknown-review-ledger.test.mjs b/tests/smm-p35-unknown-review-ledger.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/smm-p35-unknown-review-ledger.test.mjs
+@@ -0,0 +1,110 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  smmUnknownHeldLedgerIntact,
++  smmUnknownApprovedLedgerIntact,
++} from '../src/lib/smm/unknown-review-ledger-fence.ts'
++
++const orderId = 'a'.repeat(24)
++const userId = 'b'.repeat(24)
++const row = (kind = 'RESERVE', amountVnd = 3200) => ({
++  orderId, userId, kind, amountVnd, status: 'APPLIED',
++  businessKey: `smm:${orderId}:${kind === 'REFUND' ? 'REFUND:terminal' : kind}`,
++})
++const base = {
++  orderId, userId, reservedVnd: 3200, chargedVnd: 0, refundedVnd: 0,
++  walletReservationMatches: true, walletMoney: 15000, walletReservedMoney: 3200,
++  ledgerRows: [row()],
++}
++const accepted = {
++  ...base, decision: 'ACCEPTED', orderStatus: 'PROCESSING', chargedVnd: 3200,
++  walletReservedMoney: 0, ledgerRows: [row(),row('CAPTURE')],
++}
++const rejected = {
++  ...base, decision: 'REJECTED', orderStatus: 'REJECTED',
++  walletReservedMoney: 0, ledgerRows: [row(),row('RELEASE')],
++}
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
++
++test('P35 allows a single fully owned held RESERVE and no terminal money movement', () => {
++  assert.equal(smmUnknownHeldLedgerIntact(base), true)
++})
++test('P35 refuses duplicate, absent and foreign RESERVE, even when findOne would succeed', () => {
++  for (const ledgerRows of [[],[row(),row()],[{...row(),userId:'c'.repeat(24)}],
++    [{...row(),orderId:'d'.repeat(24)}],[{...row(),businessKey:'foreign'}],
++    [{...row(),amountVnd:1}],[{...row(),status:'FAILED'}]]) {
++    assert.equal(smmUnknownHeldLedgerIntact({...base,ledgerRows}),false)
++  }
++})
++test('P35 refuses any unexpected terminal or invalid row before review settlement', () => {
++  for(const kind of ['CAPTURE','RELEASE','REFUND','UNKNOWN']) {
++    assert.equal(smmUnknownHeldLedgerIntact({...base,ledgerRows:[row(),row(kind)]}),false)
++  }
++  assert.equal(smmUnknownHeldLedgerIntact({...base,ledgerRows:[row(),row(),row(),row()]}),false)
++})
++test('P35 refuses invalid wallet state/amounts and already charged or refunded order', () => {
++  for (const change of [{walletReservationMatches:false},{walletReservedMoney:0},
++    {walletMoney:3000},{walletMoney:1.2},{walletReservedMoney:-1},
++    {reservedVnd:0},{chargedVnd:3200},{refundedVnd:1},
++    {orderId:'invalid'},{walletMoney:Number.MAX_SAFE_INTEGER+1}]) {
++    assert.equal(smmUnknownHeldLedgerIntact({...base,...change}),false)
++  }
++})
++test('P35 approved ACCEPTED replay requires one CAPTURE and original RESERVE', () => {
++  assert.equal(smmUnknownApprovedLedgerIntact(accepted),true)
++  for(const change of [
++    {ledgerRows:[row('CAPTURE')]},{ledgerRows:[row(),row('CAPTURE'),row('CAPTURE')]},
++    {ledgerRows:[row(),row('RELEASE')]},{ledgerRows:[row(),{...row('CAPTURE'),userId:'c'.repeat(24)}]},
++    {ledgerRows:[row(),{...row('CAPTURE'),amountVnd:1}]},
++    {chargedVnd:1},{walletReservationMatches:false},
++    {walletMoney:-1}, {orderStatus:'UNKNOWN_UPSTREAM'},
++  ]) assert.equal(smmUnknownApprovedLedgerIntact({...accepted,...change}),false)
++})
++test('P35 approved REJECTED replay requires exactly one RELEASE with zero charge', () => {
++  assert.equal(smmUnknownApprovedLedgerIntact(rejected),true)
++  for(const change of [{ledgerRows:[row(),row('CAPTURE')]},
++    {ledgerRows:[row(),row('RELEASE'),row('REFUND')]},
++    {chargedVnd:3200},{refundedVnd:1},{orderStatus:'CANCELED'}]) {
++    assert.equal(smmUnknownApprovedLedgerIntact({...rejected,...change}),false)
++  }
++})
++test('P35 legitimate PARTIAL and CANCELED refunds remain valid on idempotent replay', () => {
++  const partial = {...accepted,orderStatus:'PARTIAL',refundedVnd:1500,
++    ledgerRows:[row(),row('CAPTURE'),row('REFUND',1500)]}
++  const canceled = {...accepted,orderStatus:'CANCELED',refundedVnd:3200,
++    ledgerRows:[row(),row('CAPTURE'),row('REFUND',3200)]}
++  assert.equal(smmUnknownApprovedLedgerIntact(partial),true)
++  assert.equal(smmUnknownApprovedLedgerIntact(canceled),true)
++  assert.equal(smmUnknownApprovedLedgerIntact({...partial,refundedVnd:1400}),false)
++  assert.equal(smmUnknownApprovedLedgerIntact({...canceled,ledgerRows:[row(),row('CAPTURE')]}),false)
++  assert.equal(smmUnknownApprovedLedgerIntact({...partial,orderStatus:'COMPLETED'}),false)
++  assert.equal(smmUnknownApprovedLedgerIntact({...partial,ledgerRows:[row(),row('CAPTURE'),row('REFUND',1500),row('REFUND',1500)]}),false)
++})
++test('P35 rejects foreign wallet entries or non-applied refund on replay', () => {
++  const partial={...accepted,orderStatus:'PARTIAL',refundedVnd:1500,
++    ledgerRows:[row(),row('CAPTURE'),row('REFUND',1500)]}
++  for (const last of [{...row('REFUND',1500),userId:'c'.repeat(24)},
++    {...row('REFUND',1500),businessKey:'foreign'},
++    {...row('REFUND',1500),status:'PENDING'}]) {
++    assert.equal(smmUnknownApprovedLedgerIntact({...partial,ledgerRows:[row(),row('CAPTURE'),last]}),false)
++  }
++})
++test('P35 review service validates full journal and wallet inside both transaction branches', () => {
++  const s = read('src/services/smm/unknown-review-qa.service.ts')
++  assert.match(s,/smmUnknownHeldLedgerIntact\(\{/)
++  assert.match(s,/smmUnknownApprovedLedgerIntact\(\{/)
++  assert.match(s,/SmmWalletOperation\.find\(\{ orderId \}\)\.session\(session\)\.limit\(4\)\.lean\(\)/)
++  assert.match(s,/review\.attemptToken !== attempt\.attemptToken/)
++  assert.match(s,/\[`\$\{walletPath\}\.status`\]: expectedReservationState/)
++  assert.match(s,/session\.withTransaction\(/)
++  assert.doesNotMatch(s,/callSmmProvider\(|fetch\(|axios\./)
++})
++test('P35 only staging admin review uses the fence; no production route or checkout enabled', () => {
++  assert.match(read('.env.example'),/SMM_UNKNOWN_REVIEW_QA_ENABLED=false/)
++  assert.match(read('.env.example'),/SMM_CHECKOUT_ENABLED=false/)
++  for(const path of ['src/trpc/routers/smm.router.ts', 'src/trpc/routers/admin-smm.router.ts',
++    'src/app/api/v2/route.ts', 'src/services/smm/status-scheduler.service.ts']) {
++    assert.doesNotMatch(read(path),/smmUnknownHeldLedgerIntact|smmUnknownApprovedLedgerIntact/)
++  }
++})

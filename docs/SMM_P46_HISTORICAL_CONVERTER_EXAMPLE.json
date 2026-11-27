@@ -1,0 +1,21 @@
+{
+  "sourceId": "legacy_panel_2026",
+  "columnMap": {
+    "legacyOrderId": "order_id",
+    "userId": "legacy_user",
+    "serviceExternalId": "service",
+    "link": "link",
+    "quantity": "quantity",
+    "amountVnd": "charge_vnd",
+    "status": "status",
+    "placedAt": "created_at_utc"
+  },
+  "userIdMap": {
+    "example-old-user": "507f1f77bcf86cd799439011"
+  },
+  "statusMap": {
+    "In progress": "PROCESSING",
+    "Completed": "COMPLETED",
+    "Canceled": "CANCELED"
+  }
+}

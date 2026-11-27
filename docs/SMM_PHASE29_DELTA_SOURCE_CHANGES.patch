@@ -1,0 +1,341 @@
+--- a/package.json
++++ b/package.json
+@@ -28,7 +28,8 @@
+     "smm:smoke:unknown:staging": "tsx scripts/smm-p25-unknown-review-smoke.ts",
+     "smm:smoke:race:staging": "tsx scripts/smm-p26-concurrency-rollback-smoke.ts",
+     "smm:smoke:worker:staging": "tsx scripts/smm-p27-worker-smoke.ts",
+-    "smm:smoke:aftercare:staging": "tsx scripts/smm-p28-aftercare-smoke.ts"
++    "smm:smoke:aftercare:staging": "tsx scripts/smm-p28-aftercare-smoke.ts",
++    "smm:audit:aftercare:staging": "tsx scripts/smm-p29-aftercare-audit.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+--- /dev/null
++++ b/src/lib/smm/aftercare-audit.ts
+@@ -0,0 +1,89 @@
++/**
++ * P29: deterministic, READ-ONLY consistency audit of P28 synthetic aftercare.
++ * These checks NEVER decide whether an upstream cancellation/refill completed.
++ * An ACK is only a receipt acknowledgment, never grounds for a refund.
++ */
++export type SmmAftercareAuditAttempt = {
++  orderId: string; userId: string; providerId: string; kind: string
++  attemptToken: string; phase: string; supplierRequestSent: boolean
++  resultRecordedAt?: Date | null; reference?: string | null
++}
++export type SmmAftercareAuditOrder = {
++  id: string; userId: string; providerId: string; qaSandbox: boolean
++  status: string; upstreamOrderId?: string | null
++  reservedVnd: number; chargedVnd: number; refundedVnd: number
++}
++export type SmmAftercareAuditDispatch = {
++  orderId: string; userId: string; providerId: string
++  phase: string; supplierRequestSent: boolean
++}
++export type SmmAftercareAuditOperation = {
++  businessKey: string; kind: string; status: string; amountVnd: number
++  orderId: string; userId: string
++}
++
++/** Stable machine-readable issue codes; no user data or provider payloads in errors. */
++export function auditSmmQaAftercare(input: {
++  attempt: SmmAftercareAuditAttempt
++  order: SmmAftercareAuditOrder | null
++  dispatch: SmmAftercareAuditDispatch | null
++  operations: readonly SmmAftercareAuditOperation[]
++}): string[] {
++  const { attempt: a, order: o, dispatch: d, operations } = input
++  const errors = new Set<string>()
++  const issue = (code: string) => { errors.add(code) }
++  const positive = (value: number) => Number.isSafeInteger(value) && value > 0
++
++  if (a.kind !== "CANCEL" && a.kind !== "REFILL") issue("INVALID_KIND")
++  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(a.attemptToken)) {
++    issue("INVALID_ATTEMPT_TOKEN")
++  }
++  if (a.supplierRequestSent !== false) issue("AFTERCARE_SUPPLIER_SEND_UNSAFE")
++  if (!["PREPARED", "ACCEPTED", "REJECTED_BEFORE_SEND", "UNKNOWN"].includes(a.phase)) {
++    issue("INVALID_AFTERCARE_PHASE")
++  }
++  const hasResultDate = a.resultRecordedAt instanceof Date && Number.isFinite(a.resultRecordedAt.getTime())
++  if (a.phase === "PREPARED") {
++    if (a.resultRecordedAt != null || a.reference != null) issue("PREPARED_WITH_RESULT")
++  } else if (!hasResultDate) issue("MISSING_RESULT_TIME")
++
++  const reference = a.reference ?? null
++  if (a.phase === "ACCEPTED" && a.kind === "REFILL") {
++    if (typeof reference !== "string" || !/^[1-9][0-9]{0,19}$/.test(reference)) issue("INVALID_REFILL_REFERENCE")
++  } else if (reference !== null) issue("UNEXPECTED_REFERENCE")
++
++  if (!o) issue("MISSING_QA_ORDER")
++  else {
++    if (o.id !== a.orderId || o.userId !== a.userId || o.providerId !== a.providerId) issue("ORDER_OWNER_MISMATCH")
++    if (o.qaSandbox !== true || Boolean(o.upstreamOrderId)) issue("ORDER_NOT_ISOLATED_QA")
++    if (!positive(o.reservedVnd) || o.chargedVnd !== o.reservedVnd ||
++      !Number.isSafeInteger(o.refundedVnd) || o.refundedVnd < 0 || o.refundedVnd > o.chargedVnd) {
++      issue("INVALID_CAPTURED_AMOUNTS")
++    }
++    // Changes to the order after the synthetic intent require human investigation;
++    // they must never trigger a financial action in this auditor.
++    if (a.kind === "CANCEL" && o.status !== "PROCESSING" ||
++      a.kind === "REFILL" && !["COMPLETED", "PARTIAL"].includes(o.status)) {
++      issue("ORDER_STATUS_REVIEW_REQUIRED")
++    }
++  }
++  if (!d) issue("MISSING_QA_DISPATCH")
++  else {
++    if (d.orderId !== a.orderId || d.userId !== a.userId || d.providerId !== a.providerId) {
++      issue("DISPATCH_OWNER_MISMATCH")
++    }
++    if (d.phase !== "ACCEPTED" || d.supplierRequestSent !== false) issue("DISPATCH_NOT_SYNTHETIC_ACCEPTED")
++  }
++  const captures = operations.filter(row => row.kind === "CAPTURE")
++  if (captures.length !== 1) issue("CAPTURE_ROW_COUNT")
++  if (o && captures.length === 1) {
++    const row = captures[0]
++    if (row.orderId !== a.orderId || row.userId !== a.userId ||
++      row.businessKey !== `smm:${a.orderId}:CAPTURE` || row.status !== "APPLIED" ||
++      !positive(row.amountVnd) || row.amountVnd !== o.chargedVnd) issue("CAPTURE_MISMATCH")
++  }
++  if (operations.some(row => row.orderId !== a.orderId || row.userId !== a.userId)) {
++    issue("JOURNAL_OWNER_MISMATCH")
++  }
++  return [...errors].sort()
++}
+--- /dev/null
++++ b/scripts/smm-p29-aftercare-audit.ts
+@@ -0,0 +1,122 @@
++/**
++ * P29 read-only audit of P28 synthetic CANCEL/REFILL staging records.
++ * Required: SMM_DB_PREFLIGHT_ACK=STAGING_READ_ONLY and staging finance gates.
++ * No provider I/O, writes, index creation, wallet mutation, or patient/customer export.
++ * Usage: npm run smm:audit:aftercare:staging -- --execute [AFTER_ID]
++ */
++import mongoose, { Types } from "mongoose"
++import { connectDB } from "../src/lib/db"
++import { smmFinanceQaAllowed } from "../src/lib/smm/staging-finance"
++import { auditSmmQaAftercare } from "../src/lib/smm/aftercare-audit"
++
++async function main() {
++  if (process.argv[2] !== "--execute" || process.argv.length > 4 ||
++    process.env.SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY" ||
++    process.env.NODE_ENV !== "development" ||
++    process.env.SMM_MODE !== "mock" ||
++    process.env.SMM_CHECKOUT_ENABLED !== "false" ||
++    process.env.SMM_FINANCE_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++    process.env.SMM_DISPATCH_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++    !process.env.MONGODB_URI) {
++    throw new Error("P29 aftercare audit chỉ chạy READ-ONLY với staging được xác nhận")
++  }
++  const expectedDb = process.env.SMM_FINANCE_STAGING_DB_NAME ?? ""
++  if (!/(?:^|[_-])(staging|sandbox|test|qa)(?:$|[_-])/i.test(expectedDb)) {
++    throw new Error("Database staging không hợp lệ")
++  }
++  const cursor = process.argv[3] ?? ""
++  if (cursor && !/^[a-f\d]{24}$/i.test(cursor)) throw new Error("AFTER_ID phải là ObjectId hợp lệ")
++  const rawLimit = process.env.SMM_AFTERCARE_AUDIT_LIMIT ?? "50"
++  if (!/^[1-9]\d{0,2}$/.test(rawLimit)) throw new Error("Giới hạn kiểm toán không hợp lệ")
++  const limit = Number(rawLimit)
++  if (limit > 100) throw new Error("Mỗi lượt kiểm toán tối đa 100 yêu cầu")
++
++  // Unlike Mongoose model queries, native collection reads need no model
++  // initialization, auto-created collections, or background index writes.
++  mongoose.set("autoIndex", false)
++  mongoose.set("autoCreate", false)
++  await connectDB()
++  const db = mongoose.connection.db
++  if (!db || !smmFinanceQaAllowed({
++    nodeEnv: process.env.NODE_ENV, smmMode: process.env.SMM_MODE,
++    financeFlag: process.env.SMM_FINANCE_QA_ENABLED,
++    checkoutFlag: process.env.SMM_CHECKOUT_ENABLED,
++    stagingDbName: expectedDb, connectedDbName: db.databaseName,
++  })) throw new Error("MongoDB không phải staging đã xác nhận")
++  const topology = await db.admin().command({ hello: 1 })
++  if (!topology.setName) throw new Error("Yêu cầu MongoDB replica set staging")
++
++  // Inspect only. Missing unique keys make historical duplication possible;
++  // never repair indexes from a read-only audit command.
++  const indexes = await db.collection("smm_aftercare_qa_attempts").listIndexes().toArray()
++  const hasUnique = (keys: string[]) => indexes.some(index =>
++    index.unique === true && Object.keys(index.key).length === keys.length &&
++    keys.every((key, position) => Object.keys(index.key)[position] === key && index.key[key] === 1))
++  if (!hasUnique(["orderId", "kind"]) || !hasUnique(["attemptToken"])) {
++    throw new Error("Thiếu unique index QA aftercare; không thể xác nhận sổ chống lặp")
++  }
++
++  const session = await mongoose.startSession()
++  try {
++    const report = await session.withTransaction(async () => {
++      const attempts = await db.collection("smm_aftercare_qa_attempts")
++        .find(cursor ? { _id: { $gt: new Types.ObjectId(cursor) } } : {}, { session })
++        .sort({ _id: 1 }).limit(limit + 1).toArray()
++      const byCode: Record<string, number> = {}
++      let anomalous = 0
++      const sampleAttemptIds: string[] = []
++      for (const attempt of attempts.slice(0, limit)) {
++        const order = await db.collection("smm_orders")
++          .findOne({ _id: attempt.orderId, qaSandbox: true }, { session })
++        const dispatch = await db.collection("smm_dispatch_attempts")
++          .findOne({ orderId: attempt.orderId }, { session })
++        const operations = await db.collection("smm_wallet_operations")
++          .find({ orderId: attempt.orderId }, { session }).limit(30).toArray()
++        const excessOperations = operations.length === 30
++        const problems = auditSmmQaAftercare({
++          attempt: {
++            orderId: String(attempt.orderId), userId: String(attempt.userId),
++            providerId: String(attempt.providerId), kind: attempt.kind,
++            attemptToken: attempt.attemptToken, phase: attempt.phase,
++            supplierRequestSent: attempt.supplierRequestSent,
++            resultRecordedAt: attempt.resultRecordedAt, reference: attempt.reference,
++          },
++          order: order ? {
++            id: String(order._id), userId: String(order.userId), providerId: String(order.providerId),
++            qaSandbox: order.qaSandbox, status: order.status,
++            upstreamOrderId: order.upstreamOrderId, reservedVnd: order.reservedVnd,
++            chargedVnd: order.chargedVnd, refundedVnd: order.refundedVnd,
++          } : null,
++          dispatch: dispatch ? {
++            orderId: String(dispatch.orderId), userId: String(dispatch.userId),
++            providerId: String(dispatch.providerId), phase: dispatch.phase,
++            supplierRequestSent: dispatch.supplierRequestSent,
++          } : null,
++          operations: operations.map(op => ({
++            orderId: String(op.orderId), userId: String(op.userId),
++            businessKey: op.businessKey, kind: op.kind, status: op.status,
++            amountVnd: op.amountVnd,
++          })),
++        })
++        if (excessOperations) problems.push("JOURNAL_TOO_MANY_ROWS")
++        if (problems.length) {
++          anomalous++
++          if (sampleAttemptIds.length < 10) sampleAttemptIds.push(String(attempt._id))
++          for (const code of new Set(problems)) byCode[code] = (byCode[code] ?? 0) + 1
++        }
++      }
++      return {
++        inspected: Math.min(attempts.length, limit), anomalous, byCode, sampleAttemptIds,
++        nextCursor: attempts.length > limit ? String(attempts[limit - 1]?._id) : null,
++        readOnly: true, supplierCalls: 0, financeWrites: 0,
++      }
++    }, { readConcern: { level: "snapshot" }, readPreference: "primary" })
++    if (!report) throw new Error("Không nhận được kết quả snapshot")
++    console.log(JSON.stringify(report, null, 2))
++    if (report.anomalous) process.exitCode = 2
++  } finally { await session.endSession() }
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : "Kiểm toán P29 thất bại")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+--- /dev/null
++++ b/tests/smm-p29-aftercare-audit.test.mjs
+@@ -0,0 +1,109 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { auditSmmQaAftercare } from "../src/lib/smm/aftercare-audit.ts"
++
++const id = "507f1f77bcf86cd799439011"
++const userId = "507f1f77bcf86cd799439012"
++const providerId = "507f1f77bcf86cd799439013"
++const token = "ea0645cb-3b87-455c-a1a0-8b6d114de687"
++const date = new Date("2026-11-22T07:00:00Z")
++const fixture = () => ({
++  attempt: { orderId: id, userId, providerId, kind: "CANCEL", attemptToken: token,
++    phase: "ACCEPTED", supplierRequestSent: false, reference: null, resultRecordedAt: date },
++  order: { id, userId, providerId, qaSandbox: true, status: "PROCESSING", upstreamOrderId: null,
++    reservedVnd: 1000, chargedVnd: 1000, refundedVnd: 0 },
++  dispatch: { orderId: id, userId, providerId, phase: "ACCEPTED", supplierRequestSent: false },
++  operations: [{ orderId: id, userId, businessKey: `smm:${id}:CAPTURE`,
++    kind: "CAPTURE", status: "APPLIED", amountVnd: 1000 }],
++})
++const audit = snapshot => auditSmmQaAftercare(snapshot)
++const withChange = changes => { const f = fixture(); for (const [k,v] of Object.entries(changes)) f[k] = { ...f[k], ...v }; return f }
++
++test("P29: accepted cancel ACK does not imply refund; valid synthetic record clean", () => {
++  assert.deepEqual(audit(fixture()), [])
++})
++test("P29: accepted refill references accepted only for positive numeric ID", () => {
++  const f = withChange({ attempt: { kind: "REFILL", reference: "938321" }, order: { status: "COMPLETED" } })
++  assert.deepEqual(audit(f), [])
++  f.order.status = "PARTIAL"; f.order.refundedVnd = 300
++  assert.deepEqual(audit(f), [])
++  f.attempt.reference = "0"
++  assert.ok(audit(f).includes("INVALID_REFILL_REFERENCE"))
++  f.attempt.reference = "<secret>"
++  assert.ok(audit(f).includes("INVALID_REFILL_REFERENCE"))
++  f.attempt.reference = null
++  assert.ok(audit(f).includes("INVALID_REFILL_REFERENCE"))
++})
++test("P29: PREPARED cannot contain result; UNKNOWN cannot contain reference", () => {
++  const f = withChange({ attempt: { phase: "PREPARED", resultRecordedAt: null } })
++  assert.deepEqual(audit(f), [])
++  f.attempt.reference = "111"
++  assert.ok(audit(f).includes("PREPARED_WITH_RESULT"))
++  f.attempt.reference = null; f.attempt.phase = "UNKNOWN"
++  assert.ok(audit(f).includes("MISSING_RESULT_TIME"))
++  f.attempt.resultRecordedAt = date; f.attempt.reference = "123"
++  assert.ok(audit(f).includes("UNEXPECTED_REFERENCE"))
++})
++test("P29: invalid timestamps and phases always flagged", () => {
++  const f = fixture(); f.attempt.phase = "REFUNDED"
++  assert.ok(audit(f).includes("INVALID_AFTERCARE_PHASE"))
++  f.attempt.phase = "ACCEPTED"; f.attempt.resultRecordedAt = new Date(NaN)
++  assert.ok(audit(f).includes("MISSING_RESULT_TIME"))
++  f.attempt.resultRecordedAt = date; f.attempt.attemptToken = "not-a-uuid"
++  assert.ok(audit(f).includes("INVALID_ATTEMPT_TOKEN"))
++  f.attempt.attemptToken = token; f.attempt.kind = "DELETE"
++  assert.ok(audit(f).includes("INVALID_KIND"))
++})
++test("P29: does not trust mismatched user/provider/dispatch or real upstream ID", () => {
++  const f = withChange({ order: { userId: "other", upstreamOrderId: "real-123" },
++    dispatch: { providerId: "other", supplierRequestSent: true },
++    attempt: { supplierRequestSent: true } })
++  const errors = audit(f)
++  for(const code of ["ORDER_OWNER_MISMATCH", "ORDER_NOT_ISOLATED_QA", "DISPATCH_OWNER_MISMATCH",
++    "DISPATCH_NOT_SYNTHETIC_ACCEPTED", "AFTERCARE_SUPPLIER_SEND_UNSAFE"]) assert.ok(errors.includes(code))
++})
++test("P29: missing order/dispatch or unapproved status requires investigation", () => {
++  const f = fixture(); f.order = null; f.dispatch = null
++  assert.ok(audit(f).includes("MISSING_QA_ORDER"))
++  assert.ok(audit(f).includes("MISSING_QA_DISPATCH"))
++  const g = fixture(); g.order.status = "UNKNOWN_UPSTREAM"
++  assert.ok(audit(g).includes("ORDER_STATUS_REVIEW_REQUIRED"))
++})
++test("P29: CAPTURE row absent, duplicated or wrong amount/status is detected", () => {
++  const f = fixture(); f.operations = []
++  assert.ok(audit(f).includes("CAPTURE_ROW_COUNT"))
++  f.operations = fixture().operations.concat(fixture().operations)
++  assert.ok(audit(f).includes("CAPTURE_ROW_COUNT"))
++  f.operations = [{ ...fixture().operations[0], status: "PENDING", amountVnd: 900 }]
++  assert.ok(audit(f).includes("CAPTURE_MISMATCH"))
++  f.operations[0].amountVnd = 1000; f.operations[0].status = "APPLIED"; f.operations[0].businessKey = "wrong"
++  assert.ok(audit(f).includes("CAPTURE_MISMATCH"))
++})
++test("P29: unsafe financial amounts / journal cross-user are rejected", () => {
++  const f = withChange({ order: { chargedVnd: 999, refundedVnd: -1 } })
++  assert.ok(audit(f).includes("INVALID_CAPTURED_AMOUNTS"))
++  f.order.chargedVnd=1000; f.order.refundedVnd=0
++  f.operations.push({ ...f.operations[0], kind: "REFUND", userId: "other" })
++  assert.ok(audit(f).includes("JOURNAL_OWNER_MISMATCH"))
++})
++test("P29: error codes are unique and stable sorted", () => {
++  const f = fixture(); f.order = null; f.operations = []
++  const errors = audit(f)
++  assert.deepEqual(errors, [...new Set(errors)].sort())
++})
++test("P29: audit CLI is opt-in/read-only and has no provider, model-write, or public API hook", () => {
++  const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++  const src = read("scripts/smm-p29-aftercare-audit.ts")
++  assert.match(src, /SMM_DB_PREFLIGHT_ACK[^\n]*"STAGING_READ_ONLY"/)
++  assert.match(src, /mongoose\.set\("autoIndex", false\)/)
++  assert.match(src, /mongoose\.set\("autoCreate", false\)/)
++  assert.match(src, /readConcern: \{ level: "snapshot" \}/)
++  assert.match(src, /nextCursor/)
++  assert.match(src, /process\.exitCode = 2/)
++  assert.doesNotMatch(src, /(?:callSmmProvider|https\.request|fetch\(|axios\.|createIndexes\(|insertOne\(|updateOne\(|findOneAndUpdate\(|deleteOne\(|\$set|\$inc)/)
++  assert.match(read("package.json"), /smm:audit:aftercare:staging/)
++  for (const path of ["src/trpc/routers/smm.router.ts", "src/trpc/routers/admin-smm.router.ts", "src/app/api/v2/route.ts"]) {
++    assert.doesNotMatch(read(path), /smm-p29-aftercare-audit|auditSmmQaAftercare/)
++  }
++})

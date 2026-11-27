@@ -1,0 +1,359 @@
+diff --git a/.github/workflows/smm-p37-ephemeral-replica-set.yml b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+--- a/.github/workflows/smm-p37-ephemeral-replica-set.yml
++++ b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+@@ -1,4 +1,4 @@
+-name: SMM P40 - isolated transaction and continuous VNHOST balance-history audit
++name: SMM P41 - isolated transaction, balance-history and full CI verification gate
+ on:
+   workflow_dispatch:
+   pull_request:
+@@ -39,7 +39,7 @@
+           node-version: '22'
+           cache: npm
+       - name: Install locked dependencies
+-        run: npm ci
++        run: npm ci --include=dev
+       - name: Run deterministic SMM unit tests
+         run: npm run test:smm
+       - name: Start disposable local MongoDB replica set (no external DB or secrets)
+@@ -92,8 +92,28 @@
+           node-version: '22'
+           cache: npm
+       - name: Install locked dependencies
+-        run: npm ci
++        run: npm ci --include=dev
+       - name: Validate full application TypeScript
+         run: npm run typecheck
+       - name: Validate full Next.js production build (no checkout/NCC writes)
+         run: npm run build
++  verified-synthetic-ci-gate:
++    # A receipt alone is insufficient: require BOTH real-MongoDB QA and the
++    # independent full-application TypeScript/Next.js build to succeed.
++    needs: [synthetic-mongo-transactions, application-typecheck-build]
++    runs-on: ubuntu-latest
++    timeout-minutes: 10
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++      - name: Download receipt from this exact workflow run
++        uses: actions/download-artifact@v4
++        with:
++          name: smm-p40-ephemeral-mongo-receipt
++          path: ./ci-receipt
++      - name: Verify run provenance, financial QA counts and negative controls
++        env:
++          CI: 'true'
++        run: node --experimental-strip-types scripts/smm-p41-verify-ci-receipt.mjs ./ci-receipt/smm-p40-mongo-ci-receipt.json
+diff --git a/scripts/smm-p37-ephemeral-ci-integration.ts b/scripts/smm-p37-ephemeral-ci-integration.ts
+--- a/scripts/smm-p37-ephemeral-ci-integration.ts
++++ b/scripts/smm-p37-ephemeral-ci-integration.ts
+@@ -34,6 +34,7 @@
+ import { auditSmmP38CiSnapshot, SMM_EPHEMERAL_CI_INITIAL_MONEY } from "../src/lib/smm/ephemeral-ci-audit"
+ import { auditSmmP39CiBalanceLogs } from "../src/lib/smm/ephemeral-ci-balance-log-audit"
+ import { auditSmmP40CiBalanceTrail } from "../src/lib/smm/ephemeral-ci-balance-trail"
++import { SMM_P41_CI_RECEIPT_SCHEMA } from "../src/lib/smm/ephemeral-ci-receipt"
+ 
+ function check(value: unknown, message: string): asserts value {
+   if (!value) throw new Error(message)
+@@ -156,12 +157,29 @@
+   }
+   const report = auditSmmP38CiSnapshot(snapshot)
+   check(report.errors.length === 0, `P38 full CI ledger audit failed: ${report.errors.join(",")}`)
+-  const balanceLogReport = auditSmmP39CiBalanceLogs(snapshot, balanceLogs.map(row => ({
++  // P41: verify that the ledger auditor rejects an independently forged
++  // wallet total. Mutation is confined to an in-memory object copy.
++  const forgedLedgerReport = auditSmmP38CiSnapshot({ ...snapshot,
++    wallet: { ...snapshot.wallet, money: snapshot.wallet.money + 1 } })
++  check(forgedLedgerReport.errors.includes("WALLET_MONEY_MISMATCH"),
++    "P41 negative wallet-ledger control was not detected")
++  const balanceLogRows = balanceLogs.map(row => ({
+     userId: String(row.userId), content: row.content, moneyBefore: row.moneyBefore,
+     moneyChange: row.moneyChange, moneyAfter: row.moneyAfter,
+-  })))
++  }))
++  const balanceLogReport = auditSmmP39CiBalanceLogs(snapshot, balanceLogRows)
+   check(balanceLogReport.errors.length === 0,
+     `P39 VNHOST LogBalance audit failed: ${balanceLogReport.errors.join(",")}`)
++  // P41: removing exactly one legitimate financial log must be detected by
++  // the independent VNHOST LogBalance auditor, without writing to MongoDB.
++  const missingLogIndex = balanceLogRows.findIndex(row =>
++    /^SMM QA (CAPTURE|DUAL-REVIEW CAPTURE) /i.test(row.content))
++  check(missingLogIndex >= 0, "P41 requires at least one synthetic capture log")
++  const forgedBalanceLogReport = auditSmmP39CiBalanceLogs(snapshot,
++    balanceLogRows.filter((_, index) => index !== missingLogIndex))
++  check(forgedBalanceLogReport.errors.includes("CI_CAPTURE_LOG_COUNT") &&
++    forgedBalanceLogReport.errors.includes("CI_BALANCE_LOG_TOTAL_COUNT"),
++    "P41 negative VNHOST LogBalance control was not detected")
+   // P40: per-log arithmetic and the net sum do NOT establish a continuous
+   // balance history. Audit that all rows can form one path from the starting
+   // wallet balance to the final wallet balance, independent of timestamp ties.
+@@ -190,13 +208,16 @@
+   const runnerTemp = process.env.RUNNER_TEMP
+   const commitSha = process.env.GITHUB_SHA
+   const runId = process.env.GITHUB_RUN_ID
++  const runAttempt = process.env.GITHUB_RUN_ATTEMPT
+   check(Boolean(runnerTemp && /^[a-f\d]{40}$/i.test(commitSha ?? "") &&
+-    /^\d+$/.test(runId ?? "")), "P40 requires GitHub Actions receipt context")
+-  const receipt = { schema: "smm-p40-ephemeral-ci-receipt-v1", commitSha,
+-    runId, mongoReplicaSet: "rs0", syntheticDb: "vnhost_smm_ci_staging",
++    /^[1-9]\d*$/.test(runId ?? "") && /^[1-9]\d*$/.test(runAttempt ?? "")),
++    "P41 requires GitHub Actions run and attempt context")
++  const receipt = { schema: SMM_P41_CI_RECEIPT_SCHEMA, commitSha,
++    runId, runAttempt, mongoReplicaSet: "rs0", syntheticDb: "vnhost_smm_ci_staging",
+     qaOrdersAudited: report.auditedOrders, journalRowsAudited: report.auditedOperations,
+     vnhostBalanceLogsAudited: balanceLogReport.checkedLogs,
+     continuousBalanceHistoryAudited: trailReport.checkedLogs,
++    negativeLedgerControlDetected: true, negativeBalanceLogControlDetected: true,
+     negativeContinuityControlDetected: true, supplierCallsMade: 0,
+     expectedMoney: report.expectedMoney,
+     expectedReservedMoney: report.expectedReservedMoney,
+diff --git a/src/lib/smm/ephemeral-ci-receipt.ts b/src/lib/smm/ephemeral-ci-receipt.ts
+--- /dev/null
++++ b/src/lib/smm/ephemeral-ci-receipt.ts
+@@ -0,0 +1,80 @@
++/**
++ * P41: pure, fail-closed verifier for the disposable MongoDB CI receipt.
++ *
++ * A receipt is NOT a production attestation. The verifier only establishes
++ * that the expected GitHub run/attempt uploaded a well-formed synthetic QA
++ * result and that ALL three read-only auditor negative controls succeeded.
++ * The workflow gate also depends on the separate application build job.
++ */
++export const SMM_P41_CI_RECEIPT_SCHEMA = "smm-p41-ephemeral-ci-receipt-v2"
++
++export type P41CiRun = {
++  commitSha: string
++  runId: string
++  runAttempt: string
++}
++
++export type P41CiReceiptAudit = {
++  errors: string[]
++  auditedOrders: number
++  auditedFinancialLogs: number
++}
++
++const expectedKeys = new Set([
++  "schema", "commitSha", "runId", "runAttempt", "mongoReplicaSet", "syntheticDb",
++  "qaOrdersAudited", "journalRowsAudited", "vnhostBalanceLogsAudited",
++  "continuousBalanceHistoryAudited", "negativeLedgerControlDetected",
++  "negativeBalanceLogControlDetected", "negativeContinuityControlDetected",
++  "supplierCallsMade", "expectedMoney", "expectedReservedMoney", "outcome", "productionValidated",
++])
++
++function positiveDecimal(input: string): boolean {
++  return /^[1-9]\d*$/.test(input) && Number.isSafeInteger(Number(input))
++}
++
++/** Validate an untrusted downloaded artifact without coercion or side effects. */
++export function auditSmmP41CiReceipt(receipt: unknown, expected: P41CiRun): P41CiReceiptAudit {
++  const errors = new Set<string>()
++  const fail = (code: string) => { errors.add(code) }
++  const record = receipt !== null && typeof receipt === "object" &&
++    !Array.isArray(receipt) ? receipt as Record<string, unknown> : null
++  const int = (value: unknown, min: number, max: number) =>
++    typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max
++
++  // Refuse any extra fields (especially accidental PII/secrets) and missing
++  // fields. A downstream verifier must not silently accept a legacy schema.
++  if (!record || Object.keys(record).length !== expectedKeys.size ||
++    Object.keys(record).some(key => !expectedKeys.has(key))) fail("P41_RECEIPT_SHAPE_INVALID")
++  const data = record ?? {}
++  if (data.schema !== SMM_P41_CI_RECEIPT_SCHEMA || data.outcome !== "PASS" ||
++      data.mongoReplicaSet !== "rs0" || data.syntheticDb !== "vnhost_smm_ci_staging" ||
++      data.productionValidated !== false || data.supplierCallsMade !== 0) {
++    fail("P41_RECEIPT_BOUNDARY_INVALID")
++  }
++  // The attempt ID matters when GitHub Actions reruns an existing run ID.
++  // Only the exact commit/run/attempt currently executing can pass the gate.
++  if (!/^[a-f\d]{40}$/i.test(expected.commitSha) ||
++      !positiveDecimal(expected.runId) || !positiveDecimal(expected.runAttempt) ||
++      data.commitSha !== expected.commitSha ||
++      data.runId !== expected.runId || data.runAttempt !== expected.runAttempt) {
++    fail("P41_RECEIPT_PROVENANCE_INVALID")
++  }
++  if (!int(data.qaOrdersAudited, 10, 500) ||
++      !int(data.journalRowsAudited, Number(data.qaOrdersAudited) || 0, 2_500) ||
++      !int(data.vnhostBalanceLogsAudited, 1, 1_500) ||
++      data.continuousBalanceHistoryAudited !== data.vnhostBalanceLogsAudited ||
++      !int(data.expectedMoney, 0, Number.MAX_SAFE_INTEGER) ||
++      !int(data.expectedReservedMoney, 0, Number.MAX_SAFE_INTEGER) ||
++      Number(data.expectedReservedMoney) > Number(data.expectedMoney)) {
++    fail("P41_RECEIPT_COUNTS_INVALID")
++  }
++  for (const key of ["negativeLedgerControlDetected", "negativeBalanceLogControlDetected",
++    "negativeContinuityControlDetected"]) {
++    if (data[key] !== true) fail("P41_RECEIPT_NEGATIVE_CONTROLS_INCOMPLETE")
++  }
++  return {
++    errors: [...errors].sort(),
++    auditedOrders: int(data.qaOrdersAudited, 0, 500) ? data.qaOrdersAudited as number : 0,
++    auditedFinancialLogs: int(data.vnhostBalanceLogsAudited, 0, 1_500) ? data.vnhostBalanceLogsAudited as number : 0,
++  }
++}
+diff --git a/scripts/smm-p41-verify-ci-receipt.mjs b/scripts/smm-p41-verify-ci-receipt.mjs
+--- /dev/null
++++ b/scripts/smm-p41-verify-ci-receipt.mjs
+@@ -0,0 +1,28 @@
++/** P41: read-only CI gate; never connects to MongoDB, wallets or NCC. */
++import { lstat, readFile } from 'node:fs/promises'
++import { auditSmmP41CiReceipt } from '../src/lib/smm/ephemeral-ci-receipt.ts'
++
++async function main() {
++  if (process.argv.length !== 3 || process.env.CI !== 'true' ||
++      process.env.GITHUB_ACTIONS !== 'true') {
++    throw new Error('P41 receipt gate requires GitHub Actions and a single artifact path')
++  }
++  const path = process.argv[2]
++  const file = await lstat(path)
++  if (!file.isFile() || file.isSymbolicLink() || file.size < 20 || file.size > 16_384) {
++    throw new Error('P41 refuses missing, symlinked or oversized receipt')
++  }
++  const contents = await readFile(path, 'utf8')
++  const receipt = JSON.parse(contents)
++  const report = auditSmmP41CiReceipt(receipt, {
++    commitSha: process.env.GITHUB_SHA ?? '', runId: process.env.GITHUB_RUN_ID ?? '',
++    runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? '',
++  })
++  if (report.errors.length) throw new Error(`P41 receipt gate FAIL: ${report.errors.join(', ')}`)
++  console.log(`P41 synthetic receipt verified: orders=${report.auditedOrders}, balanceLogs=${report.auditedFinancialLogs}`)
++  console.log('PASS: provenance + three negative controls. Production NOT validated.')
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : 'P41 receipt gate failed')
++  process.exitCode = 1
++})
+diff --git a/tests/smm-p41-ci-release-gate.test.mjs b/tests/smm-p41-ci-release-gate.test.mjs
+--- /dev/null
++++ b/tests/smm-p41-ci-release-gate.test.mjs
+@@ -0,0 +1,128 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync, mkdtempSync, writeFileSync, symlinkSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { spawnSync } from 'node:child_process'
++import {
++  auditSmmP41CiReceipt, SMM_P41_CI_RECEIPT_SCHEMA,
++} from '../src/lib/smm/ephemeral-ci-receipt.ts'
++
++const expected = { commitSha: 'a'.repeat(40), runId: '12345', runAttempt: '1' }
++const valid = () => ({
++  schema: SMM_P41_CI_RECEIPT_SCHEMA, commitSha: expected.commitSha,
++  runId: expected.runId, runAttempt: expected.runAttempt,
++  mongoReplicaSet: 'rs0', syntheticDb: 'vnhost_smm_ci_staging',
++  qaOrdersAudited: 14, journalRowsAudited: 30,
++  vnhostBalanceLogsAudited: 11, continuousBalanceHistoryAudited: 11,
++  negativeLedgerControlDetected: true, negativeBalanceLogControlDetected: true,
++  negativeContinuityControlDetected: true, supplierCallsMade: 0,
++  expectedMoney: 999000, expectedReservedMoney: 400,
++  outcome: 'PASS', productionValidated: false,
++})
++const errors = (value, run = expected) => auditSmmP41CiReceipt(value, run).errors
++const rejects = (value, code, run = expected) =>
++  assert.ok(errors(value, run).includes(code), `expected ${code}, got ${errors(value, run)}`)
++const mutate = (key, value) => ({ ...valid(), [key]: value })
++const read = relative => readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8')
++
++test('P41 accepts complete synthetic receipt bound to exact workflow run and attempt', () => {
++  assert.deepEqual(errors(valid()), [])
++  assert.equal(auditSmmP41CiReceipt(valid(), expected).auditedOrders, 14)
++})
++test('P41 rejects non-records, missing fields, extra fields and leaked secrets', () => {
++  for (const value of [null, 'PASS', [], {}, { ...valid(), secret: 'must reject' },
++    (() => { const result = valid(); delete result.runAttempt; return result })()]) {
++    rejects(value, 'P41_RECEIPT_SHAPE_INVALID')
++  }
++})
++test('P41 rejects wrong commit, run, rerun attempt and malformed CI provenance', () => {
++  for (const changed of [
++    mutate('commitSha', 'b'.repeat(40)), mutate('runId', '12346'), mutate('runAttempt', '2'),
++  ]) rejects(changed, 'P41_RECEIPT_PROVENANCE_INVALID')
++  for (const run of [{...expected,commitSha:'invalid'}, {...expected,runId:'0'},
++    {...expected,runAttempt:'01'}, {...expected,runAttempt:'1x'}]) {
++    rejects(valid(), 'P41_RECEIPT_PROVENANCE_INVALID', run)
++  }
++})
++test('P41 fails closed for fake outcome, production marker, NCC calls, replica set and DB', () => {
++  for (const [key, value] of [
++    ['schema', 'smm-p40-ephemeral-ci-receipt-v1'], ['outcome', 'FAIL'],
++    ['productionValidated', true], ['supplierCallsMade', 1],
++    ['mongoReplicaSet', 'production'], ['syntheticDb', 'vnhost_live'],
++  ]) rejects(mutate(key, value), 'P41_RECEIPT_BOUNDARY_INVALID')
++})
++test('P41 refuses zero, fractional, oversized, inconsistent or spoofed QA totals', () => {
++  for (const [key, value] of [
++    ['qaOrdersAudited', 0], ['qaOrdersAudited', 501],
++    ['journalRowsAudited', 9], ['journalRowsAudited', '30'],
++    ['vnhostBalanceLogsAudited', 0], ['vnhostBalanceLogsAudited', 1501],
++    ['continuousBalanceHistoryAudited', 10], ['continuousBalanceHistoryAudited', 11.5],
++    ['expectedMoney', -1], ['expectedMoney', 1.5],
++    ['expectedReservedMoney', Number.MAX_SAFE_INTEGER],
++  ]) rejects(mutate(key, value), 'P41_RECEIPT_COUNTS_INVALID')
++})
++test('P41 requires each of the three independent audit negative controls', () => {
++  for (const key of [ 'negativeLedgerControlDetected', 'negativeBalanceLogControlDetected',
++    'negativeContinuityControlDetected']) {
++    rejects(mutate(key, false), 'P41_RECEIPT_NEGATIVE_CONTROLS_INCOMPLETE')
++    rejects(mutate(key, 'true'), 'P41_RECEIPT_NEGATIVE_CONTROLS_INCOMPLETE')
++  }
++})
++test('P41 downstream CLI verifier passes valid JSON and rejects forged rerun, secrets and symlinks', () => {
++  const dir = mkdtempSync(join(tmpdir(), 'smm-p41-gate-'))
++  try {
++    const path = join(dir, 'receipt.json')
++    const env = { ...process.env, CI: 'true', GITHUB_ACTIONS: 'true',
++      GITHUB_SHA: expected.commitSha, GITHUB_RUN_ID: expected.runId,
++      GITHUB_RUN_ATTEMPT: expected.runAttempt }
++    const run = (file = path, patch = {}) => spawnSync(process.execPath,
++      ['--experimental-strip-types', 'scripts/smm-p41-verify-ci-receipt.mjs', file],
++      { encoding: 'utf8', cwd: process.cwd(), env: { ...env, ...patch }, timeout: 30_000 })
++    writeFileSync(path, JSON.stringify(valid()))
++    const ok = run()
++    assert.equal(ok.status, 0, ok.stderr)
++    assert.match(ok.stdout, /Production NOT validated/)
++    assert.notEqual(run(path, { GITHUB_RUN_ATTEMPT: '2' }).status, 0)
++    assert.notEqual(run(path, { GITHUB_ACTIONS: 'false' }).status, 0)
++    writeFileSync(path, JSON.stringify({ ...valid(), credentials: 'should reject' }))
++    assert.notEqual(run().status, 0)
++    writeFileSync(path, JSON.stringify(valid()))
++    const link = join(dir, 'symlink.json')
++    symlinkSync(path, link)
++    assert.notEqual(run(link).status, 0)
++  } finally { rmSync(dir, { recursive: true, force: true }) }
++})
++test('P41 runner only writes receipt after P38/P39/P40 audits and three negative controls', () => {
++  const source = read('scripts/smm-p37-ephemeral-ci-integration.ts')
++  const checkpoints = [
++    'check(report.errors.length === 0', 'P41 negative wallet-ledger control was not detected',
++    'check(balanceLogReport.errors.length === 0',
++    'P41 negative VNHOST LogBalance control was not detected',
++    'check(trailReport.errors.length === 0',
++    'P40 negative continuity control was not detected',
++    'await writeFile(', 'outcome: "PASS"',
++  ]
++  const points = checkpoints.map(s => source.indexOf(s))
++  assert.ok(points.every(n => n >= 0), points.toString())
++  // `outcome: "PASS"` occurs before the actual receipt write but remains inside
++  // the receipt object created only after every check. Validate order explicitly.
++  assert.ok(points.slice(0, 6).every((n,i) => i===0 || n>points[i-1]))
++  assert.ok(points[5] < source.indexOf('const receipt = {') &&
++    source.indexOf('const receipt = {') < points[6])
++  assert.match(source, /GITHUB_RUN_ATTEMPT/)
++  assert.match(source, /negativeLedgerControlDetected: true, negativeBalanceLogControlDetected: true/)
++  assert.doesNotMatch(source, /updateOne\(|deleteOne\(|dropDatabase\(|fetch\(/)
++})
++test('P41 GitHub workflow includes dev dependencies and blocks pass until both jobs succeed', () => {
++  const yaml = read('.github/workflows/smm-p37-ephemeral-replica-set.yml')
++  assert.match(yaml, /name: SMM P41/)
++  assert.equal((yaml.match(/run: npm ci --include=dev/g) ?? []).length, 2)
++  assert.match(yaml, /NODE_ENV: production/)
++  assert.match(yaml, /needs: \[synthetic-mongo-transactions, application-typecheck-build\]/)
++  assert.match(yaml, /uses: actions\/download-artifact@v4/)
++  assert.match(yaml, /smm-p41-verify-ci-receipt\.mjs/)
++  assert.match(yaml, /run: npm run typecheck/)
++  assert.match(yaml, /run: npm run build/)
++  assert.doesNotMatch(yaml, /\$\{\{\s*secrets\./)
++})

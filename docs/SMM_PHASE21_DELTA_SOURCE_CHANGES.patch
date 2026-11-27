@@ -1,0 +1,2066 @@
+--- a/.env.example
++++ b/.env.example
+@@ -97,3 +97,7 @@
+ SMM_UTM_ENABLED=false
+ # For read-only P20 index preflight on isolated staging replica-set only
+ SMM_P20_STAGING_DB_NAME=
++
++# P21 A11/X08: keep OFF until MongoDB indexes and role/consent flows have been tested.
++SMM_CHILD_PANEL_ENABLED=false
++SMM_SUPPORT_ACCESS_ENABLED=false
+--- /dev/null
++++ b/SMM_P21_RELEASE_NOTES.md
+@@ -0,0 +1,10 @@
++# VNHOST + SMM P21 – Release notes (đợt 4/4)
++
++- Baseline: P20. A11 tenant domain registration + DNS TXT verify; X08 customer-approved 15-minute read-only SMM snapshot.
++- Both new flags OFF by default. No live provider order, wallet settlement, impersonation or production deployment.
++- 29/29 modules have at least a partial code path. 0/29 accepted as production-complete.
++- P21 test results: **138/138 SMM**, **175/175 Marketplace**, static smoke PASS, **1,110 TS/TSX parsed without syntax errors**; pure TypeScript utilities pass strict tsc.
++- Whole-project typecheck fails in this environment because the application dependencies are absent (`node_modules` is not installed). Next build, staging MongoDB/DNS tests remain required.
++- Install local dependencies: `npm ci`; then run `npm run test:smm`, `npm run test:marketplace`, `npm run typecheck`, `npm run build`.
++- Read-only preflight in isolated staging: `SMM_DB_PREFLIGHT_ACK=STAGING_READ_ONLY SMM_MODE=mock SMM_CHECKOUT_ENABLED=false SMM_P21_STAGING_DB_NAME=YOUR_STAGING_DB tsx scripts/smm-p21-tenant-support-preflight.ts` (with MONGODB_URI set in a secure local environment).
++- Documentation: `docs/SMM_IMPLEMENTATION_PHASE21_PROGRESS.md`, `docs/SMM_P21_STATUS_29.md`.
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE21_PROGRESS.md
+@@ -0,0 +1,47 @@
++# Báo cáo P21 – Đợt cuối 4/4 (VNHOST V4.5.4 + SMMPANEL2)
++
++Ngày: 2026-11-22. **Nền xác minh:** ZIP P20 trong cuộc trò chuyện, sửa trực tiếp `worktree`; giữ nguyên nguồn gốc và tắt toàn bộ giao dịch SMM thật.
++
++## Mã vừa bổ sung
++
++### A11 – Child Panel (chỉ đăng ký và xác minh domain)
++
++- Model `smm_tenants`: chủ sở hữu duy nhất, slug duy nhất và domain duy nhất; tên thương hiệu và accent thuộc danh sách cố định.
++- `src/services/smm/child-panel.service.ts`: chủ tài khoản tạo/cập nhật panel, domain thay đổi sẽ hủy xác minh trước, mã ngẫu nhiên 192-bit để xác minh TXT tại `_vnhost-smm.<domain>`; admin có quyền `tenant.review` xem danh sách và tạm dừng.
++- Giao diện `/smm/child` và `/adminPanel/smm/child` chỉ quản lý và xác minh, chưa cung cấp trang giao dịch/white-label thực tế.
++- Chặn host local, localhost, địa chỉ IP, chuỗi URL, `user@host`, dấu `/`, và subdomain không hợp lệ; không gửi HTTP tới URL người dùng cung cấp.
++- `SMM_CHILD_PANEL_ENABLED=false` mặc định, hai nav item mới mặc định ẩn.
++
++### X08 – Hỗ trợ phiên khách dạng chỉ xem, có consent
++
++- Yêu cầu hỗ trợ 24 giờ có lý do, quản trị viên SMM phải có quyền `support.view` và VNHOST `admin=1`.
++- Chỉ chủ tài khoản được duyệt/từ chối/thu hồi; phê duyệt có TTL 15 phút; xác thực ở server trên mọi lần xem.
++- Chỉ trả tóm tắt SMM không nhạy cảm: username, số đơn, 5 ID/trạng thái/thời gian đơn gần nhất. Không trả token, cookie, mật khẩu, email, số dư, link đích, thao tác thay đổi tài khoản hoặc thanh toán.
++- Audit sự kiện được ghi nguyên tử cùng trạng thái grant, các lượt xem ghi log riêng **trước** khi đọc dữ liệu; người dùng xem lại 30 lượt gần nhất.
++- `smm_support_grants`: unique pending theo cặp admin/khách, TTL lịch sử 90 ngày. `smm_support_view_audit`: lịch sử xem và TTL 90 ngày.
++- `SMM_SUPPORT_ACCESS_ENABLED=false` mặc định. Không thực hiện impersonation hoặc đăng nhập hộ.
++
++## Kiểm thử
++
++- SMM `node --experimental-strip-types --import ./scripts/smm-native-ts-loader.mjs --test tests/smm-*.test.mjs`: **138/138 đạt**.
++- Marketplace `node --test tests/marketplace-*.test.mjs`: **175/175 đạt**; static smoke đạt; quét cú pháp **1.110 file TS/TSX, 0 lỗi parse**.
++- `tsc` riêng các helper thuần `child-panel.ts`, `support-access.ts` và `menu.ts`: đạt.
++- `npm run typecheck`: **không đạt vì thiếu node_modules** (React, Next.js, Mongoose, @types/node); **không được coi là kiểm thử build**.
++- Chưa có MongoDB staging và DNS tùy biến kết nối thật để nghiệm thu end-to-end.
++- P21 preflight index **chỉ đọc** tại `scripts/smm-p21-tenant-support-preflight.ts`, bắt buộc STAGING_READ_ONLY, SMM_MODE=mock, checkout=false và tên DB staging; chưa thực thi trên DB.
++
++## Bảo mật và giới hạn trước khi production
++
++1. A11 chưa triển khai provisioning DNS/SSL hoặc child panel thương mại. Để sản phẩm chạy trên domain riêng cần xác minh sở hữu, cấp SSL hợp lệ, định tuyến host, xác thực tenant ở **mọi** API/collection, quyền riêng tenant và thanh toán/đối soát độc lập.
++2. X08 là phiên **xem thông tin SMM** có đồng ý chứ **không phải đăng nhập vào tài khoản khách**. Chưa test được cuộc đua quyền xem và thu hồi trên replica set thật, cũng chưa có step-up MFA ở hành động admin.
++3. RBAC ở SMM chưa thay đổi quyền admin VNHOST ngoài phạm vi SMM. Không sửa `src/services/balance.service.ts`, JWT auth core, routes Marketplace hoặc Hosting/VPS.
++4. Không bật flag P21 trên production cho đến khi chạy đủ typecheck/build, index/staging test, security review và quy trình vận hành.
++
++## Tiến độ đúng thực tế
++
++- **29/29 có mã ít nhất một phần** (P21 thêm A11/X08).
++- **0/29 chưa bắt đầu**.
++- **0/29 đã hoàn thành và nghiệm thu đầy đủ**.
++- **29/29 vẫn cần hoàn thiện/kiểm thử nghiệm thu**.
++
++Bảng đầy đủ: `docs/SMM_P21_STATUS_29.md`.
+--- /dev/null
++++ b/docs/SMM_P21_STATUS_29.md
+@@ -0,0 +1,56 @@
++# Bảng kiểm 29 chức năng SMMPANEL2 → VNHOST V4.5.4 (P21 · Đợt 4/4)
++
++**Ngày:** 2026-11-22. Chỉ đánh dấu “hoàn thành” khi nghiệp vụ chạy đủ và đã nghiệm thu kiểm thử tích hợp, không chỉ khi file mã nguồn xuất hiện.
++
++| Phân loại | Số mục | Ý nghĩa |
++|---|---:|---|
++| **Đã có mã nền / triển khai một phần** | **29/29** | Toàn bộ 29 mục có dấu vết triển khai trong mã; không có nghĩa là đã chạy production |
++| **Chưa bắt đầu lập trình** | **0/29** | Hai mục cuối A11/X08 đã được bắt đầu ở P21 |
++| **Đã nghiệm thu đầy đủ** | **0/29** | Thiếu typecheck/build toàn dự án, kiểm thử MongoDB/NCC và nghiệm thu bảo mật |
++| **Còn phải hoàn thiện/nghiệm thu** | **29/29** | Chức năng một phần vẫn cần kiểm thử và hoàn thiện nghiệp vụ |
++
++**Bốn đợt 11 mục đã bắt đầu đủ:** P18 (C10, A09, X03), P19 (X04, A12, A10), P20 (X05, X06, X07), P21 (A11, X08).
++
++## Trạng thái 29 chức năng sau P21
++
++| Mã | Nội dung | Trạng thái | Dấu vết / phần chưa hoàn thiện |
++|---|---|---|---|
++| C01 | NCC SMMv2 | Một phần | `src/services/smm/provider-client.ts`; `src/models/smm-provider.model.ts` | Staging NCC, quản lý secret/khóa trong triển khai thực |
++| C02 | Đồng bộ danh mục và dịch vụ | Một phần | `src/services/smm/catalog.service.ts` | Test đồng bộ lỗi/nâng cấp, phân trang/diff và độ tin cậy NCC |
++| C03 | Giá và lợi nhuận | Một phần | `src/services/smm/pricing.service.ts`; `src/lib/smm/core.ts` | Snapshot ở giao dịch mua thật, đối chiếu chi phí |
++| C04 | Giao diện đặt đơn SMM | Một phần | `src/app/smm/page.tsx` | Mẫu đơn động và checkout thật chưa mở |
++| C05 | Thanh toán ví VNHOST | Một phần | `src/services/smm/staging-finance.service.ts`; `smm-wallet-operation.model.ts` | Chỉ QA; thiếu checkout production và DB transaction staging |
++| C06 | Trạng thái và hoàn tiền | Một phần | `src/services/smm/reconciliation.service.ts`; `status-scheduler.service.ts` | Chưa hoàn tiền tự động production, chưa tích hợp NCC đầu-cuối |
++| C07 | Hủy đơn và Refill | Một phần | `src/services/smm/aftercare.service.ts` | Mới yêu cầu nội bộ, chưa gọi cancel/refill NCC |
++| C08 | Quản trị đơn SMM | Một phần | `src/trpc/routers/admin-smm.router.ts`; `src/app/adminPanel/smm/` | Thiếu workflow admin đầy đủ và RBAC riêng |
++| C09 | API SMMv2 khách/đại lý | Một phần | `src/app/api/v2/route.ts`; `src/services/smm/api-key.service.ts` | Chỉ đọc; chưa có `add/cancel/refill` thực |
++| C10 | Báo cáo lợi nhuận, doanh thu | Một phần | `src/lib/smm/report.ts`; `src/services/smm/report.service.ts`; `/adminPanel/smm/reports` | Có báo cáo QA/production riêng, doanh thu sổ ví, giá vốn ước tính; chưa có chi phí NCC thực và chưa kiểm thử database |
++| A01 | Đặt lịch chạy đơn | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, chưa có scheduler chạy thật |
++| A02 | Dripfeed | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, thiếu batch worker/settlement |
++| A03 | Nhiều link / bulk | Một phần | `/smm/plan` | Chưa tạo nhiều đơn hoặc giữ ngân sách production |
++| A04 | AI hỗ trợ tạo bình luận | Một phần | `src/services/smm/assistant.service.ts`; `/smm/assistant` | Đã có bản nháp 1–5 câu; chưa kiểm thử provider AI staging / kiểm duyệt thực |
++| A05 | Giá VIP/CTV/đại lý | Một phần | `src/models/smm-customer-tier.model.ts`; `pricing.service.ts` | Chưa kiểm chứng checkout, chống biến đổi snapshot |
++| A06 | AI Chat tư vấn SMM | Một phần | `src/lib/smm/ai-assistant.ts`; `/smm/assistant` | Đọc catalog công khai, chưa test AI provider thực / chính xác dữ liệu |
++| A07 | Email/Telegram đơn SMM | Một phần | `src/services/smm/notification.service.ts` | Chưa nối sự kiện production/runner gửi thật |
++| A08 | Coupon, affiliate, khuyến mãi | Một phần | `src/services/smm/catalog.service.ts` (preview coupon) | Thiếu consume/refund coupon và affiliate khi đơn thật |
++| A09 | Ticket quick replies/note/translate | Một phần | `src/models/ticket-admin-tool.model.ts`; `src/components/tickets/AdminTicketHelpers.tsx`; `adminTicket` router | Mẫu, ghi chú nội bộ và dịch bản nháp (opt-in); chưa nghiệm thu MongoDB/AI hoặc RBAC chi tiết |
++| A10 | Import SMMPANEL2 chọn lọc | Một phần | `scripts/smm-legacy-sanitize.py`; `scripts/smm-legacy-import-staging.ts`; `smm-legacy-staged-row.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| A11 | Child Panel | Một phần | `src/models/smm-tenant.model.ts`; `src/services/smm/child-panel.service.ts`; `/smm/child`, `/adminPanel/smm/child` | Mới lưu tenant + nhận diện domain DNS TXT; chưa cấp SSL, định tuyến domain, tenant checkout, phân quyền tenant và xử lý tiền |
++| A12 | API quản trị xử lý đơn thủ công | Một phần | `src/app/api/internal/smm/manual-orders/route.ts`; `smm-manual-review-event.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X02 | Đa tiền tệ | Một phần | `src/services/smm/currency.service.ts`; `smm-display-rate.model.ts` | Chỉ tỷ giá hiển thị SMM, chưa hỗ trợ toàn site |
++| X03 | Đa ngôn ngữ | Một phần | `src/lib/smm/i18n.ts`; `src/components/smm/SmmLocaleProvider.tsx`; `src/app/smm/layout.tsx` | Việt/Anh cho danh mục, batch, AI SMM; chưa phủ toàn bộ VNHOST/admin, SEO/route locale |
++| X04 | Phân quyền admin chi tiết | Một phần | `src/services/smm/admin-rbac.service.ts`; `src/app/adminPanel/smm/access` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X05 | Quản lý phiên nâng cao | Một phần | `src/models/auth-browser-session.model.ts`, `src/services/smm/session-control.service.ts`, `/smm/sessions` | Registry opt-in, cấp/thu hồi token theo thiết bị; chưa chạy DB, chưa ngắt Socket.IO đã kết nối, thiếu step-up và rollout production |
++| X06 | Menu/theme động | Một phần | `src/lib/smm/menu.ts`, `src/services/smm/menu.service.ts`, `/adminPanel/smm/menu`, `SmmNavigation` | Chỉ SMM menu + màu nhấn; chưa cấu hình toàn VNHOST; chưa nghiệm thu DB |
++| X07 | Dọn log/UTM | Một phần | `src/models/smm-utm-daily.model.ts`, `src/services/smm/utm.service.ts`, `/adminPanel/smm/attribution` | Chỉ thống kê UTM sau consent và TTL 90 ngày; chưa triển khai quy tắc dọn log tạm tổng quát |
++| X08 | Admin hỗ trợ phiên khách | Một phần | `src/models/smm-support-grant.model.ts`; `src/services/smm/support-access.service.ts`; `/smm/support`, `/adminPanel/smm/support` | Yêu cầu khách duyệt trước, admin chỉ xem snapshot SMM đã lọc 15 phút; chưa nghiệm thu MongoDB/RBAC staging; không có đăng nhập hộ vào tài khoản khách |
++
++## Cụ thể P21
++
++**A11 Child Panel**: một tenant/owner, `slug` và domain unique, tạo DNS TXT chứng minh quyền kiểm soát, trạng thái `PENDING_DOMAIN` → `VERIFIED`, admin có thể tạm dừng. Chỉ là đăng ký cấu hình và xác minh DNS, không chạy bộ máy cung cấp website, không định tuyến hostname hoặc bán hàng/thu tiền qua child domain. Flag `SMM_CHILD_PANEL_ENABLED=false`.
++
++**X08 Hỗ trợ có ủy quyền**: admin VNHOST có quyền SMM `support.view` gửi yêu cầu ghi rõ lý do; khách chỉ duyệt yêu cầu của chính mình, có quyền từ chối/thu hồi; quyền chỉ xem tồn tại 15 phút. Server chỉ trả `username`, tổng số đơn SMM, ID/trạng thái/thời gian 5 đơn gần nhất. Không có cookie/JWT, email, số dư, link đơn, mật khẩu, quyền đổi tài khoản hay hành động tài chính. Nhật ký yêu cầu/đồng ý nằm trong hồ sơ; mỗi lượt xem ghi riêng, khách thấy 30 lượt xem gần nhất. Flag `SMM_SUPPORT_ACCESS_ENABLED=false`.
++
++**Tương thích P20**: menu lưu từ P20 có 7 mục được nâng cấp thêm `child`/`support` mà không mất thứ tự/trạng thái cũ; 2 mục mới mặc định ẩn. Không sửa module thanh toán và order của VNHOST.
++
++**Kiểm thử còn thiếu**: cần chạy MongoDB replica set staging, kiểm tra unique/TTL index P21, kiểm thử đồng thời approve/revoke/view, DNS TXT thật, typecheck/Next.js build với đủ dependencies và kiểm tra an ninh. A11 đặc biệt vẫn thiếu provisioning DNS/SSL/domain routing, tenant checkout và cách ly giao dịch từng tenant.
+--- /dev/null
++++ b/docs/SMM_PHASE21_CHANGED_FILES.md
+@@ -0,0 +1,32 @@
++# P21: changes relative to P20
++
++**No production deployment. Both new flags are disabled.**
++
++26 added/edited paths:
++
++- `.env.example` — modified
++- `SMM_P21_RELEASE_NOTES.md` — new
++- `docs/SMM_IMPLEMENTATION_PHASE21_PROGRESS.md` — new
++- `docs/SMM_P21_STATUS_29.md` — new
++- `docs/SMM_PHASE21_CHANGED_FILES.md` — new
++- `docs/SMM_PHASE21_DELTA_SOURCE_CHANGES.patch` — new
++- `scripts/smm-p21-tenant-support-preflight.ts` — new
++- `src/app/adminPanel/smm/child/page.tsx` — new
++- `src/app/adminPanel/smm/page.tsx` — modified
++- `src/app/adminPanel/smm/support/page.tsx` — new
++- `src/app/smm/child/page.tsx` — new
++- `src/app/smm/support/page.tsx` — new
++- `src/lib/smm/admin-rbac.ts` — modified
++- `src/lib/smm/child-panel.ts` — new
++- `src/lib/smm/menu.ts` — modified
++- `src/lib/smm/support-access.ts` — new
++- `src/models/smm-support-grant.model.ts` — new
++- `src/models/smm-support-view-audit.model.ts` — new
++- `src/models/smm-tenant.model.ts` — new
++- `src/services/smm/child-panel.service.ts` — new
++- `src/services/smm/menu.service.ts` — modified
++- `src/services/smm/support-access.service.ts` — new
++- `src/trpc/routers/admin-smm.router.ts` — modified
++- `src/trpc/routers/smm.router.ts` — modified
++- `tests/smm-p21-child-panel.test.mjs` — new
++- `tests/smm-p21-support.test.mjs` — new
+--- /dev/null
++++ b/docs/SMM_PHASE21_DELTA_SOURCE_CHANGES.patch
+@@ -0,0 +1,1030 @@
++--- a/.env.example
+++++ b/.env.example
++@@ -97,3 +97,7 @@
++ SMM_UTM_ENABLED=false
++ # For read-only P20 index preflight on isolated staging replica-set only
++ SMM_P20_STAGING_DB_NAME=
+++
+++# P21 A11/X08: keep OFF until MongoDB indexes and role/consent flows have been tested.
+++SMM_CHILD_PANEL_ENABLED=false
+++SMM_SUPPORT_ACCESS_ENABLED=false
++--- /dev/null
+++++ b/SMM_P21_RELEASE_NOTES.md
++@@ -0,0 +1,9 @@
+++# VNHOST + SMM P21 – Release notes (đợt 4/4)
+++
+++- Baseline: P20. A11 tenant domain registration + DNS TXT verify; X08 customer-approved 15-minute read-only SMM snapshot.
+++- Both new flags OFF by default. No live provider order, wallet settlement, impersonation or production deployment.
+++- 29/29 modules have at least a partial code path. 0/29 accepted as production-complete.
+++- Typecheck/Next build with full node_modules + staging MongoDB and DNS integration tests remain required.
+++- Install local dependencies: `npm ci`; then run `npm run test:smm`, `npm run test:marketplace`, `npm run typecheck`, `npm run build`.
+++- Read-only preflight in isolated staging: `SMM_DB_PREFLIGHT_ACK=STAGING_READ_ONLY SMM_MODE=mock SMM_CHECKOUT_ENABLED=false SMM_P21_STAGING_DB_NAME=YOUR_STAGING_DB tsx scripts/smm-p21-tenant-support-preflight.ts` (with MONGODB_URI set in a secure local environment).
+++- Documentation: `docs/SMM_IMPLEMENTATION_PHASE21_PROGRESS.md`, `docs/SMM_P21_STATUS_29.md`.
++--- /dev/null
+++++ b/docs/SMM_IMPLEMENTATION_PHASE21_PROGRESS.md
++@@ -0,0 +1,47 @@
+++# Báo cáo P21 – Đợt cuối 4/4 (VNHOST V4.5.4 + SMMPANEL2)
+++
+++Ngày: 2026-11-22. **Nền xác minh:** ZIP P20 trong cuộc trò chuyện, sửa trực tiếp `worktree`; giữ nguyên nguồn gốc và tắt toàn bộ giao dịch SMM thật.
+++
+++## Mã vừa bổ sung
+++
+++### A11 – Child Panel (chỉ đăng ký và xác minh domain)
+++
+++- Model `smm_tenants`: chủ sở hữu duy nhất, slug duy nhất và domain duy nhất; tên thương hiệu và accent thuộc danh sách cố định.
+++- `src/services/smm/child-panel.service.ts`: chủ tài khoản tạo/cập nhật panel, domain thay đổi sẽ hủy xác minh trước, mã ngẫu nhiên 192-bit để xác minh TXT tại `_vnhost-smm.<domain>`; admin có quyền `tenant.review` xem danh sách và tạm dừng.
+++- Giao diện `/smm/child` và `/adminPanel/smm/child` chỉ quản lý và xác minh, chưa cung cấp trang giao dịch/white-label thực tế.
+++- Chặn host local, localhost, địa chỉ IP, chuỗi URL, `user@host`, dấu `/`, và subdomain không hợp lệ; không gửi HTTP tới URL người dùng cung cấp.
+++- `SMM_CHILD_PANEL_ENABLED=false` mặc định, hai nav item mới mặc định ẩn.
+++
+++### X08 – Hỗ trợ phiên khách dạng chỉ xem, có consent
+++
+++- Yêu cầu hỗ trợ 24 giờ có lý do, quản trị viên SMM phải có quyền `support.view` và VNHOST `admin=1`.
+++- Chỉ chủ tài khoản được duyệt/từ chối/thu hồi; phê duyệt có TTL 15 phút; xác thực ở server trên mọi lần xem.
+++- Chỉ trả tóm tắt SMM không nhạy cảm: username, số đơn, 5 ID/trạng thái/thời gian đơn gần nhất. Không trả token, cookie, mật khẩu, email, số dư, link đích, thao tác thay đổi tài khoản hoặc thanh toán.
+++- Audit sự kiện được ghi nguyên tử cùng trạng thái grant, các lượt xem ghi log riêng **trước** khi đọc dữ liệu; người dùng xem lại 30 lượt gần nhất.
+++- `smm_support_grants`: unique pending theo cặp admin/khách, TTL lịch sử 90 ngày. `smm_support_view_audit`: lịch sử xem và TTL 90 ngày.
+++- `SMM_SUPPORT_ACCESS_ENABLED=false` mặc định. Không thực hiện impersonation hoặc đăng nhập hộ.
+++
+++## Kiểm thử
+++
+++- Kiểm thử Node `node --experimental-strip-types --import ./scripts/smm-native-ts-loader.mjs --test tests/smm-*.test.mjs`: **số chính xác trong release notes P21**.
+++- Marketplace `node --test tests/marketplace-*.test.mjs`, smoke và parse scan: **xem release notes P21**.
+++- `tsc` riêng các helper thuần `child-panel.ts`, `support-access.ts` và `menu.ts`: đạt.
+++- `npm run typecheck`: **không đạt vì thiếu node_modules** (React, Next.js, Mongoose, @types/node); **không được coi là kiểm thử build**.
+++- Chưa có MongoDB staging và DNS tùy biến kết nối thật để nghiệm thu end-to-end.
+++- P21 preflight index **chỉ đọc** tại `scripts/smm-p21-tenant-support-preflight.ts`, bắt buộc STAGING_READ_ONLY, SMM_MODE=mock, checkout=false và tên DB staging; chưa thực thi trên DB.
+++
+++## Bảo mật và giới hạn trước khi production
+++
+++1. A11 chưa triển khai provisioning DNS/SSL hoặc child panel thương mại. Để sản phẩm chạy trên domain riêng cần xác minh sở hữu, cấp SSL hợp lệ, định tuyến host, xác thực tenant ở **mọi** API/collection, quyền riêng tenant và thanh toán/đối soát độc lập.
+++2. X08 là phiên **xem thông tin SMM** có đồng ý chứ **không phải đăng nhập vào tài khoản khách**. Chưa test được cuộc đua quyền xem và thu hồi trên replica set thật, cũng chưa có step-up MFA ở hành động admin.
+++3. RBAC ở SMM chưa thay đổi quyền admin VNHOST ngoài phạm vi SMM. Không sửa `src/services/balance.service.ts`, JWT auth core, routes Marketplace hoặc Hosting/VPS.
+++4. Không bật flag P21 trên production cho đến khi chạy đủ typecheck/build, index/staging test, security review và quy trình vận hành.
+++
+++## Tiến độ đúng thực tế
+++
+++- **29/29 có mã ít nhất một phần** (P21 thêm A11/X08).
+++- **0/29 chưa bắt đầu**.
+++- **0/29 đã hoàn thành và nghiệm thu đầy đủ**.
+++- **29/29 vẫn cần hoàn thiện/kiểm thử nghiệm thu**.
+++
+++Bảng đầy đủ: `docs/SMM_P21_STATUS_29.md`.
++--- /dev/null
+++++ b/docs/SMM_P21_STATUS_29.md
++@@ -0,0 +1,56 @@
+++# Bảng kiểm 29 chức năng SMMPANEL2 → VNHOST V4.5.4 (P21 · Đợt 4/4)
+++
+++**Ngày:** 2026-11-22. Chỉ đánh dấu “hoàn thành” khi nghiệp vụ chạy đủ và đã nghiệm thu kiểm thử tích hợp, không chỉ khi file mã nguồn xuất hiện.
+++
+++| Phân loại | Số mục | Ý nghĩa |
+++|---|---:|---|
+++| **Đã có mã nền / triển khai một phần** | **29/29** | Toàn bộ 29 mục có dấu vết triển khai trong mã; không có nghĩa là đã chạy production |
+++| **Chưa bắt đầu lập trình** | **0/29** | Hai mục cuối A11/X08 đã được bắt đầu ở P21 |
+++| **Đã nghiệm thu đầy đủ** | **0/29** | Thiếu typecheck/build toàn dự án, kiểm thử MongoDB/NCC và nghiệm thu bảo mật |
+++| **Còn phải hoàn thiện/nghiệm thu** | **29/29** | Chức năng một phần vẫn cần kiểm thử và hoàn thiện nghiệp vụ |
+++
+++**Bốn đợt 11 mục đã bắt đầu đủ:** P18 (C10, A09, X03), P19 (X04, A12, A10), P20 (X05, X06, X07), P21 (A11, X08).
+++
+++## Trạng thái 29 chức năng sau P21
+++
+++| Mã | Nội dung | Trạng thái | Dấu vết / phần chưa hoàn thiện |
+++|---|---|---|---|
+++| C01 | NCC SMMv2 | Một phần | `src/services/smm/provider-client.ts`; `src/models/smm-provider.model.ts` | Staging NCC, quản lý secret/khóa trong triển khai thực |
+++| C02 | Đồng bộ danh mục và dịch vụ | Một phần | `src/services/smm/catalog.service.ts` | Test đồng bộ lỗi/nâng cấp, phân trang/diff và độ tin cậy NCC |
+++| C03 | Giá và lợi nhuận | Một phần | `src/services/smm/pricing.service.ts`; `src/lib/smm/core.ts` | Snapshot ở giao dịch mua thật, đối chiếu chi phí |
+++| C04 | Giao diện đặt đơn SMM | Một phần | `src/app/smm/page.tsx` | Mẫu đơn động và checkout thật chưa mở |
+++| C05 | Thanh toán ví VNHOST | Một phần | `src/services/smm/staging-finance.service.ts`; `smm-wallet-operation.model.ts` | Chỉ QA; thiếu checkout production và DB transaction staging |
+++| C06 | Trạng thái và hoàn tiền | Một phần | `src/services/smm/reconciliation.service.ts`; `status-scheduler.service.ts` | Chưa hoàn tiền tự động production, chưa tích hợp NCC đầu-cuối |
+++| C07 | Hủy đơn và Refill | Một phần | `src/services/smm/aftercare.service.ts` | Mới yêu cầu nội bộ, chưa gọi cancel/refill NCC |
+++| C08 | Quản trị đơn SMM | Một phần | `src/trpc/routers/admin-smm.router.ts`; `src/app/adminPanel/smm/` | Thiếu workflow admin đầy đủ và RBAC riêng |
+++| C09 | API SMMv2 khách/đại lý | Một phần | `src/app/api/v2/route.ts`; `src/services/smm/api-key.service.ts` | Chỉ đọc; chưa có `add/cancel/refill` thực |
+++| C10 | Báo cáo lợi nhuận, doanh thu | Một phần | `src/lib/smm/report.ts`; `src/services/smm/report.service.ts`; `/adminPanel/smm/reports` | Có báo cáo QA/production riêng, doanh thu sổ ví, giá vốn ước tính; chưa có chi phí NCC thực và chưa kiểm thử database |
+++| A01 | Đặt lịch chạy đơn | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, chưa có scheduler chạy thật |
+++| A02 | Dripfeed | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, thiếu batch worker/settlement |
+++| A03 | Nhiều link / bulk | Một phần | `/smm/plan` | Chưa tạo nhiều đơn hoặc giữ ngân sách production |
+++| A04 | AI hỗ trợ tạo bình luận | Một phần | `src/services/smm/assistant.service.ts`; `/smm/assistant` | Đã có bản nháp 1–5 câu; chưa kiểm thử provider AI staging / kiểm duyệt thực |
+++| A05 | Giá VIP/CTV/đại lý | Một phần | `src/models/smm-customer-tier.model.ts`; `pricing.service.ts` | Chưa kiểm chứng checkout, chống biến đổi snapshot |
+++| A06 | AI Chat tư vấn SMM | Một phần | `src/lib/smm/ai-assistant.ts`; `/smm/assistant` | Đọc catalog công khai, chưa test AI provider thực / chính xác dữ liệu |
+++| A07 | Email/Telegram đơn SMM | Một phần | `src/services/smm/notification.service.ts` | Chưa nối sự kiện production/runner gửi thật |
+++| A08 | Coupon, affiliate, khuyến mãi | Một phần | `src/services/smm/catalog.service.ts` (preview coupon) | Thiếu consume/refund coupon và affiliate khi đơn thật |
+++| A09 | Ticket quick replies/note/translate | Một phần | `src/models/ticket-admin-tool.model.ts`; `src/components/tickets/AdminTicketHelpers.tsx`; `adminTicket` router | Mẫu, ghi chú nội bộ và dịch bản nháp (opt-in); chưa nghiệm thu MongoDB/AI hoặc RBAC chi tiết |
+++| A10 | Import SMMPANEL2 chọn lọc | Một phần | `scripts/smm-legacy-sanitize.py`; `scripts/smm-legacy-import-staging.ts`; `smm-legacy-staged-row.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
+++| A11 | Child Panel | Một phần | `src/models/smm-tenant.model.ts`; `src/services/smm/child-panel.service.ts`; `/smm/child`, `/adminPanel/smm/child` | Mới lưu tenant + nhận diện domain DNS TXT; chưa cấp SSL, định tuyến domain, tenant checkout, phân quyền tenant và xử lý tiền |
+++| A12 | API quản trị xử lý đơn thủ công | Một phần | `src/app/api/internal/smm/manual-orders/route.ts`; `smm-manual-review-event.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
+++| X02 | Đa tiền tệ | Một phần | `src/services/smm/currency.service.ts`; `smm-display-rate.model.ts` | Chỉ tỷ giá hiển thị SMM, chưa hỗ trợ toàn site |
+++| X03 | Đa ngôn ngữ | Một phần | `src/lib/smm/i18n.ts`; `src/components/smm/SmmLocaleProvider.tsx`; `src/app/smm/layout.tsx` | Việt/Anh cho danh mục, batch, AI SMM; chưa phủ toàn bộ VNHOST/admin, SEO/route locale |
+++| X04 | Phân quyền admin chi tiết | Một phần | `src/services/smm/admin-rbac.service.ts`; `src/app/adminPanel/smm/access` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
+++| X05 | Quản lý phiên nâng cao | Một phần | `src/models/auth-browser-session.model.ts`, `src/services/smm/session-control.service.ts`, `/smm/sessions` | Registry opt-in, cấp/thu hồi token theo thiết bị; chưa chạy DB, chưa ngắt Socket.IO đã kết nối, thiếu step-up và rollout production |
+++| X06 | Menu/theme động | Một phần | `src/lib/smm/menu.ts`, `src/services/smm/menu.service.ts`, `/adminPanel/smm/menu`, `SmmNavigation` | Chỉ SMM menu + màu nhấn; chưa cấu hình toàn VNHOST; chưa nghiệm thu DB |
+++| X07 | Dọn log/UTM | Một phần | `src/models/smm-utm-daily.model.ts`, `src/services/smm/utm.service.ts`, `/adminPanel/smm/attribution` | Chỉ thống kê UTM sau consent và TTL 90 ngày; chưa triển khai quy tắc dọn log tạm tổng quát |
+++| X08 | Admin hỗ trợ phiên khách | Một phần | `src/models/smm-support-grant.model.ts`; `src/services/smm/support-access.service.ts`; `/smm/support`, `/adminPanel/smm/support` | Yêu cầu khách duyệt trước, admin chỉ xem snapshot SMM đã lọc 15 phút; chưa nghiệm thu MongoDB/RBAC staging; không có đăng nhập hộ vào tài khoản khách |
+++
+++## Cụ thể P21
+++
+++**A11 Child Panel**: một tenant/owner, `slug` và domain unique, tạo DNS TXT chứng minh quyền kiểm soát, trạng thái `PENDING_DOMAIN` → `VERIFIED`, admin có thể tạm dừng. Chỉ là đăng ký cấu hình và xác minh DNS, không chạy bộ máy cung cấp website, không định tuyến hostname hoặc bán hàng/thu tiền qua child domain. Flag `SMM_CHILD_PANEL_ENABLED=false`.
+++
+++**X08 Hỗ trợ có ủy quyền**: admin VNHOST có quyền SMM `support.view` gửi yêu cầu ghi rõ lý do; khách chỉ duyệt yêu cầu của chính mình, có quyền từ chối/thu hồi; quyền chỉ xem tồn tại 15 phút. Server chỉ trả `username`, tổng số đơn SMM, ID/trạng thái/thời gian 5 đơn gần nhất. Không có cookie/JWT, email, số dư, link đơn, mật khẩu, quyền đổi tài khoản hay hành động tài chính. Nhật ký yêu cầu/đồng ý nằm trong hồ sơ; mỗi lượt xem ghi riêng, khách thấy 30 lượt xem gần nhất. Flag `SMM_SUPPORT_ACCESS_ENABLED=false`.
+++
+++**Tương thích P20**: menu lưu từ P20 có 7 mục được nâng cấp thêm `child`/`support` mà không mất thứ tự/trạng thái cũ; 2 mục mới mặc định ẩn. Không sửa module thanh toán và order của VNHOST.
+++
+++**Kiểm thử còn thiếu**: cần chạy MongoDB replica set staging, kiểm tra unique/TTL index P21, kiểm thử đồng thời approve/revoke/view, DNS TXT thật, typecheck/Next.js build với đủ dependencies và kiểm tra an ninh. A11 đặc biệt vẫn thiếu provisioning DNS/SSL/domain routing, tenant checkout và cách ly giao dịch từng tenant.
++--- /dev/null
+++++ b/docs/SMM_PHASE21_CHANGED_FILES.md
++@@ -0,0 +1,30 @@
+++# P21: changes relative to P20
+++
+++**No production deployment. Both new flags are disabled.**
+++
+++24 added/edited paths:
+++
+++- `.env.example` — modified
+++- `SMM_P21_RELEASE_NOTES.md` — new
+++- `docs/SMM_IMPLEMENTATION_PHASE21_PROGRESS.md` — new
+++- `docs/SMM_P21_STATUS_29.md` — new
+++- `scripts/smm-p21-tenant-support-preflight.ts` — new
+++- `src/app/adminPanel/smm/child/page.tsx` — new
+++- `src/app/adminPanel/smm/page.tsx` — modified
+++- `src/app/adminPanel/smm/support/page.tsx` — new
+++- `src/app/smm/child/page.tsx` — new
+++- `src/app/smm/support/page.tsx` — new
+++- `src/lib/smm/admin-rbac.ts` — modified
+++- `src/lib/smm/child-panel.ts` — new
+++- `src/lib/smm/menu.ts` — modified
+++- `src/lib/smm/support-access.ts` — new
+++- `src/models/smm-support-grant.model.ts` — new
+++- `src/models/smm-support-view-audit.model.ts` — new
+++- `src/models/smm-tenant.model.ts` — new
+++- `src/services/smm/child-panel.service.ts` — new
+++- `src/services/smm/menu.service.ts` — modified
+++- `src/services/smm/support-access.service.ts` — new
+++- `src/trpc/routers/admin-smm.router.ts` — modified
+++- `src/trpc/routers/smm.router.ts` — modified
+++- `tests/smm-p21-child-panel.test.mjs` — new
+++- `tests/smm-p21-support.test.mjs` — new
++--- /dev/null
+++++ b/scripts/smm-p21-tenant-support-preflight.ts
++@@ -0,0 +1,39 @@
+++/**
+++ * P21 READ-ONLY staging index preflight (A11/X08). Does not create indexes or modify data.
+++ * Run only after a qualified operator has verified the target database is a dedicated replica-set staging DB.
+++ */
+++import mongoose from "mongoose"
+++import { connectDB } from "../src/lib/db"
+++async function main() {
+++  const expected = process.env.SMM_P21_STAGING_DB_NAME?.trim()
+++  if (process.env.NODE_ENV === "production" || process.env.SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY" ||
+++      process.env.SMM_MODE !== "mock" || process.env.SMM_CHECKOUT_ENABLED !== "false" ||
+++      !expected || !/(^|[_-])(staging|sandbox|test|qa)([_-]|$)/i.test(expected) || !process.env.MONGODB_URI) {
+++    throw new Error("P21 preflight yêu cầu DB staging riêng, SMM_MODE=mock và tắt checkout")
+++  }
+++  await connectDB()
+++  const db = mongoose.connection.db
+++  if (!db || db.databaseName !== expected) throw new Error("Tên DB không khớp xác nhận staging")
+++  const hello = await db.admin().command({ hello: 1 })
+++  if (!hello.setName) throw new Error("Cần MongoDB replica set staging")
+++  const rules = [
+++    { collection: "smm_tenants", fields: ["ownerId"], unique: true },
+++    { collection: "smm_tenants", fields: ["slug"], unique: true },
+++    { collection: "smm_tenants", fields: ["domain"], unique: true },
+++    { collection: "smm_support_grants", fields: ["adminId", "userId"], unique: true, partial: "PENDING" },
+++    { collection: "smm_support_grants", fields: ["purgeAfter"], ttl: true },
+++    { collection: "smm_support_view_audit", fields: ["purgeAfter"], ttl: true },
+++  ]
+++  for (const rule of rules) {
+++    const indexes = await db.collection(rule.collection).listIndexes().toArray()
+++    const found = indexes.some(index => Object.keys(index.key).join(",") === rule.fields.join(",") &&
+++      rule.fields.every(f => index.key[f] === 1) &&
+++      (!rule.unique || index.unique === true) &&
+++      (!rule.partial || index.partialFilterExpression?.status === rule.partial) &&
+++      (!rule.ttl || index.expireAfterSeconds === 0))
+++    if (!found) throw new Error(`Missing required index ${rule.collection}:${rule.fields.join(",")}`)
+++  }
+++  console.log("PASS: P21 staging indexes verified, read-only. No data changed.")
+++}
+++main().catch(e => { console.error(e instanceof Error ? e.message : "P21 staging preflight failed"); process.exitCode = 1 })
+++  .finally(async () => { await mongoose.disconnect() })
++--- /dev/null
+++++ b/src/app/adminPanel/smm/child/page.tsx
++@@ -0,0 +1,21 @@
+++"use client"
+++import Link from "next/link"
+++import { useMutation, useQuery } from "@tanstack/react-query"
+++import { useTRPC } from "@/trpc/client"
+++export default function AdminSmmChildPage() {
+++  const trpc = useTRPC()
+++  const tenants = useQuery(trpc.adminSmm.childPanels.queryOptions())
+++  const suspend = useMutation(trpc.adminSmm.suspendChildPanel.mutationOptions({ onSuccess: () => tenants.refetch() }))
+++  return <main className="mx-auto max-w-5xl space-y-4 p-5">
+++    <h1 className="text-2xl font-semibold">Child Panel · Quản trị</h1>
+++    <Link className="underline" href="/adminPanel/smm">Về SMM Admin</Link>
+++    <p className="text-sm text-muted-foreground">Đọc cấu hình tenant và tạm dừng domain khi cần. Không có cấp SSL, định tuyến domain hay tạo website tự động.</p>
+++    {tenants.isLoading && <p>Đang tải...</p>}
+++    {tenants.error && <p role="alert" className="text-destructive">{tenants.error.message}</p>}
+++    {tenants.data?.map(row => <section key={row.id} className="flex flex-wrap justify-between gap-3 rounded-lg border p-4">
+++      <div className="text-sm"><strong>{row.brandName}</strong> · {row.state}<p className="break-all">{row.domain} · /{row.slug}</p><p className="text-muted-foreground">Chủ sở hữu: {row.ownerId}</p></div>
+++      {row.state !== "SUSPENDED" && <button disabled={suspend.isPending} className="rounded border px-3 py-2 disabled:opacity-50" onClick={() => suspend.mutate({ tenantId: row.id })}>Tạm dừng</button>}
+++    </section>)}
+++    {suspend.error && <p role="alert" className="text-destructive">{suspend.error.message}</p>}
+++  </main>
+++}
++--- a/src/app/adminPanel/smm/page.tsx
+++++ b/src/app/adminPanel/smm/page.tsx
++@@ -25,6 +25,8 @@
++     <nav aria-label="Quản trị SMM mở rộng" className="flex flex-wrap gap-3 text-sm">
++       <Link href="/adminPanel/smm/menu" className="rounded border px-3 py-2 underline">Menu SMM</Link>
++       <Link href="/adminPanel/smm/attribution" className="rounded border px-3 py-2 underline">Thống kê UTM</Link>
+++      <Link href="/adminPanel/smm/child" className="rounded border px-3 py-2 underline">Child Panel</Link>
+++      <Link href="/adminPanel/smm/support" className="rounded border px-3 py-2 underline">Hỗ trợ có ủy quyền</Link>
++       <Link href="/adminPanel/smm/access" className="rounded border px-3 py-2 underline">Phân quyền Admin SMM</Link>
++       <Link href="/adminPanel/smm/reports" className="rounded border px-3 py-2 underline">Báo cáo tài chính SMM (ước tính)</Link>
++       <Link href="/adminPanel/smm/aftercare" className="rounded border px-3 py-2 underline">Duyệt yêu cầu hủy / Refill</Link>
++--- /dev/null
+++++ b/src/app/adminPanel/smm/support/page.tsx
++@@ -0,0 +1,38 @@
+++"use client"
+++import { useState } from "react"
+++import Link from "next/link"
+++import { useMutation, useQuery } from "@tanstack/react-query"
+++import { useTRPC } from "@/trpc/client"
+++type Summary = { username: string; totalSmmOrders: number; recentSmmOrders: { id: string; status: string; createdAt: string }[] }
+++export default function AdminSmmSupportPage() {
+++  const trpc = useTRPC()
+++  const requests = useQuery(trpc.adminSmm.supportRequests.queryOptions())
+++  const [userId, setUserId] = useState("")
+++  const [reason, setReason] = useState("")
+++  const [snapshot, setSnapshot] = useState<Summary | null>(null)
+++  const request = useMutation(trpc.adminSmm.requestSupport.mutationOptions({ onSuccess: async () => { setReason(""); await requests.refetch() } }))
+++  const view = useMutation(trpc.adminSmm.viewSupport.mutationOptions({ onSuccess: data => setSnapshot(data), onError: () => setSnapshot(null) }))
+++  return <main className="mx-auto max-w-4xl space-y-5 p-5">
+++    <h1 className="text-2xl font-semibold">Hỗ trợ khách SMM có ủy quyền</h1>
+++    <Link href="/adminPanel/smm" className="underline">Về quản trị SMM</Link>
+++    <p className="text-sm text-muted-foreground">Bạn phải xin khách chấp thuận trước mỗi lần xem tóm tắt. Không có đăng nhập hộ hoặc quyền sửa đơn, ví hay phiên trình duyệt của khách.</p>
+++    <form className="grid max-w-xl gap-3 rounded-lg border p-4" onSubmit={e => { e.preventDefault(); setSnapshot(null); request.mutate({ userId, reason }) }}>
+++      <label>ObjectId của khách<input className="mt-1 block w-full rounded border bg-background p-2" pattern="[a-fA-F0-9]{24}" value={userId} onChange={e=>setUserId(e.target.value)} required /></label>
+++      <label>Lý do hỗ trợ<textarea className="mt-1 block w-full rounded border bg-background p-2" required minLength={10} maxLength={300} value={reason} onChange={e=>setReason(e.target.value)} /></label>
+++      <button className="rounded border px-3 py-2 disabled:opacity-50" disabled={request.isPending}>Gửi yêu cầu xin quyền xem</button>
+++    </form>
+++    {requests.data?.map(row => {
+++      const active = row.status === "APPROVED" && Boolean(row.approvedUntil && new Date(row.approvedUntil).getTime() > Date.now())
+++      return <section key={row.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-sm">
+++        <div><strong>{row.status}</strong> · khách {row.userId}<p className="text-muted-foreground">{row.reason}</p></div>
+++        {active && <button className="rounded border px-3 py-2 disabled:opacity-50" disabled={view.isPending} onClick={() => { setSnapshot(null); view.mutate({ grantId: row.id }) }}>Xem tóm tắt (ghi nhật ký)</button>}
+++      </section>
+++    })}
+++    {snapshot && <section className="space-y-2 rounded-lg border p-4"><h2 className="font-semibold">Tóm tắt được cấp quyền: {snapshot.username}</h2>
+++      <p>Tổng đơn SMM: {snapshot.totalSmmOrders}</p>
+++      {snapshot.recentSmmOrders.map(o => <p key={o.id} className="text-sm">{o.id} · {o.status} · {new Date(o.createdAt).toLocaleString("vi-VN")}</p>)}
+++      <p className="text-xs text-muted-foreground">Dữ liệu này chỉ để xem và đã ghi nhật ký. Tải lại trang sẽ không giữ bản sao.</p>
+++    </section>}
+++    {(request.error || requests.error || view.error) && <p role="alert" className="text-destructive">{(request.error || requests.error || view.error)?.message}</p>}
+++  </main>
+++}
++--- /dev/null
+++++ b/src/app/smm/child/page.tsx
++@@ -0,0 +1,41 @@
+++"use client"
+++import { useEffect, useState } from "react"
+++import Link from "next/link"
+++import { useMutation, useQuery } from "@tanstack/react-query"
+++import { useTRPC } from "@/trpc/client"
+++
+++export default function ChildPanelSettings() {
+++  const trpc = useTRPC()
+++  const tenant = useQuery(trpc.smm.childPanel.queryOptions())
+++  const [form, setForm] = useState({ slug: "", brandName: "", accent: "neutral" as "neutral" | "indigo" | "teal", domain: "" })
+++  useEffect(() => { const row = tenant.data?.tenant; if (row) setForm({ slug: row.slug, brandName: row.brandName,
+++    domain: row.domain, accent: row.accent as typeof form.accent }) }, [tenant.data])
+++  const save = useMutation(trpc.smm.saveChildPanel.mutationOptions({ onSuccess: () => tenant.refetch() }))
+++  const verify = useMutation(trpc.smm.verifyChildDomain.mutationOptions({ onSuccess: () => tenant.refetch() }))
+++  const row = tenant.data?.tenant
+++  return <main className="mx-auto max-w-3xl space-y-5 p-5">
+++    <h1 className="text-2xl font-semibold">Child Panel · Cấu hình thương hiệu</h1>
+++    <Link href="/smm" className="underline">Về danh mục SMM</Link>
+++    <p className="text-sm text-muted-foreground">Đây là khu vực đăng ký panel và xác minh quyền sở hữu domain. Chưa tạo website, DNS, SSL hay tài khoản khách riêng; không thể bán đơn qua domain này.</p>
+++    {tenant.isLoading && <p>Đang tải...</p>}
+++    {tenant.data?.enabled === false && <p className="rounded border p-3">Child Panel hiện đang tắt trong cấu hình hệ thống.</p>}
+++    {tenant.data?.enabled && <form className="grid max-w-xl gap-4 rounded-lg border p-4" onSubmit={e => { e.preventDefault(); save.mutate(form) }}>
+++      <label>Tên hiển thị<input required minLength={2} maxLength={80} className="mt-1 block w-full rounded border bg-background p-2" value={form.brandName} onChange={e => setForm(f => ({ ...f, brandName: e.target.value }))}/></label>
+++      <label>Đường dẫn panel<input required pattern="[a-z0-9-]{3,40}" className="mt-1 block w-full rounded border bg-background p-2" value={form.slug} onChange={e => setForm(f => ({ ...f, slug: e.target.value }))}/></label>
+++      <label>Subdomain của bạn<input required placeholder="panel.example.com" className="mt-1 block w-full rounded border bg-background p-2" value={form.domain} onChange={e => setForm(f => ({ ...f, domain: e.target.value }))}/></label>
+++      <label>Màu giao diện<select className="mt-1 block w-full rounded border bg-background p-2" value={form.accent} onChange={e => setForm(f => ({ ...f, accent: e.target.value as typeof form.accent }))}>
+++        <option value="neutral">Trung tính</option><option value="indigo">Chàm</option><option value="teal">Xanh ngọc</option>
+++      </select></label>
+++      <button type="submit" className="rounded border px-4 py-2 disabled:opacity-50" disabled={save.isPending || row?.state === "SUSPENDED"}>Lưu cấu hình panel</button>
+++    </form>}
+++    {row && <section className="space-y-2 rounded-lg border p-4">
+++      <h2 className="font-semibold">Xác minh tên miền: {row.state}</h2>
+++      <p className="text-sm">Domain: <strong>{row.domain}</strong>. DNS TXT cần tạo:</p>
+++      <p className="break-all rounded bg-muted p-2 font-mono text-xs">Host: {row.dnsRecord}</p>
+++      <p className="break-all rounded bg-muted p-2 font-mono text-xs">Value: {row.dnsValue ?? "Đã xác minh"}</p>
+++      {row.state === "PENDING_DOMAIN" && <button className="rounded border px-3 py-2 disabled:opacity-50" disabled={verify.isPending} onClick={() => verify.mutate()}>Kiểm tra TXT DNS</button>}
+++      {row.state === "VERIFIED" && <p className="text-sm">Đã chứng minh quyền quản lý DNS. Website riêng vẫn cần quy trình triển khai hạ tầng sau này.</p>}
+++    </section>}
+++    {(save.error || verify.error || tenant.error) && <p role="alert" className="text-destructive">{(save.error || verify.error || tenant.error)?.message}</p>}
+++  </main>
+++}
++--- /dev/null
+++++ b/src/app/smm/support/page.tsx
++@@ -0,0 +1,34 @@
+++"use client"
+++import Link from "next/link"
+++import { useMutation, useQuery } from "@tanstack/react-query"
+++import { useTRPC } from "@/trpc/client"
+++export default function MySmmSupportPage() {
+++  const trpc = useTRPC()
+++  const requests = useQuery(trpc.smm.mySupportGrants.queryOptions())
+++  const decide = useMutation(trpc.smm.decideSupportGrant.mutationOptions({ onSuccess: () => requests.refetch() }))
+++  return <main className="mx-auto max-w-3xl space-y-5 p-5">
+++    <h1 className="text-2xl font-semibold">Chấp thuận hỗ trợ SMM</h1>
+++    <Link href="/smm" className="underline">Về danh mục SMM</Link>
+++    <p className="text-sm text-muted-foreground">Chỉ khi bạn đồng ý, đúng quản trị viên yêu cầu mới được xem tên tài khoản, tổng số đơn SMM và trạng thái 5 đơn gần đây trong 15 phút. Họ không được đăng nhập hộ, thay mật khẩu, xem ví, email hay link mục tiêu.</p>
+++    {requests.data?.enabled === false && <p className="rounded border p-3">Chức năng hỗ trợ có ủy quyền chưa bật.</p>}
+++    {requests.isLoading && <p>Đang tải...</p>}
+++    {requests.data?.requests.map(r => {
+++      const pending = r.status === "PENDING" && new Date(r.requestExpiresAt).getTime() > Date.now()
+++      const active = r.status === "APPROVED" && Boolean(r.approvedUntil && new Date(r.approvedUntil).getTime() > Date.now())
+++      return <section key={r.id} className="space-y-2 rounded-lg border p-4 text-sm">
+++        <h2 className="font-semibold">Quản trị viên: {r.adminId}</h2>
+++        <p>Lý do: {r.reason}</p><p>Trạng thái: {r.status}{r.approvedUntil ? ` · Hết quyền lúc ${new Date(r.approvedUntil).toLocaleString("vi-VN")}` : ""}</p>
+++        {pending && <div className="flex flex-wrap gap-2"><button className="rounded border px-3 py-2 disabled:opacity-50" disabled={decide.isPending} onClick={() => decide.mutate({ grantId: r.id, decision: "APPROVE" })}>Đồng ý trong 15 phút</button><button disabled={decide.isPending} className="rounded border px-3 py-2" onClick={() => decide.mutate({ grantId: r.id, decision: "DENY" })}>Từ chối</button></div>}
+++        {active && <button disabled={decide.isPending} className="rounded border px-3 py-2" onClick={() => decide.mutate({ grantId: r.id, decision: "REVOKE" })}>Thu hồi ngay</button>}
+++      </section>
+++    })}
+++    {requests.data?.enabled && <section className="space-y-2 rounded-lg border p-4 text-sm">
+++      <h2 className="font-semibold">Nhật ký quản trị viên đã xem (30 gần nhất)</h2>
+++      {!requests.data.views.length && <p>Chưa có lượt xem.</p>}
+++      {requests.data.views.map((v, index) => <p key={`${v.grantId}-${index}`}>
+++        Admin {v.adminId} · {new Date(v.viewedAt).toLocaleString("vi-VN")} · Yêu cầu {v.grantId}
+++      </p>)}
+++    </section>}
+++    {(requests.error || decide.error) && <p role="alert" className="text-destructive">{(requests.error || decide.error)?.message}</p>}
+++  </main>
+++}
++--- a/src/lib/smm/admin-rbac.ts
+++++ b/src/lib/smm/admin-rbac.ts
++@@ -4,14 +4,14 @@
++ export const SMM_ADMIN_PERMISSIONS = [
++   "catalog.read", "catalog.write", "pricing.read", "pricing.write",
++   "orders.read", "orders.review", "aftercare.review", "reports.read",
++-  "notification.read", "access.manage", "import.preview",
+++  "notification.read", "access.manage", "import.preview", "tenant.review", "support.view",
++ ] as const
++ export type SmmAdminPermission = typeof SMM_ADMIN_PERMISSIONS[number]
++ const rolePermissions: Record<SmmAdminRole, readonly SmmAdminPermission[]> = {
++   OWNER: SMM_ADMIN_PERMISSIONS,
++   MANAGER: SMM_ADMIN_PERMISSIONS.filter(p => p !== "access.manage"),
++-  OPERATIONS: ["catalog.read", "catalog.write", "pricing.read", "orders.read", "orders.review", "aftercare.review", "notification.read"],
++-  SUPPORT: ["catalog.read", "orders.read", "aftercare.review", "notification.read"],
+++  OPERATIONS: ["catalog.read", "catalog.write", "pricing.read", "orders.read", "orders.review", "aftercare.review", "notification.read", "tenant.review"],
+++  SUPPORT: ["catalog.read", "orders.read", "aftercare.review", "notification.read", "support.view"],
++   AUDITOR: ["catalog.read", "pricing.read", "orders.read", "reports.read", "notification.read", "import.preview"],
++ }
++ /** Existing admin accounts without an explicit assignment retain pre-migration access.
++--- /dev/null
+++++ b/src/lib/smm/child-panel.ts
++@@ -0,0 +1,34 @@
+++/** A11: a domain-ownership gated child-panel registration, NOT an active DNS/SSL provisioner. */
+++export const SMM_TENANT_ACCENTS = ["neutral", "indigo", "teal"] as const
+++export type SmmTenantAccent = typeof SMM_TENANT_ACCENTS[number]
+++const blockedTlds = new Set(["local", "localhost", "internal", "test", "invalid", "example", "lan", "home", "onion"])
+++const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+++export function childPanelEnabled(value: string | undefined) { return value === "true" }
+++export function normalizeChildSlug(value: string): string {
+++  const slug = value.trim().toLowerCase()
+++  if (!/^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])?$/.test(slug) || slug.length < 3 || /--/.test(slug)) throw new Error("INVALID_TENANT_SLUG")
+++  return slug
+++}
+++/** For preview-only: must use a subdomain of a public-looking DNS domain. This is NOT a registrable-domain check. */
+++export function normalizeChildDomain(value: string): string {
+++  const domain = value.trim().toLowerCase().replace(/\.$/, "")
+++  if (domain.length > 253 || domain.length < 8 || domain.includes(":") || domain.includes("/") || domain.includes("@")) throw new Error("INVALID_TENANT_DOMAIN")
+++  const parts = domain.split(".")
+++  if (parts.length < 3 || parts.some(x => !labelPattern.test(x)) || !/^[a-z]{2,63}$/.test(parts.at(-1)!)) throw new Error("INVALID_TENANT_DOMAIN")
+++  if (blockedTlds.has(parts.at(-1)!) || domain.endsWith(".localhost") || domain.endsWith(".internal") || domain.startsWith("www.")) throw new Error("INVALID_TENANT_DOMAIN")
+++  return domain
+++}
+++export function dnsProofName(domain: string) { return `_vnhost-smm.${normalizeChildDomain(domain)}` }
+++export function dnsProofMatches(records: string[][], token: string): boolean {
+++  return records.some(parts => parts.join("").trim() === `vnhost-smm=${token}`)
+++}
+++export function childAccent(value: string): SmmTenantAccent {
+++  if (!SMM_TENANT_ACCENTS.includes(value as SmmTenantAccent)) throw new Error("INVALID_TENANT_ACCENT")
+++  return value as SmmTenantAccent
+++}
+++export function childBrand(value: string): string {
+++  if (/[<>\u0000-\u001f]/.test(value)) throw new Error("INVALID_TENANT_BRAND")
+++  const name = value.trim().replace(/\s+/g, " ")
+++  if (name.length < 2 || name.length > 80 || /[<>\u0000-\u001f]/.test(name)) throw new Error("INVALID_TENANT_BRAND")
+++  return name
+++}
++--- a/src/lib/smm/menu.ts
+++++ b/src/lib/smm/menu.ts
++@@ -7,14 +7,16 @@
++   { key: "notifications", label: "Thông báo", href: "/smm/notifications" },
++   { key: "assistant", label: "AI SMM", href: "/smm/assistant" },
++   { key: "sessions", label: "Phiên đăng nhập", href: "/smm/sessions" },
+++  { key: "child", label: "Child Panel", href: "/smm/child" },
+++  { key: "support", label: "Hỗ trợ có ủy quyền", href: "/smm/support" },
++ ] as const
++-export const SMM_MENU_KEYS = ["catalog", "plan", "api", "aftercare", "notifications", "assistant", "sessions"] as const
+++export const SMM_MENU_KEYS = ["catalog", "plan", "api", "aftercare", "notifications", "assistant", "sessions", "child", "support"] as const
++ export const SMM_ACCENTS = ["neutral", "indigo", "teal"] as const
++ export type SmmAccent = typeof SMM_ACCENTS[number]
++ export type SmmMenuKey = typeof SMM_MENU_ITEMS[number]["key"]
++ export interface SmmMenuPreferences { entries: { key: SmmMenuKey; enabled: boolean }[]; accent: SmmAccent }
++ export function defaultSmmMenu(): SmmMenuPreferences {
++-  return { entries: SMM_MENU_ITEMS.map(item => ({ key: item.key, enabled: true })), accent: "neutral" }
+++  return { entries: SMM_MENU_ITEMS.map(item => ({ key: item.key, enabled: !["child", "support"].includes(item.key) })), accent: "neutral" }
++ }
++ export function validateSmmMenu(input: SmmMenuPreferences): SmmMenuPreferences {
++   if (!input || !Array.isArray(input.entries) || input.entries.length !== SMM_MENU_ITEMS.length) throw new Error("INVALID_MENU")
++@@ -30,3 +32,17 @@
++   const valid = validateSmmMenu(config)
++   return valid.entries.filter(e => e.enabled).map(e => SMM_MENU_ITEMS.find(item => item.key === e.key)!)
++ }
+++
+++/** P21 migration: preserve P20 custom menu order/visibility when two new routes are introduced. */
+++export function upgradeLegacySmmMenu(input: SmmMenuPreferences): SmmMenuPreferences {
+++  if (!input || !Array.isArray(input.entries) || !SMM_ACCENTS.includes(input.accent)) throw new Error("INVALID_MENU")
+++  const seen = new Set<string>()
+++  for (const entry of input.entries) {
+++    if (!SMM_MENU_KEYS.includes(entry.key) || seen.has(entry.key) || typeof entry.enabled !== "boolean") throw new Error("INVALID_MENU")
+++    seen.add(entry.key)
+++  }
+++  // Older menus may omit ONLY the two newly introduced P21 features.
+++  for (const key of SMM_MENU_KEYS) if (!seen.has(key) && key !== "child" && key !== "support") throw new Error("INVALID_MENU")
+++  return validateSmmMenu({ accent: input.accent, entries: [ ...input.entries,
+++    ...(["child", "support"] as const).filter(key => !seen.has(key)).map(key => ({ key, enabled: false })) ] })
+++}
++--- /dev/null
+++++ b/src/lib/smm/support-access.ts
++@@ -0,0 +1,28 @@
+++/** X08: time-limited, explicit-consent, read-only SUPPORT SUMMARY. Never impersonate a login session. */
+++export const SMM_SUPPORT_REQUEST_MS = 24 * 60 * 60 * 1000
+++export const SMM_SUPPORT_APPROVAL_MS = 15 * 60 * 1000
+++export const SMM_SUPPORT_AUDIT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
+++export const SMM_SUPPORT_STATES = ["PENDING", "APPROVED", "DENIED", "REVOKED", "EXPIRED"] as const
+++export type SmmSupportState = typeof SMM_SUPPORT_STATES[number]
+++export function supportAccessEnabled(value: string | undefined) { return value === "true" }
+++export function supportReason(value: string): string {
+++  if (/[<>\u0000-\u001f]/.test(value)) throw new Error("INVALID_SUPPORT_REASON")
+++  const text = value.trim().replace(/\s+/g, " ")
+++  if (text.length < 10 || text.length > 300 || /[<>\u0000-\u001f]/.test(text)) throw new Error("INVALID_SUPPORT_REASON")
+++  return text
+++}
+++export function supportGrantActive(input: { status: SmmSupportState; adminId: string; userId: string;
+++  requestExpiresAt: Date; approvedUntil?: Date | null }, actorAdminId: string, now = new Date()) {
+++  return input.status === "APPROVED" && input.adminId === actorAdminId && input.userId !== actorAdminId &&
+++    input.approvedUntil instanceof Date && input.approvedUntil.getTime() > now.getTime()
+++}
+++export function supportRequestPending(input: { status: SmmSupportState; requestExpiresAt: Date }, now = new Date()) {
+++  return input.status === "PENDING" && input.requestExpiresAt.getTime() > now.getTime()
+++}
+++/** Only these fields may cross the approval boundary. Absolutely no JWT, email, wallet or target URL. */
+++export function buildSmmSupportSummary(input: { username: string; count: number;
+++  orders: Array<{ id: string; status: string; createdAt: Date }> }) {
+++  return { username: input.username, totalSmmOrders: input.count,
+++    recentSmmOrders: input.orders.slice(0, 5).map(o => ({ id: o.id, status: o.status,
+++      createdAt: o.createdAt.toISOString() })) }
+++}
++--- /dev/null
+++++ b/src/models/smm-support-grant.model.ts
++@@ -0,0 +1,31 @@
+++import { Schema, type Document, type Types } from "mongoose"
+++import { registerModel } from "@/lib/register-model"
+++import { SMM_SUPPORT_STATES, type SmmSupportState } from "@/lib/smm/support-access"
+++export interface ISmmSupportGrant extends Document {
+++  adminId: Types.ObjectId
+++  userId: Types.ObjectId
+++  reason: string
+++  status: SmmSupportState
+++  requestExpiresAt: Date
+++  approvedUntil?: Date | null
+++  auditEvents: { actorId: Types.ObjectId; action: string; at: Date }[]
+++  purgeAfter: Date
+++  createdAt: Date
+++}
+++const schema = new Schema<ISmmSupportGrant>({
+++  adminId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+++  reason: { type: String, required: true, maxlength: 300 },
+++  status: { type: String, enum: SMM_SUPPORT_STATES, required: true, default: "PENDING" },
+++  requestExpiresAt: { type: Date, required: true },
+++  approvedUntil: { type: Date, default: null },
+++  auditEvents: [{ _id: false, actorId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+++    action: { type: String, required: true, enum: ["REQUESTED", "APPROVED", "DENIED", "REVOKED"] }, at: { type: Date, required: true } }],
+++  purgeAfter: { type: Date, required: true },
+++}, { timestamps: true, collection: "smm_support_grants" })
+++schema.index({ userId: 1, status: 1, createdAt: -1 })
+++schema.index({ adminId: 1, createdAt: -1 })
+++// One pending request per administrator/customer pair, enforced across concurrent requests.
+++schema.index({ adminId: 1, userId: 1 }, { unique: true, partialFilterExpression: { status: "PENDING" } })
+++schema.index({ purgeAfter: 1 }, { expireAfterSeconds: 0 })
+++export const SmmSupportGrant = registerModel<ISmmSupportGrant>("SmmSupportGrant", schema)
++--- /dev/null
+++++ b/src/models/smm-support-view-audit.model.ts
++@@ -0,0 +1,19 @@
+++import { Schema, type Document, type Types } from "mongoose"
+++import { registerModel } from "@/lib/register-model"
+++export interface ISmmSupportViewAudit extends Document {
+++  grantId: Types.ObjectId
+++  adminId: Types.ObjectId
+++  userId: Types.ObjectId
+++  viewedAt: Date
+++  purgeAfter: Date
+++}
+++const schema = new Schema<ISmmSupportViewAudit>({
+++  grantId: { type: Schema.Types.ObjectId, ref: "SmmSupportGrant", required: true },
+++  adminId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+++  viewedAt: { type: Date, required: true, default: Date.now },
+++  purgeAfter: { type: Date, required: true },
+++}, { timestamps: true, collection: "smm_support_view_audit" })
+++schema.index({ grantId: 1, viewedAt: -1 })
+++schema.index({ purgeAfter: 1 }, { expireAfterSeconds: 0 })
+++export const SmmSupportViewAudit = registerModel<ISmmSupportViewAudit>("SmmSupportViewAudit", schema)
++--- /dev/null
+++++ b/src/models/smm-tenant.model.ts
++@@ -0,0 +1,30 @@
+++import { Schema, type Document, type Types } from "mongoose"
+++import { registerModel } from "@/lib/register-model"
+++import { SMM_TENANT_ACCENTS } from "@/lib/smm/child-panel"
+++export const SMM_TENANT_STATES = ["PENDING_DOMAIN", "VERIFIED", "SUSPENDED"] as const
+++export type SmmTenantState = typeof SMM_TENANT_STATES[number]
+++export interface ISmmTenant extends Document {
+++  ownerId: Types.ObjectId
+++  slug: string
+++  brandName: string
+++  accent: typeof SMM_TENANT_ACCENTS[number]
+++  domain: string
+++  proofToken: string
+++  state: SmmTenantState
+++  verifiedAt?: Date | null
+++  suspendedBy?: Types.ObjectId | null
+++  updatedAt: Date
+++}
+++const schema = new Schema<ISmmTenant>({
+++  ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true, unique: true, index: true },
+++  slug: { type: String, required: true, unique: true, maxlength: 40 },
+++  brandName: { type: String, required: true, maxlength: 80 },
+++  accent: { type: String, required: true, enum: SMM_TENANT_ACCENTS, default: "neutral" },
+++  domain: { type: String, required: true, unique: true, maxlength: 253 },
+++  proofToken: { type: String, required: true, select: false, maxlength: 90 },
+++  state: { type: String, required: true, enum: SMM_TENANT_STATES, default: "PENDING_DOMAIN" },
+++  verifiedAt: { type: Date, default: null },
+++  suspendedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+++}, { timestamps: true, collection: "smm_tenants" })
+++schema.index({ state: 1, updatedAt: -1 })
+++export const SmmTenant = registerModel<ISmmTenant>("SmmTenant", schema)
++--- /dev/null
+++++ b/src/services/smm/child-panel.service.ts
++@@ -0,0 +1,88 @@
+++import { randomBytes } from "node:crypto"
+++import { resolveTxt } from "node:dns/promises"
+++import { Types } from "mongoose"
+++import { TRPCError } from "@trpc/server"
+++import { connectDB } from "@/lib/db"
+++import { childAccent, childBrand, childPanelEnabled, dnsProofMatches, dnsProofName,
+++  normalizeChildDomain, normalizeChildSlug, type SmmTenantAccent } from "@/lib/smm/child-panel"
+++import { SmmTenant } from "@/models/smm-tenant.model"
+++import { assertSmmAdminPermission } from "@/services/smm/admin-rbac.service"
+++const oid = (id: string) => new Types.ObjectId(id)
+++function ensureEnabled() {
+++  if (!childPanelEnabled(process.env.SMM_CHILD_PANEL_ENABLED)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Child Panel chưa được bật" })
+++}
+++function publicTenant(row: { _id: unknown; slug: string; brandName: string; accent: string; domain: string; state: string; verifiedAt?: Date | null; proofToken?: string }) {
+++  return { id: String(row._id), slug: row.slug, brandName: row.brandName, accent: row.accent,
+++    domain: row.domain, state: row.state, verifiedAt: row.verifiedAt?.toISOString() ?? null,
+++    dnsRecord: dnsProofName(row.domain), dnsValue: row.proofToken ? `vnhost-smm=${row.proofToken}` : null }
+++}
+++export async function mySmmTenant(ownerId: string) {
+++  if (!childPanelEnabled(process.env.SMM_CHILD_PANEL_ENABLED)) return { enabled: false, tenant: null }
+++  await connectDB()
+++  const row = await SmmTenant.findOne({ ownerId: oid(ownerId) }).select("+proofToken").lean()
+++  return { enabled: true, tenant: row ? publicTenant(row) : null }
+++}
+++/** One panel per owner; changing domain invalidates previous DNS verification. Never provisions DNS/SSL. */
+++export async function saveMySmmTenant(ownerId: string, input: { slug: string; brandName: string; accent: SmmTenantAccent; domain: string }) {
+++  ensureEnabled()
+++  const slug = normalizeChildSlug(input.slug)
+++  const brandName = childBrand(input.brandName)
+++  const domain = normalizeChildDomain(input.domain)
+++  const accent = childAccent(input.accent)
+++  await connectDB()
+++  const owner = oid(ownerId)
+++  try {
+++    const current = await SmmTenant.findOne({ ownerId: owner }).select("+proofToken")
+++    if (current?.state === "SUSPENDED") throw new TRPCError({ code: "FORBIDDEN", message: "Child Panel đã bị tạm dừng" })
+++    if (current) {
+++      const domainChanged = current.domain !== domain
+++      const change = { slug, brandName, domain, accent, ...(domainChanged ? {
+++        proofToken: randomBytes(24).toString("hex"), state: "PENDING_DOMAIN" as const, verifiedAt: null,
+++      } : {}) }
+++      const row = await SmmTenant.findOneAndUpdate({ _id: current._id, ownerId: owner, state: { $ne: "SUSPENDED" },
+++        ...(domainChanged ? { domain: current.domain } : {}) }, { $set: change }, { new: true, runValidators: true }).select("+proofToken")
+++      if (!row) throw new TRPCError({ code: "CONFLICT", message: "Cấu hình đã thay đổi, vui lòng tải lại" })
+++      return publicTenant(row)
+++    }
+++    const row = await SmmTenant.create({ ownerId: owner, slug, brandName, domain, accent,
+++      proofToken: randomBytes(24).toString("hex"), state: "PENDING_DOMAIN", verifiedAt: null })
+++    return publicTenant(row)
+++  } catch (error) {
+++    if ((error as { code?: number }).code === 11000) throw new TRPCError({ code: "CONFLICT", message: "Tên panel hoặc tên miền đã có người dùng" })
+++    throw error
+++  }
+++}
+++export async function verifyMySmmTenantDomain(ownerId: string) {
+++  ensureEnabled()
+++  await connectDB()
+++  const row = await SmmTenant.findOne({ ownerId: oid(ownerId), state: "PENDING_DOMAIN" }).select("+proofToken")
+++  if (!row) throw new TRPCError({ code: "BAD_REQUEST", message: "Không có tên miền cần xác minh" })
+++  let records: string[][]
+++  try { records = await resolveTxt(dnsProofName(row.domain)) }
+++  catch { throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Chưa tìm thấy DNS TXT xác minh" }) }
+++  if (!dnsProofMatches(records, row.proofToken)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "DNS TXT không khớp" })
+++  const verifiedAt = new Date()
+++  const updated = await SmmTenant.findOneAndUpdate({ _id: row._id, ownerId: oid(ownerId), domain: row.domain,
+++    proofToken: row.proofToken, state: "PENDING_DOMAIN" }, { $set: { state: "VERIFIED", verifiedAt } },
+++  { new: true, runValidators: true }).select("+proofToken")
+++  if (!updated) throw new TRPCError({ code: "CONFLICT", message: "Tên miền đã thay đổi" })
+++  return publicTenant(updated)
+++}
+++export async function adminListChildPanels(adminId: string) {
+++  ensureEnabled()
+++  await assertSmmAdminPermission(adminId, "tenant.review")
+++  await connectDB()
+++  const rows = await SmmTenant.find().select("ownerId slug brandName accent domain state verifiedAt updatedAt")
+++    .sort({ updatedAt: -1 }).limit(100).lean()
+++  return rows.map(row => ({ id: String(row._id), ownerId: String(row.ownerId), slug: row.slug,
+++    brandName: row.brandName, domain: row.domain, state: row.state,
+++    verifiedAt: row.verifiedAt?.toISOString() ?? null }))
+++}
+++export async function adminSuspendChildPanel(adminId: string, tenantId: string) {
+++  ensureEnabled()
+++  await assertSmmAdminPermission(adminId, "tenant.review")
+++  await connectDB()
+++  const row = await SmmTenant.findOneAndUpdate({ _id: oid(tenantId), state: { $ne: "SUSPENDED" } },
+++    { $set: { state: "SUSPENDED", suspendedBy: oid(adminId) } }, { new: true })
+++  return { suspended: Boolean(row) }
+++}
++--- a/src/services/smm/menu.service.ts
+++++ b/src/services/smm/menu.service.ts
++@@ -1,11 +1,11 @@
++ import { connectDB } from "@/lib/db"
++ import { SmmMenuConfig } from "@/models/smm-menu-config.model"
++-import { defaultSmmMenu, validateSmmMenu, type SmmMenuPreferences } from "@/lib/smm/menu"
+++import { defaultSmmMenu, upgradeLegacySmmMenu, validateSmmMenu, type SmmMenuPreferences } from "@/lib/smm/menu"
++ export async function getSmmMenu(): Promise<SmmMenuPreferences> {
++   if (process.env.SMM_MENU_CONFIG_ENABLED !== "true") return defaultSmmMenu()
++   await connectDB()
++   const row = await SmmMenuConfig.findOne({ configKey: "smm-global" }).lean()
++-  try { return row ? validateSmmMenu({ entries: row.entries as SmmMenuPreferences["entries"],
+++  try { return row ? upgradeLegacySmmMenu({ entries: row.entries as SmmMenuPreferences["entries"],
++     accent: row.accent as SmmMenuPreferences["accent"] }) : defaultSmmMenu() }
++   catch { return defaultSmmMenu() }
++ }
++--- /dev/null
+++++ b/src/services/smm/support-access.service.ts
++@@ -0,0 +1,115 @@
+++import { Types } from "mongoose"
+++import { TRPCError } from "@trpc/server"
+++import { connectDB } from "@/lib/db"
+++import { User } from "@/models/user.model"
+++import { SmmOrder } from "@/models/smm-order.model"
+++import { SmmSupportGrant } from "@/models/smm-support-grant.model"
+++import { SmmSupportViewAudit } from "@/models/smm-support-view-audit.model"
+++import { assertSmmAdminPermission } from "@/services/smm/admin-rbac.service"
+++import { SMM_SUPPORT_APPROVAL_MS, SMM_SUPPORT_AUDIT_RETENTION_MS, SMM_SUPPORT_REQUEST_MS,
+++  buildSmmSupportSummary, supportAccessEnabled, supportGrantActive, supportReason } from "@/lib/smm/support-access"
+++const oid = (id: string) => new Types.ObjectId(id)
+++function enabled() {
+++  if (!supportAccessEnabled(process.env.SMM_SUPPORT_ACCESS_ENABLED)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Hỗ trợ có ủy quyền chưa được bật" })
+++}
+++const id = (value: unknown) => String(value)
+++function brief(row: { _id: unknown; userId: unknown; adminId: unknown; status: string; reason: string; createdAt: Date;
+++  requestExpiresAt: Date; approvedUntil?: Date | null; auditEvents: Array<{ action: string; at: Date }> }) {
+++  return { id: id(row._id), userId: id(row.userId), adminId: id(row.adminId), status: row.status,
+++    reason: row.reason, createdAt: row.createdAt.toISOString(), requestExpiresAt: row.requestExpiresAt.toISOString(),
+++    approvedUntil: row.approvedUntil?.toISOString() ?? null,
+++    audit: row.auditEvents.slice(-8).map(a => ({ action: a.action, at: a.at.toISOString() })) }
+++}
+++/** Admin may request, but cannot approve the request for a customer. */
+++export async function adminRequestSmmSupport(adminId: string, userId: string, message: string) {
+++  enabled()
+++  await assertSmmAdminPermission(adminId, "support.view")
+++  if (adminId === userId) throw new TRPCError({ code: "BAD_REQUEST", message: "Không tự cấp hỗ trợ cho chính mình" })
+++  const reason = supportReason(message)
+++  await connectDB()
+++  const user = await User.exists({ _id: oid(userId), banned: { $ne: 1 } })
+++  if (!user) throw new TRPCError({ code: "NOT_FOUND", message: "Không tìm thấy người dùng" })
+++  const now = new Date()
+++  // Expired pending grants are not silently treated as consent.
+++  await SmmSupportGrant.updateMany({ adminId: oid(adminId), userId: oid(userId), status: "PENDING",
+++    requestExpiresAt: { $lte: now } }, { $set: { status: "EXPIRED" } })
+++  const open = await SmmSupportGrant.findOne({ adminId: oid(adminId), userId: oid(userId), status: "PENDING",
+++    requestExpiresAt: { $gt: now } })
+++  if (open) return brief(open)
+++  try {
+++    const row = await SmmSupportGrant.create({ adminId: oid(adminId), userId: oid(userId), reason,
+++      status: "PENDING", requestExpiresAt: new Date(now.getTime() + SMM_SUPPORT_REQUEST_MS), approvedUntil: null,
+++      purgeAfter: new Date(now.getTime() + SMM_SUPPORT_AUDIT_RETENTION_MS),
+++      auditEvents: [{ actorId: oid(adminId), action: "REQUESTED", at: now }] })
+++    return brief(row)
+++  } catch (error) {
+++    if ((error as { code?: number }).code === 11000) {
+++      const winner = await SmmSupportGrant.findOne({ adminId: oid(adminId), userId: oid(userId), status: "PENDING", requestExpiresAt: { $gt: now } })
+++      if (winner) return brief(winner)
+++    }
+++    throw error
+++  }
+++}
+++export async function listMySmmSupportGrants(userId: string) {
+++  if (!supportAccessEnabled(process.env.SMM_SUPPORT_ACCESS_ENABLED)) return { enabled: false, requests: [], views: [] }
+++  await connectDB()
+++  const [rows, views] = await Promise.all([
+++    SmmSupportGrant.find({ userId: oid(userId) }).sort({ createdAt: -1 }).limit(30).lean(),
+++    SmmSupportViewAudit.find({ userId: oid(userId) }).select("grantId adminId viewedAt")
+++      .sort({ viewedAt: -1 }).limit(30).lean(),
+++  ])
+++  return { enabled: true, requests: rows.map(brief), views: views.map(v => ({
+++    grantId: String(v.grantId), adminId: String(v.adminId), viewedAt: v.viewedAt.toISOString(),
+++  })) }
+++}
+++export async function adminListSmmSupportGrants(adminId: string) {
+++  enabled()
+++  await assertSmmAdminPermission(adminId, "support.view")
+++  await connectDB()
+++  const rows = await SmmSupportGrant.find({ adminId: oid(adminId) }).sort({ createdAt: -1 }).limit(40).lean()
+++  return rows.map(brief)
+++}
+++/** Atomic state change and embedded audit event; no JWT/session changes and no impersonation. */
+++export async function decideMySmmSupportGrant(userId: string, grantId: string, decision: "APPROVE" | "DENY" | "REVOKE") {
+++  enabled()
+++  await connectDB()
+++  const now = new Date()
+++  const query = decision === "REVOKE"
+++    ? { $or: [{ status: "PENDING", requestExpiresAt: { $gt: now } },
+++      { status: "APPROVED", approvedUntil: { $gt: now } }] }
+++    : { status: "PENDING", requestExpiresAt: { $gt: now } }
+++  const status = decision === "APPROVE" ? "APPROVED" : decision === "DENY" ? "DENIED" : "REVOKED"
+++  const row = await SmmSupportGrant.findOneAndUpdate({ _id: oid(grantId), userId: oid(userId), ...query }, {
+++    $set: { status, ...(decision === "APPROVE" ? { approvedUntil: new Date(now.getTime() + SMM_SUPPORT_APPROVAL_MS) } : { approvedUntil: null }) },
+++    $push: { auditEvents: { actorId: oid(userId), action: decision === "APPROVE" ? "APPROVED" : decision === "DENY" ? "DENIED" : "REVOKED", at: now } },
+++  }, { new: true, runValidators: true })
+++  if (!row) throw new TRPCError({ code: "CONFLICT", message: "Yêu cầu đã được xử lý hoặc hết hạn" })
+++  return brief(row)
+++}
+++/** Returns a deliberately narrow summary. Each view is logged before release and checked again for revocation. */
+++export async function adminViewSmmSupportSummary(adminId: string, grantId: string) {
+++  enabled()
+++  await assertSmmAdminPermission(adminId, "support.view")
+++  await connectDB()
+++  const now = new Date()
+++  const query = { _id: oid(grantId), adminId: oid(adminId), status: "APPROVED", approvedUntil: { $gt: now } }
+++  const grant = await SmmSupportGrant.findOne(query).lean()
+++  if (!grant || !supportGrantActive({ status: grant.status, adminId: id(grant.adminId), userId: id(grant.userId),
+++    requestExpiresAt: grant.requestExpiresAt, approvedUntil: grant.approvedUntil }, adminId, now)) {
+++    throw new TRPCError({ code: "FORBIDDEN", message: "Chưa có chấp thuận hợp lệ" })
+++  }
+++  // Fail closed if the audit write fails.
+++  await SmmSupportViewAudit.create({ grantId: grant._id, adminId: oid(adminId), userId: grant.userId,
+++    viewedAt: new Date(), purgeAfter: new Date(Date.now() + SMM_SUPPORT_AUDIT_RETENTION_MS) })
+++  const [user, total, rows] = await Promise.all([
+++    User.findById(grant.userId).select("username banned").lean(),
+++    SmmOrder.countDocuments({ userId: grant.userId }),
+++    SmmOrder.find({ userId: grant.userId }).select("status createdAt").sort({ createdAt: -1 }).limit(5).lean(),
+++  ])
+++  if (!user || user.banned === 1 || !await SmmSupportGrant.exists({ _id: grant._id, adminId: oid(adminId),
+++    status: "APPROVED", approvedUntil: { $gt: new Date() } })) {
+++    throw new TRPCError({ code: "FORBIDDEN", message: "Phiên hỗ trợ đã bị thu hồi hoặc hết hạn" })
+++  }
+++  return buildSmmSupportSummary({ username: user.username, count: total,
+++    orders: rows.map(row => ({ id: String(row._id), status: row.status, createdAt: new Date((row as typeof row & { createdAt: Date }).createdAt) })) })
+++}
++--- a/src/trpc/routers/admin-smm.router.ts
+++++ b/src/trpc/routers/admin-smm.router.ts
++@@ -1,3 +1,5 @@
+++import { adminListChildPanels, adminSuspendChildPanel } from "@/services/smm/child-panel.service"
+++import { adminListSmmSupportGrants, adminRequestSmmSupport, adminViewSmmSupportSummary } from "@/services/smm/support-access.service"
++ import { SMM_MENU_KEYS, SMM_ACCENTS } from "@/lib/smm/menu"
++ import { getSmmMenu, saveSmmMenu } from "@/services/smm/menu.service"
++ import { listSmmUtmSummary } from "@/services/smm/utm.service"
++@@ -137,4 +139,30 @@
++   utmSummary: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "reports.read"); return next({ ctx }) })
++     .query(() => listSmmUtmSummary()),
++ 
+++  // A11 Child Panel review is restricted to existing VNHOST admins holding SMM tenant.review.
+++  childPanels: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "tenant.review"); return next({ ctx }) })
+++    .query(({ ctx }) => adminListChildPanels(String(ctx.user._id))),
+++  suspendChildPanel: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "tenant.review"); return next({ ctx }) })
+++    .input(z.object({ tenantId: id }).strict()).mutation(async ({ ctx, input }) => {
+++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.tenant.suspend", String(ctx.user._id)), "admin.smm.tenant.suspend")
+++      const result = await adminSuspendChildPanel(String(ctx.user._id), input.tenantId)
+++      await insertLog({ userId: ctx.user._id, action: `SMM: tạm dừng Child Panel ${input.tenantId}`, ip: ctx.ip }).catch(() => {})
+++      return result
+++    }),
+++  // X08 server-enforced individual consent. Snapshot contains only username, order count and statuses.
+++  supportRequests: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "support.view"); return next({ ctx }) })
+++    .query(({ ctx }) => adminListSmmSupportGrants(String(ctx.user._id))),
+++  requestSupport: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "support.view"); return next({ ctx }) })
+++    .input(z.object({ userId: id, reason: z.string().trim().min(10).max(300) }).strict())
+++    .mutation(async ({ ctx, input }) => {
+++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.support.request", String(ctx.user._id)), "admin.smm.support.request")
+++      const result = await adminRequestSmmSupport(String(ctx.user._id), input.userId, input.reason)
+++      await insertLog({ userId: ctx.user._id, action: `SMM: xin ủy quyền xem trạng thái ${input.userId}`, ip: ctx.ip }).catch(() => {})
+++      return result
+++    }),
+++  viewSupport: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "support.view"); return next({ ctx }) })
+++    .input(z.object({ grantId: id }).strict()).mutation(async ({ ctx, input }) => {
+++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.support.view", String(ctx.user._id)), "admin.smm.support.view")
+++      return adminViewSmmSupportSummary(String(ctx.user._id), input.grantId)
+++    }),
++ })
++--- a/src/trpc/routers/smm.router.ts
+++++ b/src/trpc/routers/smm.router.ts
++@@ -1,4 +1,7 @@
++ import { z } from "zod"
+++import { SMM_TENANT_ACCENTS } from "@/lib/smm/child-panel"
+++import { mySmmTenant, saveMySmmTenant, verifyMySmmTenantDomain } from "@/services/smm/child-panel.service"
+++import { listMySmmSupportGrants, decideMySmmSupportGrant } from "@/services/smm/support-access.service"
++ import { cookies } from "next/headers"
++ import { previewSmmBatch } from "@/services/smm/batch-preview.service"
++ import { smmApiKeyInfo, rotateSmmApiKey, revokeSmmApiKey } from "@/services/smm/api-key.service"
++@@ -104,5 +107,28 @@
++     await consumeRateLimit(mutationLimiter, composeKey("smm.ai.draft", String(ctx.user._id)), "smm.ai.draft")
++     return draftSmmComments(String(ctx.user._id), ctx.ip || "unknown", input)
++   }),
+++  // A11: owner-only Child Panel settings; domain verification does not provision DNS/SSL or checkout.
+++  childPanel: protectedProcedure.query(({ ctx }) => mySmmTenant(String(ctx.user._id))),
+++  saveChildPanel: protectedProcedure.input(z.object({ slug: z.string().trim().min(3).max(40),
+++    brandName: z.string().trim().min(2).max(80), domain: z.string().trim().min(8).max(253),
+++    accent: z.enum(SMM_TENANT_ACCENTS) }).strict()).mutation(async ({ ctx, input }) => {
+++    await consumeRateLimit(mutationLimiter, composeKey("smm.child.save", String(ctx.user._id)), "smm.child.save")
+++    const result = await saveMySmmTenant(String(ctx.user._id), input)
+++    await insertLog({ userId: ctx.user._id, action: "SMM: cấu hình Child Panel (chưa triển khai tên miền)", ip: ctx.ip }).catch(() => {})
+++    return result
+++  }),
+++  verifyChildDomain: protectedProcedure.mutation(async ({ ctx }) => {
+++    await consumeRateLimit(mutationLimiter, composeKey("smm.child.verify", String(ctx.user._id)), "smm.child.verify")
+++    const result = await verifyMySmmTenantDomain(String(ctx.user._id))
+++    await insertLog({ userId: ctx.user._id, action: "SMM: xác minh DNS Child Panel", ip: ctx.ip }).catch(() => {})
+++    return result
+++  }),
+++  // X08: explicit opt-in read-only grant; no impersonation, password/cookie access or wallet access.
+++  mySupportGrants: protectedProcedure.query(({ ctx }) => listMySmmSupportGrants(String(ctx.user._id))),
+++  decideSupportGrant: protectedProcedure.input(z.object({ grantId: z.string().regex(/^[a-f0-9]{24}$/i),
+++    decision: z.enum(["APPROVE", "DENY", "REVOKE"]) }).strict()).mutation(async ({ ctx, input }) => {
+++    await consumeRateLimit(mutationLimiter, composeKey("smm.support.decide", String(ctx.user._id)), "smm.support.decide")
+++    return decideMySmmSupportGrant(String(ctx.user._id), input.grantId, input.decision)
+++  }),
++   // Still no checkout endpoint or settlement; aftercare is INTERNAL request only.
++ })
++--- /dev/null
+++++ b/tests/smm-p21-child-panel.test.mjs
++@@ -0,0 +1,66 @@
+++import test from "node:test"
+++import assert from "node:assert/strict"
+++import { readFileSync } from "node:fs"
+++import { childPanelEnabled, childAccent, childBrand, normalizeChildSlug, normalizeChildDomain,
+++  dnsProofName, dnsProofMatches } from "../src/lib/smm/child-panel.ts"
+++const src = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
+++test("A11 Child Panel disabled by default", () => {
+++  assert.equal(childPanelEnabled(undefined), false)
+++  assert.equal(childPanelEnabled("false"), false)
+++  assert.equal(childPanelEnabled("true"), true)
+++  assert.match(src(".env.example"), /SMM_CHILD_PANEL_ENABLED=false/)
+++})
+++test("A11 validates subdomains, disallows local hosts and URL tricks", () => {
+++  assert.equal(normalizeChildDomain(" Panel.Example.COM. "), "panel.example.com")
+++  for (const value of ["localhost", "panel.local", "panel.example.test", "panel.internal", "127.0.0.1", "https://panel.example.com", "panel.example.com:443", "panel.example.com/path", "user@panel.example.com", "a..example.com", "www.example.com", "x.com"]) {
+++    assert.throws(() => normalizeChildDomain(value), undefined, value)
+++  }
+++})
+++test("A11 slug and brand cannot inject HTML, JSX or unsafe paths", () => {
+++  assert.equal(normalizeChildSlug("  My-Panel "), "my-panel")
+++  assert.equal(childBrand("  Cửa hàng   SMM "), "Cửa hàng SMM")
+++  assert.equal(childAccent("teal"), "teal")
+++  for (const slug of ["..", "../../admin", "x", "a--b", "a_b", "A@@!"]) assert.throws(() => normalizeChildSlug(slug))
+++  for (const name of ["", " <script>", "Hi\nthere"]) assert.throws(() => childBrand(name))
+++  assert.throws(() => childAccent("javascript:alert(1)"))
+++})
+++test("A11 exact TXT proof and DNS record", () => {
+++  assert.equal(dnsProofName("panel.example.com"), "_vnhost-smm.panel.example.com")
+++  assert.equal(dnsProofMatches([["vnhost-smm=abc"]], "abc"), true)
+++  assert.equal(dnsProofMatches([["vnhost-smm=", "abc"]], "abc"), true)
+++  assert.equal(dnsProofMatches([["prefix-vnhost-smm=abc"]], "abc"), false)
+++  assert.equal(dnsProofMatches([["vnhost-smm=abcd"]], "abc"), false)
+++})
+++test("A11 tenant isolated per account, DNS verification doesn't provision site", () => {
+++  const model = src("src/models/smm-tenant.model.ts")
+++  const service = src("src/services/smm/child-panel.service.ts")
+++  assert.match(model, /ownerId:[^\n]*unique: true/)
+++  assert.match(model, /domain:[^\n]*unique: true/)
+++  assert.match(model, /slug:[^\n]*unique: true/)
+++  assert.match(model, /proofToken:[^\n]*select: false/)
+++  assert.match(service, /randomBytes\(24\)/)
+++  assert.match(service, /resolveTxt\(dnsProofName\(row.domain\)\)/)
+++  assert.match(service, /ownerId: oid\(ownerId\), domain: row.domain/)
+++  assert.doesNotMatch(service, /vercel\.com|cloudflare\.com|SSL_CERT|createDeployment|setDomain|createDnsRecord/)
+++  assert.match(src("src/trpc/routers/smm.router.ts"), /saveChildPanel: protectedProcedure/)
+++})
+++test("A11 admin can only suspend with tenant.review and cannot receive TXT token", () => {
+++  const service = src("src/services/smm/child-panel.service.ts")
+++  assert.match(service, /assertSmmAdminPermission\(adminId, "tenant.review"\)/)
+++  assert.match(service, /state: "SUSPENDED"/)
+++  assert.match(service, /\.select\("ownerId slug brandName accent domain state verifiedAt updatedAt"\)/)
+++  assert.match(src("src/trpc/routers/admin-smm.router.ts"), /suspendChildPanel: adminProcedure/)
+++})
+++test("P21 existing saved P20 menu retains order and new routes default hidden", async () => {
+++  const { defaultSmmMenu, upgradeLegacySmmMenu } = await import("../src/lib/smm/menu.ts")
+++  const fresh = defaultSmmMenu()
+++  assert.equal(fresh.entries.find(x => x.key === "child")?.enabled, false)
+++  assert.equal(fresh.entries.find(x => x.key === "support")?.enabled, false)
+++  const old = { accent: "teal", entries: [...fresh.entries.slice(0, 7)].reverse() }
+++  const upgraded = upgradeLegacySmmMenu(old)
+++  assert.equal(upgraded.entries[0].key, old.entries[0].key)
+++  assert.equal(upgraded.entries.length, 9)
+++  assert.equal(upgraded.entries[7].enabled, false)
+++  assert.equal(upgraded.entries[8].enabled, false)
+++  assert.throws(() => upgradeLegacySmmMenu({ accent: "teal", entries: old.entries.slice(1) }))
+++})
++--- /dev/null
+++++ b/tests/smm-p21-support.test.mjs
++@@ -0,0 +1,76 @@
+++import test from "node:test"
+++import assert from "node:assert/strict"
+++import { readFileSync } from "node:fs"
+++import { supportAccessEnabled, supportReason, supportGrantActive, supportRequestPending,
+++  buildSmmSupportSummary, SMM_SUPPORT_APPROVAL_MS, SMM_SUPPORT_REQUEST_MS } from "../src/lib/smm/support-access.ts"
+++const src = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
+++test("X08 opt-in off and time limits are short", () => {
+++  assert.equal(supportAccessEnabled(undefined), false)
+++  assert.equal(supportAccessEnabled("false"), false)
+++  assert.equal(supportAccessEnabled("true"), true)
+++  assert.equal(SMM_SUPPORT_APPROVAL_MS, 15 * 60 * 1000)
+++  assert.equal(SMM_SUPPORT_REQUEST_MS, 24 * 60 * 60 * 1000)
+++  assert.match(src(".env.example"), /SMM_SUPPORT_ACCESS_ENABLED=false/)
+++})
+++test("X08 support request reasons are bounded", () => {
+++  assert.equal(supportReason("   Cần hỗ trợ    kiểm tra đơn "), "Cần hỗ trợ kiểm tra đơn")
+++  for (const bad of ["x", "<script>alert(1)</script>", "a".repeat(301), "line\nbreak"])
+++    assert.throws(() => supportReason(bad))
+++})
+++test("X08 no access until APPROVED for the same admin and before expiry", () => {
+++  const now = new Date("2026-11-22T00:00:00Z")
+++  const grant = { status: "APPROVED", adminId: "admin-A", userId: "customer-B", requestExpiresAt: new Date("2026-11-22T00:01:00Z"), approvedUntil: new Date("2026-11-22T00:10:00Z") }
+++  assert.equal(supportGrantActive(grant, "admin-A", now), true)
+++  assert.equal(supportGrantActive(grant, "admin-Z", now), false)
+++  assert.equal(supportGrantActive(grant, "admin-A", new Date("2026-11-22T00:10:00Z")), false)
+++  assert.equal(supportGrantActive({ ...grant, status: "PENDING" }, "admin-A", now), false)
+++  assert.equal(supportGrantActive({ ...grant, userId: "admin-A" }, "admin-A", now), false)
+++  assert.equal(supportRequestPending({ status: "PENDING", requestExpiresAt: grant.requestExpiresAt }, now), true)
+++  assert.equal(supportRequestPending({ status: "REVOKED", requestExpiresAt: grant.requestExpiresAt }, now), false)
+++})
+++test("X08 snapshot explicitly excludes wallet, session, password, email and target links", () => {
+++  const summary = buildSmmSupportSummary({ username: "test", count: 8,
+++    orders: [{ id: "id1", status: "PROCESSING", createdAt: new Date("2026-11-22Z"), money: 555, targetLink: "secret", email: "secret" }] })
+++  assert.deepEqual(Object.keys(summary).sort(), ["recentSmmOrders", "totalSmmOrders", "username"])
+++  assert.deepEqual(Object.keys(summary.recentSmmOrders[0]).sort(), ["createdAt", "id", "status"])
+++  assert.doesNotMatch(JSON.stringify(summary), /secret|555/)
+++})
+++test("X08 server scopes admin requests and grants by authenticated identities", () => {
+++  const service = src("src/services/smm/support-access.service.ts")
+++  assert.match(service, /assertSmmAdminPermission\(adminId, "support.view"\)/)
+++  assert.match(service, /adminId: oid\(adminId\)/)
+++  assert.match(service, /userId: oid\(userId\)/)
+++  assert.match(service, /status: "APPROVED", approvedUntil: \{ \$gt: now \}/)
+++  assert.match(service, /SmmSupportViewAudit\.create/)
+++  assert.match(service, /\.select\("username banned"\)/)
+++  assert.match(service, /\.select\("status createdAt"\)/)
+++  assert.doesNotMatch(service, /setCookie|cookies\(\)|jwt\.sign|impersonate|password:|user\.money/)
+++  const userRouter = src("src/trpc/routers/smm.router.ts")
+++  assert.match(userRouter, /decideSupportGrant: protectedProcedure/)
+++  const adminRouter = src("src/trpc/routers/admin-smm.router.ts")
+++  assert.match(adminRouter, /viewSupport: adminProcedure/)
+++  assert.match(adminRouter, /"support.view"/)
+++})
+++test("X08 audit and unique pending request indexes present", () => {
+++  const grant = src("src/models/smm-support-grant.model.ts")
+++  const audit = src("src/models/smm-support-view-audit.model.ts")
+++  assert.match(grant, /unique: true, partialFilterExpression: \{ status: "PENDING" \}/)
+++  assert.match(grant, /auditEvents:/)
+++  assert.match(grant, /expireAfterSeconds: 0/)
+++  assert.match(audit, /expireAfterSeconds: 0/)
+++})
+++
+++test("X08 customers can audit every successful support view", () => {
+++  const svc = src("src/services/smm/support-access.service.ts")
+++  const page = src("src/app/smm/support/page.tsx")
+++  assert.match(svc, /SmmSupportViewAudit.find\(\{ userId: oid\(userId\) \}\)/)
+++  assert.match(page, /Nhật ký quản trị viên đã xem/)
+++})
+++test("P21 staging preflight is read-only, checks tenant uniqueness and support audit TTL", () => {
+++  const script = src("scripts/smm-p21-tenant-support-preflight.ts")
+++  assert.match(script, /STAGING_READ_ONLY/)
+++  assert.match(script, /SMM_CHECKOUT_ENABLED/)
+++  assert.match(script, /partialFilterExpression/)
+++  assert.match(script, /smm_support_view_audit/)
+++  assert.doesNotMatch(script, /createIndex\(|syncIndexes\(|deleteMany\(|updateOne\(/)
+++})
+--- /dev/null
++++ b/scripts/smm-p21-tenant-support-preflight.ts
+@@ -0,0 +1,39 @@
++/**
++ * P21 READ-ONLY staging index preflight (A11/X08). Does not create indexes or modify data.
++ * Run only after a qualified operator has verified the target database is a dedicated replica-set staging DB.
++ */
++import mongoose from "mongoose"
++import { connectDB } from "../src/lib/db"
++async function main() {
++  const expected = process.env.SMM_P21_STAGING_DB_NAME?.trim()
++  if (process.env.NODE_ENV === "production" || process.env.SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY" ||
++      process.env.SMM_MODE !== "mock" || process.env.SMM_CHECKOUT_ENABLED !== "false" ||
++      !expected || !/(^|[_-])(staging|sandbox|test|qa)([_-]|$)/i.test(expected) || !process.env.MONGODB_URI) {
++    throw new Error("P21 preflight yêu cầu DB staging riêng, SMM_MODE=mock và tắt checkout")
++  }
++  await connectDB()
++  const db = mongoose.connection.db
++  if (!db || db.databaseName !== expected) throw new Error("Tên DB không khớp xác nhận staging")
++  const hello = await db.admin().command({ hello: 1 })
++  if (!hello.setName) throw new Error("Cần MongoDB replica set staging")
++  const rules = [
++    { collection: "smm_tenants", fields: ["ownerId"], unique: true },
++    { collection: "smm_tenants", fields: ["slug"], unique: true },
++    { collection: "smm_tenants", fields: ["domain"], unique: true },
++    { collection: "smm_support_grants", fields: ["adminId", "userId"], unique: true, partial: "PENDING" },
++    { collection: "smm_support_grants", fields: ["purgeAfter"], ttl: true },
++    { collection: "smm_support_view_audit", fields: ["purgeAfter"], ttl: true },
++  ]
++  for (const rule of rules) {
++    const indexes = await db.collection(rule.collection).listIndexes().toArray()
++    const found = indexes.some(index => Object.keys(index.key).join(",") === rule.fields.join(",") &&
++      rule.fields.every(f => index.key[f] === 1) &&
++      (!rule.unique || index.unique === true) &&
++      (!rule.partial || index.partialFilterExpression?.status === rule.partial) &&
++      (!rule.ttl || index.expireAfterSeconds === 0))
++    if (!found) throw new Error(`Missing required index ${rule.collection}:${rule.fields.join(",")}`)
++  }
++  console.log("PASS: P21 staging indexes verified, read-only. No data changed.")
++}
++main().catch(e => { console.error(e instanceof Error ? e.message : "P21 staging preflight failed"); process.exitCode = 1 })
++  .finally(async () => { await mongoose.disconnect() })
+--- /dev/null
++++ b/src/app/adminPanel/smm/child/page.tsx
+@@ -0,0 +1,21 @@
++"use client"
++import Link from "next/link"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++export default function AdminSmmChildPage() {
++  const trpc = useTRPC()
++  const tenants = useQuery(trpc.adminSmm.childPanels.queryOptions())
++  const suspend = useMutation(trpc.adminSmm.suspendChildPanel.mutationOptions({ onSuccess: () => tenants.refetch() }))
++  return <main className="mx-auto max-w-5xl space-y-4 p-5">
++    <h1 className="text-2xl font-semibold">Child Panel · Quản trị</h1>
++    <Link className="underline" href="/adminPanel/smm">Về SMM Admin</Link>
++    <p className="text-sm text-muted-foreground">Đọc cấu hình tenant và tạm dừng domain khi cần. Không có cấp SSL, định tuyến domain hay tạo website tự động.</p>
++    {tenants.isLoading && <p>Đang tải...</p>}
++    {tenants.error && <p role="alert" className="text-destructive">{tenants.error.message}</p>}
++    {tenants.data?.map(row => <section key={row.id} className="flex flex-wrap justify-between gap-3 rounded-lg border p-4">
++      <div className="text-sm"><strong>{row.brandName}</strong> · {row.state}<p className="break-all">{row.domain} · /{row.slug}</p><p className="text-muted-foreground">Chủ sở hữu: {row.ownerId}</p></div>
++      {row.state !== "SUSPENDED" && <button disabled={suspend.isPending} className="rounded border px-3 py-2 disabled:opacity-50" onClick={() => suspend.mutate({ tenantId: row.id })}>Tạm dừng</button>}
++    </section>)}
++    {suspend.error && <p role="alert" className="text-destructive">{suspend.error.message}</p>}
++  </main>
++}
+--- a/src/app/adminPanel/smm/page.tsx
++++ b/src/app/adminPanel/smm/page.tsx
+@@ -25,6 +25,8 @@
+     <nav aria-label="Quản trị SMM mở rộng" className="flex flex-wrap gap-3 text-sm">
+       <Link href="/adminPanel/smm/menu" className="rounded border px-3 py-2 underline">Menu SMM</Link>
+       <Link href="/adminPanel/smm/attribution" className="rounded border px-3 py-2 underline">Thống kê UTM</Link>
++      <Link href="/adminPanel/smm/child" className="rounded border px-3 py-2 underline">Child Panel</Link>
++      <Link href="/adminPanel/smm/support" className="rounded border px-3 py-2 underline">Hỗ trợ có ủy quyền</Link>
+       <Link href="/adminPanel/smm/access" className="rounded border px-3 py-2 underline">Phân quyền Admin SMM</Link>
+       <Link href="/adminPanel/smm/reports" className="rounded border px-3 py-2 underline">Báo cáo tài chính SMM (ước tính)</Link>
+       <Link href="/adminPanel/smm/aftercare" className="rounded border px-3 py-2 underline">Duyệt yêu cầu hủy / Refill</Link>
+--- /dev/null
++++ b/src/app/adminPanel/smm/support/page.tsx
+@@ -0,0 +1,38 @@
++"use client"
++import { useState } from "react"
++import Link from "next/link"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++type Summary = { username: string; totalSmmOrders: number; recentSmmOrders: { id: string; status: string; createdAt: string }[] }
++export default function AdminSmmSupportPage() {
++  const trpc = useTRPC()
++  const requests = useQuery(trpc.adminSmm.supportRequests.queryOptions())
++  const [userId, setUserId] = useState("")
++  const [reason, setReason] = useState("")
++  const [snapshot, setSnapshot] = useState<Summary | null>(null)
++  const request = useMutation(trpc.adminSmm.requestSupport.mutationOptions({ onSuccess: async () => { setReason(""); await requests.refetch() } }))
++  const view = useMutation(trpc.adminSmm.viewSupport.mutationOptions({ onSuccess: data => setSnapshot(data), onError: () => setSnapshot(null) }))
++  return <main className="mx-auto max-w-4xl space-y-5 p-5">
++    <h1 className="text-2xl font-semibold">Hỗ trợ khách SMM có ủy quyền</h1>
++    <Link href="/adminPanel/smm" className="underline">Về quản trị SMM</Link>
++    <p className="text-sm text-muted-foreground">Bạn phải xin khách chấp thuận trước mỗi lần xem tóm tắt. Không có đăng nhập hộ hoặc quyền sửa đơn, ví hay phiên trình duyệt của khách.</p>
++    <form className="grid max-w-xl gap-3 rounded-lg border p-4" onSubmit={e => { e.preventDefault(); setSnapshot(null); request.mutate({ userId, reason }) }}>
++      <label>ObjectId của khách<input className="mt-1 block w-full rounded border bg-background p-2" pattern="[a-fA-F0-9]{24}" value={userId} onChange={e=>setUserId(e.target.value)} required /></label>
++      <label>Lý do hỗ trợ<textarea className="mt-1 block w-full rounded border bg-background p-2" required minLength={10} maxLength={300} value={reason} onChange={e=>setReason(e.target.value)} /></label>
++      <button className="rounded border px-3 py-2 disabled:opacity-50" disabled={request.isPending}>Gửi yêu cầu xin quyền xem</button>
++    </form>
++    {requests.data?.map(row => {
++      const active = row.status === "APPROVED" && Boolean(row.approvedUntil && new Date(row.approvedUntil).getTime() > Date.now())
++      return <section key={row.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-sm">
++        <div><strong>{row.status}</strong> · khách {row.userId}<p className="text-muted-foreground">{row.reason}</p></div>
++        {active && <button className="rounded border px-3 py-2 disabled:opacity-50" disabled={view.isPending} onClick={() => { setSnapshot(null); view.mutate({ grantId: row.id }) }}>Xem tóm tắt (ghi nhật ký)</button>}
++      </section>
++    })}
++    {snapshot && <section className="space-y-2 rounded-lg border p-4"><h2 className="font-semibold">Tóm tắt được cấp quyền: {snapshot.username}</h2>
++      <p>Tổng đơn SMM: {snapshot.totalSmmOrders}</p>
++      {snapshot.recentSmmOrders.map(o => <p key={o.id} className="text-sm">{o.id} · {o.status} · {new Date(o.createdAt).toLocaleString("vi-VN")}</p>)}
++      <p className="text-xs text-muted-foreground">Dữ liệu này chỉ để xem và đã ghi nhật ký. Tải lại trang sẽ không giữ bản sao.</p>
++    </section>}
++    {(request.error || requests.error || view.error) && <p role="alert" className="text-destructive">{(request.error || requests.error || view.error)?.message}</p>}
++  </main>
++}
+--- /dev/null
++++ b/src/app/smm/child/page.tsx
+@@ -0,0 +1,41 @@
++"use client"
++import { useEffect, useState } from "react"
++import Link from "next/link"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++
++export default function ChildPanelSettings() {
++  const trpc = useTRPC()
++  const tenant = useQuery(trpc.smm.childPanel.queryOptions())
++  const [form, setForm] = useState({ slug: "", brandName: "", accent: "neutral" as "neutral" | "indigo" | "teal", domain: "" })
++  useEffect(() => { const row = tenant.data?.tenant; if (row) setForm({ slug: row.slug, brandName: row.brandName,
++    domain: row.domain, accent: row.accent as typeof form.accent }) }, [tenant.data])
++  const save = useMutation(trpc.smm.saveChildPanel.mutationOptions({ onSuccess: () => tenant.refetch() }))
++  const verify = useMutation(trpc.smm.verifyChildDomain.mutationOptions({ onSuccess: () => tenant.refetch() }))
++  const row = tenant.data?.tenant
++  return <main className="mx-auto max-w-3xl space-y-5 p-5">
++    <h1 className="text-2xl font-semibold">Child Panel · Cấu hình thương hiệu</h1>
++    <Link href="/smm" className="underline">Về danh mục SMM</Link>
++    <p className="text-sm text-muted-foreground">Đây là khu vực đăng ký panel và xác minh quyền sở hữu domain. Chưa tạo website, DNS, SSL hay tài khoản khách riêng; không thể bán đơn qua domain này.</p>
++    {tenant.isLoading && <p>Đang tải...</p>}
++    {tenant.data?.enabled === false && <p className="rounded border p-3">Child Panel hiện đang tắt trong cấu hình hệ thống.</p>}
++    {tenant.data?.enabled && <form className="grid max-w-xl gap-4 rounded-lg border p-4" onSubmit={e => { e.preventDefault(); save.mutate(form) }}>
++      <label>Tên hiển thị<input required minLength={2} maxLength={80} className="mt-1 block w-full rounded border bg-background p-2" value={form.brandName} onChange={e => setForm(f => ({ ...f, brandName: e.target.value }))}/></label>
++      <label>Đường dẫn panel<input required pattern="[a-z0-9-]{3,40}" className="mt-1 block w-full rounded border bg-background p-2" value={form.slug} onChange={e => setForm(f => ({ ...f, slug: e.target.value }))}/></label>
++      <label>Subdomain của bạn<input required placeholder="panel.example.com" className="mt-1 block w-full rounded border bg-background p-2" value={form.domain} onChange={e => setForm(f => ({ ...f, domain: e.target.value }))}/></label>
++      <label>Màu giao diện<select className="mt-1 block w-full rounded border bg-background p-2" value={form.accent} onChange={e => setForm(f => ({ ...f, accent: e.target.value as typeof form.accent }))}>
++        <option value="neutral">Trung tính</option><option value="indigo">Chàm</option><option value="teal">Xanh ngọc</option>
++      </select></label>
++      <button type="submit" className="rounded border px-4 py-2 disabled:opacity-50" disabled={save.isPending || row?.state === "SUSPENDED"}>Lưu cấu hình panel</button>
++    </form>}
++    {row && <section className="space-y-2 rounded-lg border p-4">
++      <h2 className="font-semibold">Xác minh tên miền: {row.state}</h2>
++      <p className="text-sm">Domain: <strong>{row.domain}</strong>. DNS TXT cần tạo:</p>
++      <p className="break-all rounded bg-muted p-2 font-mono text-xs">Host: {row.dnsRecord}</p>
++      <p className="break-all rounded bg-muted p-2 font-mono text-xs">Value: {row.dnsValue ?? "Đã xác minh"}</p>
++      {row.state === "PENDING_DOMAIN" && <button className="rounded border px-3 py-2 disabled:opacity-50" disabled={verify.isPending} onClick={() => verify.mutate()}>Kiểm tra TXT DNS</button>}
++      {row.state === "VERIFIED" && <p className="text-sm">Đã chứng minh quyền quản lý DNS. Website riêng vẫn cần quy trình triển khai hạ tầng sau này.</p>}
++    </section>}
++    {(save.error || verify.error || tenant.error) && <p role="alert" className="text-destructive">{(save.error || verify.error || tenant.error)?.message}</p>}
++  </main>
++}
+--- /dev/null
++++ b/src/app/smm/support/page.tsx
+@@ -0,0 +1,34 @@
++"use client"
++import Link from "next/link"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++export default function MySmmSupportPage() {
++  const trpc = useTRPC()
++  const requests = useQuery(trpc.smm.mySupportGrants.queryOptions())
++  const decide = useMutation(trpc.smm.decideSupportGrant.mutationOptions({ onSuccess: () => requests.refetch() }))
++  return <main className="mx-auto max-w-3xl space-y-5 p-5">
++    <h1 className="text-2xl font-semibold">Chấp thuận hỗ trợ SMM</h1>
++    <Link href="/smm" className="underline">Về danh mục SMM</Link>
++    <p className="text-sm text-muted-foreground">Chỉ khi bạn đồng ý, đúng quản trị viên yêu cầu mới được xem tên tài khoản, tổng số đơn SMM và trạng thái 5 đơn gần đây trong 15 phút. Họ không được đăng nhập hộ, thay mật khẩu, xem ví, email hay link mục tiêu.</p>
++    {requests.data?.enabled === false && <p className="rounded border p-3">Chức năng hỗ trợ có ủy quyền chưa bật.</p>}
++    {requests.isLoading && <p>Đang tải...</p>}
++    {requests.data?.requests.map(r => {
++      const pending = r.status === "PENDING" && new Date(r.requestExpiresAt).getTime() > Date.now()
++      const active = r.status === "APPROVED" && Boolean(r.approvedUntil && new Date(r.approvedUntil).getTime() > Date.now())
++      return <section key={r.id} className="space-y-2 rounded-lg border p-4 text-sm">
++        <h2 className="font-semibold">Quản trị viên: {r.adminId}</h2>
++        <p>Lý do: {r.reason}</p><p>Trạng thái: {r.status}{r.approvedUntil ? ` · Hết quyền lúc ${new Date(r.approvedUntil).toLocaleString("vi-VN")}` : ""}</p>
++        {pending && <div className="flex flex-wrap gap-2"><button className="rounded border px-3 py-2 disabled:opacity-50" disabled={decide.isPending} onClick={() => decide.mutate({ grantId: r.id, decision: "APPROVE" })}>Đồng ý trong 15 phút</button><button disabled={decide.isPending} className="rounded border px-3 py-2" onClick={() => decide.mutate({ grantId: r.id, decision: "DENY" })}>Từ chối</button></div>}
++        {active && <button disabled={decide.isPending} className="rounded border px-3 py-2" onClick={() => decide.mutate({ grantId: r.id, decision: "REVOKE" })}>Thu hồi ngay</button>}
++      </section>
++    })}
++    {requests.data?.enabled && <section className="space-y-2 rounded-lg border p-4 text-sm">
++      <h2 className="font-semibold">Nhật ký quản trị viên đã xem (30 gần nhất)</h2>
++      {!requests.data.views.length && <p>Chưa có lượt xem.</p>}
++      {requests.data.views.map((v, index) => <p key={`${v.grantId}-${index}`}>
++        Admin {v.adminId} · {new Date(v.viewedAt).toLocaleString("vi-VN")} · Yêu cầu {v.grantId}
++      </p>)}
++    </section>}
++    {(requests.error || decide.error) && <p role="alert" className="text-destructive">{(requests.error || decide.error)?.message}</p>}
++  </main>
++}
+--- a/src/lib/smm/admin-rbac.ts
++++ b/src/lib/smm/admin-rbac.ts
+@@ -4,14 +4,14 @@
+ export const SMM_ADMIN_PERMISSIONS = [
+   "catalog.read", "catalog.write", "pricing.read", "pricing.write",
+   "orders.read", "orders.review", "aftercare.review", "reports.read",
+-  "notification.read", "access.manage", "import.preview",
++  "notification.read", "access.manage", "import.preview", "tenant.review", "support.view",
+ ] as const
+ export type SmmAdminPermission = typeof SMM_ADMIN_PERMISSIONS[number]
+ const rolePermissions: Record<SmmAdminRole, readonly SmmAdminPermission[]> = {
+   OWNER: SMM_ADMIN_PERMISSIONS,
+   MANAGER: SMM_ADMIN_PERMISSIONS.filter(p => p !== "access.manage"),
+-  OPERATIONS: ["catalog.read", "catalog.write", "pricing.read", "orders.read", "orders.review", "aftercare.review", "notification.read"],
+-  SUPPORT: ["catalog.read", "orders.read", "aftercare.review", "notification.read"],
++  OPERATIONS: ["catalog.read", "catalog.write", "pricing.read", "orders.read", "orders.review", "aftercare.review", "notification.read", "tenant.review"],
++  SUPPORT: ["catalog.read", "orders.read", "aftercare.review", "notification.read", "support.view"],
+   AUDITOR: ["catalog.read", "pricing.read", "orders.read", "reports.read", "notification.read", "import.preview"],
+ }
+ /** Existing admin accounts without an explicit assignment retain pre-migration access.
+--- /dev/null
++++ b/src/lib/smm/child-panel.ts
+@@ -0,0 +1,34 @@
++/** A11: a domain-ownership gated child-panel registration, NOT an active DNS/SSL provisioner. */
++export const SMM_TENANT_ACCENTS = ["neutral", "indigo", "teal"] as const
++export type SmmTenantAccent = typeof SMM_TENANT_ACCENTS[number]
++const blockedTlds = new Set(["local", "localhost", "internal", "test", "invalid", "example", "lan", "home", "onion"])
++const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
++export function childPanelEnabled(value: string | undefined) { return value === "true" }
++export function normalizeChildSlug(value: string): string {
++  const slug = value.trim().toLowerCase()
++  if (!/^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])?$/.test(slug) || slug.length < 3 || /--/.test(slug)) throw new Error("INVALID_TENANT_SLUG")
++  return slug
++}
++/** For preview-only: must use a subdomain of a public-looking DNS domain. This is NOT a registrable-domain check. */
++export function normalizeChildDomain(value: string): string {
++  const domain = value.trim().toLowerCase().replace(/\.$/, "")
++  if (domain.length > 253 || domain.length < 8 || domain.includes(":") || domain.includes("/") || domain.includes("@")) throw new Error("INVALID_TENANT_DOMAIN")
++  const parts = domain.split(".")
++  if (parts.length < 3 || parts.some(x => !labelPattern.test(x)) || !/^[a-z]{2,63}$/.test(parts.at(-1)!)) throw new Error("INVALID_TENANT_DOMAIN")
++  if (blockedTlds.has(parts.at(-1)!) || domain.endsWith(".localhost") || domain.endsWith(".internal") || domain.startsWith("www.")) throw new Error("INVALID_TENANT_DOMAIN")
++  return domain
++}
++export function dnsProofName(domain: string) { return `_vnhost-smm.${normalizeChildDomain(domain)}` }
++export function dnsProofMatches(records: string[][], token: string): boolean {
++  return records.some(parts => parts.join("").trim() === `vnhost-smm=${token}`)
++}
++export function childAccent(value: string): SmmTenantAccent {
++  if (!SMM_TENANT_ACCENTS.includes(value as SmmTenantAccent)) throw new Error("INVALID_TENANT_ACCENT")
++  return value as SmmTenantAccent
++}
++export function childBrand(value: string): string {
++  if (/[<>\u0000-\u001f]/.test(value)) throw new Error("INVALID_TENANT_BRAND")
++  const name = value.trim().replace(/\s+/g, " ")
++  if (name.length < 2 || name.length > 80 || /[<>\u0000-\u001f]/.test(name)) throw new Error("INVALID_TENANT_BRAND")
++  return name
++}
+--- a/src/lib/smm/menu.ts
++++ b/src/lib/smm/menu.ts
+@@ -7,14 +7,16 @@
+   { key: "notifications", label: "Thông báo", href: "/smm/notifications" },
+   { key: "assistant", label: "AI SMM", href: "/smm/assistant" },
+   { key: "sessions", label: "Phiên đăng nhập", href: "/smm/sessions" },
++  { key: "child", label: "Child Panel", href: "/smm/child" },
++  { key: "support", label: "Hỗ trợ có ủy quyền", href: "/smm/support" },
+ ] as const
+-export const SMM_MENU_KEYS = ["catalog", "plan", "api", "aftercare", "notifications", "assistant", "sessions"] as const
++export const SMM_MENU_KEYS = ["catalog", "plan", "api", "aftercare", "notifications", "assistant", "sessions", "child", "support"] as const
+ export const SMM_ACCENTS = ["neutral", "indigo", "teal"] as const
+ export type SmmAccent = typeof SMM_ACCENTS[number]
+ export type SmmMenuKey = typeof SMM_MENU_ITEMS[number]["key"]
+ export interface SmmMenuPreferences { entries: { key: SmmMenuKey; enabled: boolean }[]; accent: SmmAccent }
+ export function defaultSmmMenu(): SmmMenuPreferences {
+-  return { entries: SMM_MENU_ITEMS.map(item => ({ key: item.key, enabled: true })), accent: "neutral" }
++  return { entries: SMM_MENU_ITEMS.map(item => ({ key: item.key, enabled: !["child", "support"].includes(item.key) })), accent: "neutral" }
+ }
+ export function validateSmmMenu(input: SmmMenuPreferences): SmmMenuPreferences {
+   if (!input || !Array.isArray(input.entries) || input.entries.length !== SMM_MENU_ITEMS.length) throw new Error("INVALID_MENU")
+@@ -30,3 +32,17 @@
+   const valid = validateSmmMenu(config)
+   return valid.entries.filter(e => e.enabled).map(e => SMM_MENU_ITEMS.find(item => item.key === e.key)!)
+ }
++
++/** P21 migration: preserve P20 custom menu order/visibility when two new routes are introduced. */
++export function upgradeLegacySmmMenu(input: SmmMenuPreferences): SmmMenuPreferences {
++  if (!input || !Array.isArray(input.entries) || !SMM_ACCENTS.includes(input.accent)) throw new Error("INVALID_MENU")
++  const seen = new Set<string>()
++  for (const entry of input.entries) {
++    if (!SMM_MENU_KEYS.includes(entry.key) || seen.has(entry.key) || typeof entry.enabled !== "boolean") throw new Error("INVALID_MENU")
++    seen.add(entry.key)
++  }
++  // Older menus may omit ONLY the two newly introduced P21 features.
++  for (const key of SMM_MENU_KEYS) if (!seen.has(key) && key !== "child" && key !== "support") throw new Error("INVALID_MENU")
++  return validateSmmMenu({ accent: input.accent, entries: [ ...input.entries,
++    ...(["child", "support"] as const).filter(key => !seen.has(key)).map(key => ({ key, enabled: false })) ] })
++}
+--- /dev/null
++++ b/src/lib/smm/support-access.ts
+@@ -0,0 +1,28 @@
++/** X08: time-limited, explicit-consent, read-only SUPPORT SUMMARY. Never impersonate a login session. */
++export const SMM_SUPPORT_REQUEST_MS = 24 * 60 * 60 * 1000
++export const SMM_SUPPORT_APPROVAL_MS = 15 * 60 * 1000
++export const SMM_SUPPORT_AUDIT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
++export const SMM_SUPPORT_STATES = ["PENDING", "APPROVED", "DENIED", "REVOKED", "EXPIRED"] as const
++export type SmmSupportState = typeof SMM_SUPPORT_STATES[number]
++export function supportAccessEnabled(value: string | undefined) { return value === "true" }
++export function supportReason(value: string): string {
++  if (/[<>\u0000-\u001f]/.test(value)) throw new Error("INVALID_SUPPORT_REASON")
++  const text = value.trim().replace(/\s+/g, " ")
++  if (text.length < 10 || text.length > 300 || /[<>\u0000-\u001f]/.test(text)) throw new Error("INVALID_SUPPORT_REASON")
++  return text
++}
++export function supportGrantActive(input: { status: SmmSupportState; adminId: string; userId: string;
++  requestExpiresAt: Date; approvedUntil?: Date | null }, actorAdminId: string, now = new Date()) {
++  return input.status === "APPROVED" && input.adminId === actorAdminId && input.userId !== actorAdminId &&
++    input.approvedUntil instanceof Date && input.approvedUntil.getTime() > now.getTime()
++}
++export function supportRequestPending(input: { status: SmmSupportState; requestExpiresAt: Date }, now = new Date()) {
++  return input.status === "PENDING" && input.requestExpiresAt.getTime() > now.getTime()
++}
++/** Only these fields may cross the approval boundary. Absolutely no JWT, email, wallet or target URL. */
++export function buildSmmSupportSummary(input: { username: string; count: number;
++  orders: Array<{ id: string; status: string; createdAt: Date }> }) {
++  return { username: input.username, totalSmmOrders: input.count,
++    recentSmmOrders: input.orders.slice(0, 5).map(o => ({ id: o.id, status: o.status,
++      createdAt: o.createdAt.toISOString() })) }
++}
+--- /dev/null
++++ b/src/models/smm-support-grant.model.ts
+@@ -0,0 +1,31 @@
++import { Schema, type Document, type Types } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++import { SMM_SUPPORT_STATES, type SmmSupportState } from "@/lib/smm/support-access"
++export interface ISmmSupportGrant extends Document {
++  adminId: Types.ObjectId
++  userId: Types.ObjectId
++  reason: string
++  status: SmmSupportState
++  requestExpiresAt: Date
++  approvedUntil?: Date | null
++  auditEvents: { actorId: Types.ObjectId; action: string; at: Date }[]
++  purgeAfter: Date
++  createdAt: Date
++}
++const schema = new Schema<ISmmSupportGrant>({
++  adminId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  reason: { type: String, required: true, maxlength: 300 },
++  status: { type: String, enum: SMM_SUPPORT_STATES, required: true, default: "PENDING" },
++  requestExpiresAt: { type: Date, required: true },
++  approvedUntil: { type: Date, default: null },
++  auditEvents: [{ _id: false, actorId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++    action: { type: String, required: true, enum: ["REQUESTED", "APPROVED", "DENIED", "REVOKED"] }, at: { type: Date, required: true } }],
++  purgeAfter: { type: Date, required: true },
++}, { timestamps: true, collection: "smm_support_grants" })
++schema.index({ userId: 1, status: 1, createdAt: -1 })
++schema.index({ adminId: 1, createdAt: -1 })
++// One pending request per administrator/customer pair, enforced across concurrent requests.
++schema.index({ adminId: 1, userId: 1 }, { unique: true, partialFilterExpression: { status: "PENDING" } })
++schema.index({ purgeAfter: 1 }, { expireAfterSeconds: 0 })
++export const SmmSupportGrant = registerModel<ISmmSupportGrant>("SmmSupportGrant", schema)
+--- /dev/null
++++ b/src/models/smm-support-view-audit.model.ts
+@@ -0,0 +1,19 @@
++import { Schema, type Document, type Types } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++export interface ISmmSupportViewAudit extends Document {
++  grantId: Types.ObjectId
++  adminId: Types.ObjectId
++  userId: Types.ObjectId
++  viewedAt: Date
++  purgeAfter: Date
++}
++const schema = new Schema<ISmmSupportViewAudit>({
++  grantId: { type: Schema.Types.ObjectId, ref: "SmmSupportGrant", required: true },
++  adminId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  viewedAt: { type: Date, required: true, default: Date.now },
++  purgeAfter: { type: Date, required: true },
++}, { timestamps: true, collection: "smm_support_view_audit" })
++schema.index({ grantId: 1, viewedAt: -1 })
++schema.index({ purgeAfter: 1 }, { expireAfterSeconds: 0 })
++export const SmmSupportViewAudit = registerModel<ISmmSupportViewAudit>("SmmSupportViewAudit", schema)
+--- /dev/null
++++ b/src/models/smm-tenant.model.ts
+@@ -0,0 +1,30 @@
++import { Schema, type Document, type Types } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++import { SMM_TENANT_ACCENTS } from "@/lib/smm/child-panel"
++export const SMM_TENANT_STATES = ["PENDING_DOMAIN", "VERIFIED", "SUSPENDED"] as const
++export type SmmTenantState = typeof SMM_TENANT_STATES[number]
++export interface ISmmTenant extends Document {
++  ownerId: Types.ObjectId
++  slug: string
++  brandName: string
++  accent: typeof SMM_TENANT_ACCENTS[number]
++  domain: string
++  proofToken: string
++  state: SmmTenantState
++  verifiedAt?: Date | null
++  suspendedBy?: Types.ObjectId | null
++  updatedAt: Date
++}
++const schema = new Schema<ISmmTenant>({
++  ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true, unique: true, index: true },
++  slug: { type: String, required: true, unique: true, maxlength: 40 },
++  brandName: { type: String, required: true, maxlength: 80 },
++  accent: { type: String, required: true, enum: SMM_TENANT_ACCENTS, default: "neutral" },
++  domain: { type: String, required: true, unique: true, maxlength: 253 },
++  proofToken: { type: String, required: true, select: false, maxlength: 90 },
++  state: { type: String, required: true, enum: SMM_TENANT_STATES, default: "PENDING_DOMAIN" },
++  verifiedAt: { type: Date, default: null },
++  suspendedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
++}, { timestamps: true, collection: "smm_tenants" })
++schema.index({ state: 1, updatedAt: -1 })
++export const SmmTenant = registerModel<ISmmTenant>("SmmTenant", schema)
+--- /dev/null
++++ b/src/services/smm/child-panel.service.ts
+@@ -0,0 +1,88 @@
++import { randomBytes } from "node:crypto"
++import { resolveTxt } from "node:dns/promises"
++import { Types } from "mongoose"
++import { TRPCError } from "@trpc/server"
++import { connectDB } from "@/lib/db"
++import { childAccent, childBrand, childPanelEnabled, dnsProofMatches, dnsProofName,
++  normalizeChildDomain, normalizeChildSlug, type SmmTenantAccent } from "@/lib/smm/child-panel"
++import { SmmTenant } from "@/models/smm-tenant.model"
++import { assertSmmAdminPermission } from "@/services/smm/admin-rbac.service"
++const oid = (id: string) => new Types.ObjectId(id)
++function ensureEnabled() {
++  if (!childPanelEnabled(process.env.SMM_CHILD_PANEL_ENABLED)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Child Panel chưa được bật" })
++}
++function publicTenant(row: { _id: unknown; slug: string; brandName: string; accent: string; domain: string; state: string; verifiedAt?: Date | null; proofToken?: string }) {
++  return { id: String(row._id), slug: row.slug, brandName: row.brandName, accent: row.accent,
++    domain: row.domain, state: row.state, verifiedAt: row.verifiedAt?.toISOString() ?? null,
++    dnsRecord: dnsProofName(row.domain), dnsValue: row.proofToken ? `vnhost-smm=${row.proofToken}` : null }
++}
++export async function mySmmTenant(ownerId: string) {
++  if (!childPanelEnabled(process.env.SMM_CHILD_PANEL_ENABLED)) return { enabled: false, tenant: null }
++  await connectDB()
++  const row = await SmmTenant.findOne({ ownerId: oid(ownerId) }).select("+proofToken").lean()
++  return { enabled: true, tenant: row ? publicTenant(row) : null }
++}
++/** One panel per owner; changing domain invalidates previous DNS verification. Never provisions DNS/SSL. */
++export async function saveMySmmTenant(ownerId: string, input: { slug: string; brandName: string; accent: SmmTenantAccent; domain: string }) {
++  ensureEnabled()
++  const slug = normalizeChildSlug(input.slug)
++  const brandName = childBrand(input.brandName)
++  const domain = normalizeChildDomain(input.domain)
++  const accent = childAccent(input.accent)
++  await connectDB()
++  const owner = oid(ownerId)
++  try {
++    const current = await SmmTenant.findOne({ ownerId: owner }).select("+proofToken")
++    if (current?.state === "SUSPENDED") throw new TRPCError({ code: "FORBIDDEN", message: "Child Panel đã bị tạm dừng" })
++    if (current) {
++      const domainChanged = current.domain !== domain
++      const change = { slug, brandName, domain, accent, ...(domainChanged ? {
++        proofToken: randomBytes(24).toString("hex"), state: "PENDING_DOMAIN" as const, verifiedAt: null,
++      } : {}) }
++      const row = await SmmTenant.findOneAndUpdate({ _id: current._id, ownerId: owner, state: { $ne: "SUSPENDED" },
++        ...(domainChanged ? { domain: current.domain } : {}) }, { $set: change }, { new: true, runValidators: true }).select("+proofToken")
++      if (!row) throw new TRPCError({ code: "CONFLICT", message: "Cấu hình đã thay đổi, vui lòng tải lại" })
++      return publicTenant(row)
++    }
++    const row = await SmmTenant.create({ ownerId: owner, slug, brandName, domain, accent,
++      proofToken: randomBytes(24).toString("hex"), state: "PENDING_DOMAIN", verifiedAt: null })
++    return publicTenant(row)
++  } catch (error) {
++    if ((error as { code?: number }).code === 11000) throw new TRPCError({ code: "CONFLICT", message: "Tên panel hoặc tên miền đã có người dùng" })
++    throw error
++  }
++}
++export async function verifyMySmmTenantDomain(ownerId: string) {
++  ensureEnabled()
++  await connectDB()
++  const row = await SmmTenant.findOne({ ownerId: oid(ownerId), state: "PENDING_DOMAIN" }).select("+proofToken")
++  if (!row) throw new TRPCError({ code: "BAD_REQUEST", message: "Không có tên miền cần xác minh" })
++  let records: string[][]
++  try { records = await resolveTxt(dnsProofName(row.domain)) }
++  catch { throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Chưa tìm thấy DNS TXT xác minh" }) }
++  if (!dnsProofMatches(records, row.proofToken)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "DNS TXT không khớp" })
++  const verifiedAt = new Date()
++  const updated = await SmmTenant.findOneAndUpdate({ _id: row._id, ownerId: oid(ownerId), domain: row.domain,
++    proofToken: row.proofToken, state: "PENDING_DOMAIN" }, { $set: { state: "VERIFIED", verifiedAt } },
++  { new: true, runValidators: true }).select("+proofToken")
++  if (!updated) throw new TRPCError({ code: "CONFLICT", message: "Tên miền đã thay đổi" })
++  return publicTenant(updated)
++}
++export async function adminListChildPanels(adminId: string) {
++  ensureEnabled()
++  await assertSmmAdminPermission(adminId, "tenant.review")
++  await connectDB()
++  const rows = await SmmTenant.find().select("ownerId slug brandName accent domain state verifiedAt updatedAt")
++    .sort({ updatedAt: -1 }).limit(100).lean()
++  return rows.map(row => ({ id: String(row._id), ownerId: String(row.ownerId), slug: row.slug,
++    brandName: row.brandName, domain: row.domain, state: row.state,
++    verifiedAt: row.verifiedAt?.toISOString() ?? null }))
++}
++export async function adminSuspendChildPanel(adminId: string, tenantId: string) {
++  ensureEnabled()
++  await assertSmmAdminPermission(adminId, "tenant.review")
++  await connectDB()
++  const row = await SmmTenant.findOneAndUpdate({ _id: oid(tenantId), state: { $ne: "SUSPENDED" } },
++    { $set: { state: "SUSPENDED", suspendedBy: oid(adminId) } }, { new: true })
++  return { suspended: Boolean(row) }
++}
+--- a/src/services/smm/menu.service.ts
++++ b/src/services/smm/menu.service.ts
+@@ -1,11 +1,11 @@
+ import { connectDB } from "@/lib/db"
+ import { SmmMenuConfig } from "@/models/smm-menu-config.model"
+-import { defaultSmmMenu, validateSmmMenu, type SmmMenuPreferences } from "@/lib/smm/menu"
++import { defaultSmmMenu, upgradeLegacySmmMenu, validateSmmMenu, type SmmMenuPreferences } from "@/lib/smm/menu"
+ export async function getSmmMenu(): Promise<SmmMenuPreferences> {
+   if (process.env.SMM_MENU_CONFIG_ENABLED !== "true") return defaultSmmMenu()
+   await connectDB()
+   const row = await SmmMenuConfig.findOne({ configKey: "smm-global" }).lean()
+-  try { return row ? validateSmmMenu({ entries: row.entries as SmmMenuPreferences["entries"],
++  try { return row ? upgradeLegacySmmMenu({ entries: row.entries as SmmMenuPreferences["entries"],
+     accent: row.accent as SmmMenuPreferences["accent"] }) : defaultSmmMenu() }
+   catch { return defaultSmmMenu() }
+ }
+--- /dev/null
++++ b/src/services/smm/support-access.service.ts
+@@ -0,0 +1,115 @@
++import { Types } from "mongoose"
++import { TRPCError } from "@trpc/server"
++import { connectDB } from "@/lib/db"
++import { User } from "@/models/user.model"
++import { SmmOrder } from "@/models/smm-order.model"
++import { SmmSupportGrant } from "@/models/smm-support-grant.model"
++import { SmmSupportViewAudit } from "@/models/smm-support-view-audit.model"
++import { assertSmmAdminPermission } from "@/services/smm/admin-rbac.service"
++import { SMM_SUPPORT_APPROVAL_MS, SMM_SUPPORT_AUDIT_RETENTION_MS, SMM_SUPPORT_REQUEST_MS,
++  buildSmmSupportSummary, supportAccessEnabled, supportGrantActive, supportReason } from "@/lib/smm/support-access"
++const oid = (id: string) => new Types.ObjectId(id)
++function enabled() {
++  if (!supportAccessEnabled(process.env.SMM_SUPPORT_ACCESS_ENABLED)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Hỗ trợ có ủy quyền chưa được bật" })
++}
++const id = (value: unknown) => String(value)
++function brief(row: { _id: unknown; userId: unknown; adminId: unknown; status: string; reason: string; createdAt: Date;
++  requestExpiresAt: Date; approvedUntil?: Date | null; auditEvents: Array<{ action: string; at: Date }> }) {
++  return { id: id(row._id), userId: id(row.userId), adminId: id(row.adminId), status: row.status,
++    reason: row.reason, createdAt: row.createdAt.toISOString(), requestExpiresAt: row.requestExpiresAt.toISOString(),
++    approvedUntil: row.approvedUntil?.toISOString() ?? null,
++    audit: row.auditEvents.slice(-8).map(a => ({ action: a.action, at: a.at.toISOString() })) }
++}
++/** Admin may request, but cannot approve the request for a customer. */
++export async function adminRequestSmmSupport(adminId: string, userId: string, message: string) {
++  enabled()
++  await assertSmmAdminPermission(adminId, "support.view")
++  if (adminId === userId) throw new TRPCError({ code: "BAD_REQUEST", message: "Không tự cấp hỗ trợ cho chính mình" })
++  const reason = supportReason(message)
++  await connectDB()
++  const user = await User.exists({ _id: oid(userId), banned: { $ne: 1 } })
++  if (!user) throw new TRPCError({ code: "NOT_FOUND", message: "Không tìm thấy người dùng" })
++  const now = new Date()
++  // Expired pending grants are not silently treated as consent.
++  await SmmSupportGrant.updateMany({ adminId: oid(adminId), userId: oid(userId), status: "PENDING",
++    requestExpiresAt: { $lte: now } }, { $set: { status: "EXPIRED" } })
++  const open = await SmmSupportGrant.findOne({ adminId: oid(adminId), userId: oid(userId), status: "PENDING",
++    requestExpiresAt: { $gt: now } })
++  if (open) return brief(open)
++  try {
++    const row = await SmmSupportGrant.create({ adminId: oid(adminId), userId: oid(userId), reason,
++      status: "PENDING", requestExpiresAt: new Date(now.getTime() + SMM_SUPPORT_REQUEST_MS), approvedUntil: null,
++      purgeAfter: new Date(now.getTime() + SMM_SUPPORT_AUDIT_RETENTION_MS),
++      auditEvents: [{ actorId: oid(adminId), action: "REQUESTED", at: now }] })
++    return brief(row)
++  } catch (error) {
++    if ((error as { code?: number }).code === 11000) {
++      const winner = await SmmSupportGrant.findOne({ adminId: oid(adminId), userId: oid(userId), status: "PENDING", requestExpiresAt: { $gt: now } })
++      if (winner) return brief(winner)
++    }
++    throw error
++  }
++}
++export async function listMySmmSupportGrants(userId: string) {
++  if (!supportAccessEnabled(process.env.SMM_SUPPORT_ACCESS_ENABLED)) return { enabled: false, requests: [], views: [] }
++  await connectDB()
++  const [rows, views] = await Promise.all([
++    SmmSupportGrant.find({ userId: oid(userId) }).sort({ createdAt: -1 }).limit(30).lean(),
++    SmmSupportViewAudit.find({ userId: oid(userId) }).select("grantId adminId viewedAt")
++      .sort({ viewedAt: -1 }).limit(30).lean(),
++  ])
++  return { enabled: true, requests: rows.map(brief), views: views.map(v => ({
++    grantId: String(v.grantId), adminId: String(v.adminId), viewedAt: v.viewedAt.toISOString(),
++  })) }
++}
++export async function adminListSmmSupportGrants(adminId: string) {
++  enabled()
++  await assertSmmAdminPermission(adminId, "support.view")
++  await connectDB()
++  const rows = await SmmSupportGrant.find({ adminId: oid(adminId) }).sort({ createdAt: -1 }).limit(40).lean()
++  return rows.map(brief)
++}
++/** Atomic state change and embedded audit event; no JWT/session changes and no impersonation. */
++export async function decideMySmmSupportGrant(userId: string, grantId: string, decision: "APPROVE" | "DENY" | "REVOKE") {
++  enabled()
++  await connectDB()
++  const now = new Date()
++  const query = decision === "REVOKE"
++    ? { $or: [{ status: "PENDING", requestExpiresAt: { $gt: now } },
++      { status: "APPROVED", approvedUntil: { $gt: now } }] }
++    : { status: "PENDING", requestExpiresAt: { $gt: now } }
++  const status = decision === "APPROVE" ? "APPROVED" : decision === "DENY" ? "DENIED" : "REVOKED"
++  const row = await SmmSupportGrant.findOneAndUpdate({ _id: oid(grantId), userId: oid(userId), ...query }, {
++    $set: { status, ...(decision === "APPROVE" ? { approvedUntil: new Date(now.getTime() + SMM_SUPPORT_APPROVAL_MS) } : { approvedUntil: null }) },
++    $push: { auditEvents: { actorId: oid(userId), action: decision === "APPROVE" ? "APPROVED" : decision === "DENY" ? "DENIED" : "REVOKED", at: now } },
++  }, { new: true, runValidators: true })
++  if (!row) throw new TRPCError({ code: "CONFLICT", message: "Yêu cầu đã được xử lý hoặc hết hạn" })
++  return brief(row)
++}
++/** Returns a deliberately narrow summary. Each view is logged before release and checked again for revocation. */
++export async function adminViewSmmSupportSummary(adminId: string, grantId: string) {
++  enabled()
++  await assertSmmAdminPermission(adminId, "support.view")
++  await connectDB()
++  const now = new Date()
++  const query = { _id: oid(grantId), adminId: oid(adminId), status: "APPROVED", approvedUntil: { $gt: now } }
++  const grant = await SmmSupportGrant.findOne(query).lean()
++  if (!grant || !supportGrantActive({ status: grant.status, adminId: id(grant.adminId), userId: id(grant.userId),
++    requestExpiresAt: grant.requestExpiresAt, approvedUntil: grant.approvedUntil }, adminId, now)) {
++    throw new TRPCError({ code: "FORBIDDEN", message: "Chưa có chấp thuận hợp lệ" })
++  }
++  // Fail closed if the audit write fails.
++  await SmmSupportViewAudit.create({ grantId: grant._id, adminId: oid(adminId), userId: grant.userId,
++    viewedAt: new Date(), purgeAfter: new Date(Date.now() + SMM_SUPPORT_AUDIT_RETENTION_MS) })
++  const [user, total, rows] = await Promise.all([
++    User.findById(grant.userId).select("username banned").lean(),
++    SmmOrder.countDocuments({ userId: grant.userId }),
++    SmmOrder.find({ userId: grant.userId }).select("status createdAt").sort({ createdAt: -1 }).limit(5).lean(),
++  ])
++  if (!user || user.banned === 1 || !await SmmSupportGrant.exists({ _id: grant._id, adminId: oid(adminId),
++    status: "APPROVED", approvedUntil: { $gt: new Date() } })) {
++    throw new TRPCError({ code: "FORBIDDEN", message: "Phiên hỗ trợ đã bị thu hồi hoặc hết hạn" })
++  }
++  return buildSmmSupportSummary({ username: user.username, count: total,
++    orders: rows.map(row => ({ id: String(row._id), status: row.status, createdAt: new Date((row as typeof row & { createdAt: Date }).createdAt) })) })
++}
+--- a/src/trpc/routers/admin-smm.router.ts
++++ b/src/trpc/routers/admin-smm.router.ts
+@@ -1,3 +1,5 @@
++import { adminListChildPanels, adminSuspendChildPanel } from "@/services/smm/child-panel.service"
++import { adminListSmmSupportGrants, adminRequestSmmSupport, adminViewSmmSupportSummary } from "@/services/smm/support-access.service"
+ import { SMM_MENU_KEYS, SMM_ACCENTS } from "@/lib/smm/menu"
+ import { getSmmMenu, saveSmmMenu } from "@/services/smm/menu.service"
+ import { listSmmUtmSummary } from "@/services/smm/utm.service"
+@@ -137,4 +139,30 @@
+   utmSummary: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "reports.read"); return next({ ctx }) })
+     .query(() => listSmmUtmSummary()),
+ 
++  // A11 Child Panel review is restricted to existing VNHOST admins holding SMM tenant.review.
++  childPanels: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "tenant.review"); return next({ ctx }) })
++    .query(({ ctx }) => adminListChildPanels(String(ctx.user._id))),
++  suspendChildPanel: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "tenant.review"); return next({ ctx }) })
++    .input(z.object({ tenantId: id }).strict()).mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.tenant.suspend", String(ctx.user._id)), "admin.smm.tenant.suspend")
++      const result = await adminSuspendChildPanel(String(ctx.user._id), input.tenantId)
++      await insertLog({ userId: ctx.user._id, action: `SMM: tạm dừng Child Panel ${input.tenantId}`, ip: ctx.ip }).catch(() => {})
++      return result
++    }),
++  // X08 server-enforced individual consent. Snapshot contains only username, order count and statuses.
++  supportRequests: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "support.view"); return next({ ctx }) })
++    .query(({ ctx }) => adminListSmmSupportGrants(String(ctx.user._id))),
++  requestSupport: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "support.view"); return next({ ctx }) })
++    .input(z.object({ userId: id, reason: z.string().trim().min(10).max(300) }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.support.request", String(ctx.user._id)), "admin.smm.support.request")
++      const result = await adminRequestSmmSupport(String(ctx.user._id), input.userId, input.reason)
++      await insertLog({ userId: ctx.user._id, action: `SMM: xin ủy quyền xem trạng thái ${input.userId}`, ip: ctx.ip }).catch(() => {})
++      return result
++    }),
++  viewSupport: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "support.view"); return next({ ctx }) })
++    .input(z.object({ grantId: id }).strict()).mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.support.view", String(ctx.user._id)), "admin.smm.support.view")
++      return adminViewSmmSupportSummary(String(ctx.user._id), input.grantId)
++    }),
+ })
+--- a/src/trpc/routers/smm.router.ts
++++ b/src/trpc/routers/smm.router.ts
+@@ -1,4 +1,7 @@
+ import { z } from "zod"
++import { SMM_TENANT_ACCENTS } from "@/lib/smm/child-panel"
++import { mySmmTenant, saveMySmmTenant, verifyMySmmTenantDomain } from "@/services/smm/child-panel.service"
++import { listMySmmSupportGrants, decideMySmmSupportGrant } from "@/services/smm/support-access.service"
+ import { cookies } from "next/headers"
+ import { previewSmmBatch } from "@/services/smm/batch-preview.service"
+ import { smmApiKeyInfo, rotateSmmApiKey, revokeSmmApiKey } from "@/services/smm/api-key.service"
+@@ -104,5 +107,28 @@
+     await consumeRateLimit(mutationLimiter, composeKey("smm.ai.draft", String(ctx.user._id)), "smm.ai.draft")
+     return draftSmmComments(String(ctx.user._id), ctx.ip || "unknown", input)
+   }),
++  // A11: owner-only Child Panel settings; domain verification does not provision DNS/SSL or checkout.
++  childPanel: protectedProcedure.query(({ ctx }) => mySmmTenant(String(ctx.user._id))),
++  saveChildPanel: protectedProcedure.input(z.object({ slug: z.string().trim().min(3).max(40),
++    brandName: z.string().trim().min(2).max(80), domain: z.string().trim().min(8).max(253),
++    accent: z.enum(SMM_TENANT_ACCENTS) }).strict()).mutation(async ({ ctx, input }) => {
++    await consumeRateLimit(mutationLimiter, composeKey("smm.child.save", String(ctx.user._id)), "smm.child.save")
++    const result = await saveMySmmTenant(String(ctx.user._id), input)
++    await insertLog({ userId: ctx.user._id, action: "SMM: cấu hình Child Panel (chưa triển khai tên miền)", ip: ctx.ip }).catch(() => {})
++    return result
++  }),
++  verifyChildDomain: protectedProcedure.mutation(async ({ ctx }) => {
++    await consumeRateLimit(mutationLimiter, composeKey("smm.child.verify", String(ctx.user._id)), "smm.child.verify")
++    const result = await verifyMySmmTenantDomain(String(ctx.user._id))
++    await insertLog({ userId: ctx.user._id, action: "SMM: xác minh DNS Child Panel", ip: ctx.ip }).catch(() => {})
++    return result
++  }),
++  // X08: explicit opt-in read-only grant; no impersonation, password/cookie access or wallet access.
++  mySupportGrants: protectedProcedure.query(({ ctx }) => listMySmmSupportGrants(String(ctx.user._id))),
++  decideSupportGrant: protectedProcedure.input(z.object({ grantId: z.string().regex(/^[a-f0-9]{24}$/i),
++    decision: z.enum(["APPROVE", "DENY", "REVOKE"]) }).strict()).mutation(async ({ ctx, input }) => {
++    await consumeRateLimit(mutationLimiter, composeKey("smm.support.decide", String(ctx.user._id)), "smm.support.decide")
++    return decideMySmmSupportGrant(String(ctx.user._id), input.grantId, input.decision)
++  }),
+   // Still no checkout endpoint or settlement; aftercare is INTERNAL request only.
+ })
+--- /dev/null
++++ b/tests/smm-p21-child-panel.test.mjs
+@@ -0,0 +1,66 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { childPanelEnabled, childAccent, childBrand, normalizeChildSlug, normalizeChildDomain,
++  dnsProofName, dnsProofMatches } from "../src/lib/smm/child-panel.ts"
++const src = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
++test("A11 Child Panel disabled by default", () => {
++  assert.equal(childPanelEnabled(undefined), false)
++  assert.equal(childPanelEnabled("false"), false)
++  assert.equal(childPanelEnabled("true"), true)
++  assert.match(src(".env.example"), /SMM_CHILD_PANEL_ENABLED=false/)
++})
++test("A11 validates subdomains, disallows local hosts and URL tricks", () => {
++  assert.equal(normalizeChildDomain(" Panel.Example.COM. "), "panel.example.com")
++  for (const value of ["localhost", "panel.local", "panel.example.test", "panel.internal", "127.0.0.1", "https://panel.example.com", "panel.example.com:443", "panel.example.com/path", "user@panel.example.com", "a..example.com", "www.example.com", "x.com"]) {
++    assert.throws(() => normalizeChildDomain(value), undefined, value)
++  }
++})
++test("A11 slug and brand cannot inject HTML, JSX or unsafe paths", () => {
++  assert.equal(normalizeChildSlug("  My-Panel "), "my-panel")
++  assert.equal(childBrand("  Cửa hàng   SMM "), "Cửa hàng SMM")
++  assert.equal(childAccent("teal"), "teal")
++  for (const slug of ["..", "../../admin", "x", "a--b", "a_b", "A@@!"]) assert.throws(() => normalizeChildSlug(slug))
++  for (const name of ["", " <script>", "Hi\nthere"]) assert.throws(() => childBrand(name))
++  assert.throws(() => childAccent("javascript:alert(1)"))
++})
++test("A11 exact TXT proof and DNS record", () => {
++  assert.equal(dnsProofName("panel.example.com"), "_vnhost-smm.panel.example.com")
++  assert.equal(dnsProofMatches([["vnhost-smm=abc"]], "abc"), true)
++  assert.equal(dnsProofMatches([["vnhost-smm=", "abc"]], "abc"), true)
++  assert.equal(dnsProofMatches([["prefix-vnhost-smm=abc"]], "abc"), false)
++  assert.equal(dnsProofMatches([["vnhost-smm=abcd"]], "abc"), false)
++})
++test("A11 tenant isolated per account, DNS verification doesn't provision site", () => {
++  const model = src("src/models/smm-tenant.model.ts")
++  const service = src("src/services/smm/child-panel.service.ts")
++  assert.match(model, /ownerId:[^\n]*unique: true/)
++  assert.match(model, /domain:[^\n]*unique: true/)
++  assert.match(model, /slug:[^\n]*unique: true/)
++  assert.match(model, /proofToken:[^\n]*select: false/)
++  assert.match(service, /randomBytes\(24\)/)
++  assert.match(service, /resolveTxt\(dnsProofName\(row.domain\)\)/)
++  assert.match(service, /ownerId: oid\(ownerId\), domain: row.domain/)
++  assert.doesNotMatch(service, /vercel\.com|cloudflare\.com|SSL_CERT|createDeployment|setDomain|createDnsRecord/)
++  assert.match(src("src/trpc/routers/smm.router.ts"), /saveChildPanel: protectedProcedure/)
++})
++test("A11 admin can only suspend with tenant.review and cannot receive TXT token", () => {
++  const service = src("src/services/smm/child-panel.service.ts")
++  assert.match(service, /assertSmmAdminPermission\(adminId, "tenant.review"\)/)
++  assert.match(service, /state: "SUSPENDED"/)
++  assert.match(service, /\.select\("ownerId slug brandName accent domain state verifiedAt updatedAt"\)/)
++  assert.match(src("src/trpc/routers/admin-smm.router.ts"), /suspendChildPanel: adminProcedure/)
++})
++test("P21 existing saved P20 menu retains order and new routes default hidden", async () => {
++  const { defaultSmmMenu, upgradeLegacySmmMenu } = await import("../src/lib/smm/menu.ts")
++  const fresh = defaultSmmMenu()
++  assert.equal(fresh.entries.find(x => x.key === "child")?.enabled, false)
++  assert.equal(fresh.entries.find(x => x.key === "support")?.enabled, false)
++  const old = { accent: "teal", entries: [...fresh.entries.slice(0, 7)].reverse() }
++  const upgraded = upgradeLegacySmmMenu(old)
++  assert.equal(upgraded.entries[0].key, old.entries[0].key)
++  assert.equal(upgraded.entries.length, 9)
++  assert.equal(upgraded.entries[7].enabled, false)
++  assert.equal(upgraded.entries[8].enabled, false)
++  assert.throws(() => upgradeLegacySmmMenu({ accent: "teal", entries: old.entries.slice(1) }))
++})
+--- /dev/null
++++ b/tests/smm-p21-support.test.mjs
+@@ -0,0 +1,76 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { supportAccessEnabled, supportReason, supportGrantActive, supportRequestPending,
++  buildSmmSupportSummary, SMM_SUPPORT_APPROVAL_MS, SMM_SUPPORT_REQUEST_MS } from "../src/lib/smm/support-access.ts"
++const src = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
++test("X08 opt-in off and time limits are short", () => {
++  assert.equal(supportAccessEnabled(undefined), false)
++  assert.equal(supportAccessEnabled("false"), false)
++  assert.equal(supportAccessEnabled("true"), true)
++  assert.equal(SMM_SUPPORT_APPROVAL_MS, 15 * 60 * 1000)
++  assert.equal(SMM_SUPPORT_REQUEST_MS, 24 * 60 * 60 * 1000)
++  assert.match(src(".env.example"), /SMM_SUPPORT_ACCESS_ENABLED=false/)
++})
++test("X08 support request reasons are bounded", () => {
++  assert.equal(supportReason("   Cần hỗ trợ    kiểm tra đơn "), "Cần hỗ trợ kiểm tra đơn")
++  for (const bad of ["x", "<script>alert(1)</script>", "a".repeat(301), "line\nbreak"])
++    assert.throws(() => supportReason(bad))
++})
++test("X08 no access until APPROVED for the same admin and before expiry", () => {
++  const now = new Date("2026-11-22T00:00:00Z")
++  const grant = { status: "APPROVED", adminId: "admin-A", userId: "customer-B", requestExpiresAt: new Date("2026-11-22T00:01:00Z"), approvedUntil: new Date("2026-11-22T00:10:00Z") }
++  assert.equal(supportGrantActive(grant, "admin-A", now), true)
++  assert.equal(supportGrantActive(grant, "admin-Z", now), false)
++  assert.equal(supportGrantActive(grant, "admin-A", new Date("2026-11-22T00:10:00Z")), false)
++  assert.equal(supportGrantActive({ ...grant, status: "PENDING" }, "admin-A", now), false)
++  assert.equal(supportGrantActive({ ...grant, userId: "admin-A" }, "admin-A", now), false)
++  assert.equal(supportRequestPending({ status: "PENDING", requestExpiresAt: grant.requestExpiresAt }, now), true)
++  assert.equal(supportRequestPending({ status: "REVOKED", requestExpiresAt: grant.requestExpiresAt }, now), false)
++})
++test("X08 snapshot explicitly excludes wallet, session, password, email and target links", () => {
++  const summary = buildSmmSupportSummary({ username: "test", count: 8,
++    orders: [{ id: "id1", status: "PROCESSING", createdAt: new Date("2026-11-22Z"), money: 555, targetLink: "secret", email: "secret" }] })
++  assert.deepEqual(Object.keys(summary).sort(), ["recentSmmOrders", "totalSmmOrders", "username"])
++  assert.deepEqual(Object.keys(summary.recentSmmOrders[0]).sort(), ["createdAt", "id", "status"])
++  assert.doesNotMatch(JSON.stringify(summary), /secret|555/)
++})
++test("X08 server scopes admin requests and grants by authenticated identities", () => {
++  const service = src("src/services/smm/support-access.service.ts")
++  assert.match(service, /assertSmmAdminPermission\(adminId, "support.view"\)/)
++  assert.match(service, /adminId: oid\(adminId\)/)
++  assert.match(service, /userId: oid\(userId\)/)
++  assert.match(service, /status: "APPROVED", approvedUntil: \{ \$gt: now \}/)
++  assert.match(service, /SmmSupportViewAudit\.create/)
++  assert.match(service, /\.select\("username banned"\)/)
++  assert.match(service, /\.select\("status createdAt"\)/)
++  assert.doesNotMatch(service, /setCookie|cookies\(\)|jwt\.sign|impersonate|password:|user\.money/)
++  const userRouter = src("src/trpc/routers/smm.router.ts")
++  assert.match(userRouter, /decideSupportGrant: protectedProcedure/)
++  const adminRouter = src("src/trpc/routers/admin-smm.router.ts")
++  assert.match(adminRouter, /viewSupport: adminProcedure/)
++  assert.match(adminRouter, /"support.view"/)
++})
++test("X08 audit and unique pending request indexes present", () => {
++  const grant = src("src/models/smm-support-grant.model.ts")
++  const audit = src("src/models/smm-support-view-audit.model.ts")
++  assert.match(grant, /unique: true, partialFilterExpression: \{ status: "PENDING" \}/)
++  assert.match(grant, /auditEvents:/)
++  assert.match(grant, /expireAfterSeconds: 0/)
++  assert.match(audit, /expireAfterSeconds: 0/)
++})
++
++test("X08 customers can audit every successful support view", () => {
++  const svc = src("src/services/smm/support-access.service.ts")
++  const page = src("src/app/smm/support/page.tsx")
++  assert.match(svc, /SmmSupportViewAudit.find\(\{ userId: oid\(userId\) \}\)/)
++  assert.match(page, /Nhật ký quản trị viên đã xem/)
++})
++test("P21 staging preflight is read-only, checks tenant uniqueness and support audit TTL", () => {
++  const script = src("scripts/smm-p21-tenant-support-preflight.ts")
++  assert.match(script, /STAGING_READ_ONLY/)
++  assert.match(script, /SMM_CHECKOUT_ENABLED/)
++  assert.match(script, /partialFilterExpression/)
++  assert.match(script, /smm_support_view_audit/)
++  assert.doesNotMatch(script, /createIndex\(|syncIndexes\(|deleteMany\(|updateOne\(/)
++})

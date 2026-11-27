@@ -1,0 +1,470 @@
+diff --git a/.github/workflows/smm-p37-ephemeral-replica-set.yml b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+index c5c2ffc..b40a92c 100644
+--- a/.github/workflows/smm-p37-ephemeral-replica-set.yml
++++ b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+@@ -1,4 +1,4 @@
+-name: SMM P37 - isolated replica-set transaction smoke
++name: SMM P39 - isolated transaction and VNHOST balance-log audit
+ on:
+   workflow_dispatch:
+   pull_request:
+@@ -6,6 +6,8 @@ on:
+       - 'src/services/smm/**'
+       - 'src/lib/smm/**'
+       - 'src/models/smm-*.ts'
++      - 'src/models/user.model.ts'
++      - 'src/models/log.model.ts'
+       - 'scripts/smm-p*.ts'
+       - 'tests/smm-*.test.mjs'
+       - 'package.json'
+@@ -60,7 +62,7 @@ jobs:
+             sleep 2
+           done
+           test "$ready" -eq 1
+-      - name: Run real MongoDB transaction, rollback and competing-review QA suite
++      - name: Run real MongoDB transaction and P39 cross-ledger QA audit
+         run: npm run smm:ci:staging
+       - name: Show isolated MongoDB diagnostics on failure
+         if: failure()
+diff --git a/SMM_P39_RELEASE_NOTES.md b/SMM_P39_RELEASE_NOTES.md
+new file mode 100644
+index 0000000..7e45d06
+--- /dev/null
++++ b/SMM_P39_RELEASE_NOTES.md
+@@ -0,0 +1,11 @@
++# P39 – VNHOST V4.5.4 + SMMPANEL2: independent VNHOST balance-log CI audit
++
++- Based on P38 ZIP; unchanged source preserved byte-identically.
++- Adds separate P39 `LogBalance` auditor to verify each QA CAPTURE and REFUND has one and only one VNHOST balance-history entry with correct account, order, direction, amount and balance arithmetic.
++- Synthetic CI runner now fails if either P38 SMM journal auditor or P39 VNHOST balance-history auditor fails.
++- Creates `LogBalance` indexes before synthetic financial transactions in the disposable MongoDB CI database; workflow also watches changes to VNHOST user/log models.
++- Tests: SMM **309/309** and Marketplace **175/175** passed; **1,138 TS/TSX files** passed syntax scan; pure TypeScript helper check passed.
++- **No real MongoDB/CI PASS or NCC sandbox test was performed here.** Missing Docker/mongod/node_modules prevents integration or full application build confirmation.
++- Feature status unchanged: 29/29 partial code; 0/29 fully accepted; 29/29 still require full validation.
++
++See `docs/SMM_IMPLEMENTATION_PHASE39_PROGRESS.md`.
+diff --git a/docs/SMM_IMPLEMENTATION_PHASE39_PROGRESS.md b/docs/SMM_IMPLEMENTATION_PHASE39_PROGRESS.md
+new file mode 100644
+index 0000000..46cad63
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE39_PROGRESS.md
+@@ -0,0 +1,39 @@
++# P39 – Đối soát `LogBalance` VNHOST sau thử nghiệm MongoDB CI
++
++**Nguồn kế thừa:** `VNHOST_V454_SMM_P38_FULL_CI_LEDGER_AUDIT_LATEST_SAFE_SOURCE.zip` (2.190 file). Những file ngoài thay đổi P39 được giữ nguyên.
++
++## Phát hiện và cách xử lý
++
++Bước cuối P38 đối chiếu `SmmWalletOperation`, `SmmOrder`, `SmmDispatchAttempt`, `SmmDispatchReview`, ví và reservation. Nhưng chưa đối chiếu với **`LogBalance` sẵn có của VNHOST**, nơi lưu lịch sử tăng/giảm số dư mà các chức năng khác có thể cần đọc. Như vậy một đơn SMM có `CAPTURE`/`REFUND` đúng nhưng bị thiếu, trùng hoặc sai lịch sử VNHOST vẫn có thể khiến CI báo PASS.
++
++P39 bổ sung một audit **thuần và độc lập** `src/lib/smm/ephemeral-ci-balance-log-audit.ts`:
++
++- Đọc toàn bộ `LogBalance` của database CI synthetic và chỉ chấp nhận các log `SMM QA CAPTURE`, `SMM QA DUAL-REVIEW CAPTURE`, `SMM QA REFUND` ứng với ID đơn hợp lệ.
++- Yêu cầu **một log âm** cho mỗi `CAPTURE` đã được áp dụng; **một log dương** cho mỗi `REFUND` đã áp dụng; không có log tiền cho `RESERVE` hoặc `RELEASE`.
++- Đối chiếu chủ tài khoản, ID đơn, loại bút toán, số tiền và phương trình `moneyBefore + moneyChange = moneyAfter`; kiểm tra tổng `moneyChange` so với biến động ví.
++- Dừng CI nếu thiếu/trùng log, có log mồ côi/sai chủ hoặc khác biệt về tiền; không tự ghi đè hay tự sửa dữ liệu.
++- Chỉ trong CI synthetic, script P37/P38 tạo các index khai báo trong model `LogBalance` trước khi chạy giao dịch, ngăn việc collection chỉ được tạo lần đầu giữa transaction.
++- Workflow CI bổ sung giám sát thay đổi `user.model.ts` và `log.model.ts`.
++
++## Kết quả kiểm chứng tại môi trường này
++
++| Kiểm tra | Kết quả |
++|---|---|
++| `npm run test:smm:offline` | **309/309 đạt**, thêm 12 ca mới P39 |
++| `node --test tests/marketplace-*.test.mjs` | **175/175 đạt** |
++| `node scripts/marketplace-static-smoke.cjs` | Đạt |
++| `node scripts/marketplace-parse-check.cjs` | **1.138 file TS/TSX, 0 lỗi cú pháp** |
++| `tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --skipLibCheck src/lib/smm/ephemeral-ci-balance-log-audit.ts` | Đạt |
++| Cấu hình YAML workflow | Cần kiểm tra cú pháp trong gói P39; không tương đương chạy workflow |
++| Docker/MongoDB replica set trên môi trường hiện tại | **Không có; chưa chạy** |
++| `npm ci`, build/typecheck toàn ứng dụng | **Chưa đạt nghiệm thu**, thiếu dependencies |
++| GitHub Actions CI MongoDB thật | **Chưa có log PASS** |
++| NCC sandbox/production | **Không gọi** |
++
++## Cách nghiệm thu tiếp
++
++1. Đưa ZIP P39 lên một repository riêng không có secrets production. Khởi chạy workflow `.github/workflows/smm-p37-ephemeral-replica-set.yml` (tên file giữ tương thích); yêu cầu `npm ci`, MongoDB `rs0`, các kịch bản P24/P26/P36 và **cả hai bộ audit P38/P39** đều có kết quả PASS.
++2. Trong CI disposable, cố tình xóa, nhân đôi hoặc làm sai số tiền một `LogBalance` và xác minh workflow phải FAIL **trước khi** có `outcome: PASS`. Chạy lại trên database mới.
++3. Lưu commit SHA và log CI; kiểm thử riêng NCC sandbox sau đó. Chỉ xem xét nghiệm thu chức năng khi có bằng chứng giao dịch tích hợp và kiểm thử an toàn, không dùng số lượng unit tests thay thế.
++
++**Trạng thái 29 mục:** 29/29 đã có mã một phần; 0/29 đã nghiệm thu đầy đủ; 29 mục còn cần hoàn thiện/nghiệm thu. P39 vẫn là bản QA, không mở checkout hoặc gửi NCC production.
+diff --git a/docs/SMM_P39_STATUS_29.md b/docs/SMM_P39_STATUS_29.md
+new file mode 100644
+index 0000000..1a916e0
+--- /dev/null
++++ b/docs/SMM_P39_STATUS_29.md
+@@ -0,0 +1,75 @@
++# Trạng thái VNHOST + SMM sau P38
++
++**Tổng cộng 29 chức năng: 29 có mã triển khai một phần, 0 chưa bắt đầu, 0 đã nghiệm thu 100%, 29 còn phải hoàn thiện/nghiệm thu.** Không đồng nhất “đã có code” với “đã hoàn thành”.
++
++| Mã | Chức năng | Trạng thái và phụ thuộc nghiệm thu |
++|---|---|---|
++| C01 | NCC SMMv2 | Một phần; NCC sandbox và secrets thật chưa nghiệm thu |
++| C02 | Đồng bộ dịch vụ | Một phần; đã viết transaction nguyên tử và smoke rollback, nhưng chưa chạy trên replica set staging |
++| C03 | Giá/lợi nhuận | Một phần; đối chiếu giá vốn NCC thật chưa xong |
++| C04 | Giao diện đặt đơn | Một phần; checkout production đang tắt |
++| C05 | Thanh toán ví VNHOST | Một phần; P31 thêm kiểm tra định danh sổ ví QA; P32 siết duyệt UNKNOWN; P33 chặn hoàn tất/đọc lại nếu thiếu, trùng hoặc sai bút toán CAPTURE/RELEASE/REFUND; MongoDB staging và checkout thật chưa nghiệm thu |
++| C06 | Đối soát và hoàn tiền | Một phần; P31 siết kiểm toán tiền; P32 chặn duyệt UNKNOWN nếu sai send-intent/worker; P33 xác minh chứng cứ ví/worker trước xử lý và khi đọc lại kết quả; status NCC/hoàn tiền thực chưa nghiệm thu; P29 có audit QA hậu mãi |
++| C07 | Cancel và Refill | Một phần; P28 QA intent, P29 audit chỉ đọc; chưa gọi NCC thật |
++| C08 | Quản lý đơn SMM | Một phần; workflow admin hoàn chỉnh chưa nghiệm thu |
++| C09 | API SMMv2 đại lý | Một phần; chỉ đọc, chưa có add/cancel/refill thật |
++| C10 | Báo cáo doanh thu/lợi nhuận | Một phần; giá vốn chưa quyết toán NCC |
++| A01 | Lên lịch | Một phần; mới xem trước, chưa có worker thật |
++| A02 | Dripfeed | Một phần; chưa có batch settlement |
++| A03 | Bulk nhiều link | Một phần; chỉ xem trước |
++| A04 | AI bình luận | Một phần; bản nháp, chưa test provider thật |
++| A05 | Giá theo hạng khách | Một phần; checkout snapshot chưa nghiệm thu |
++| A06 | AI chat | Một phần; chưa test AI thật |
++| A07 | Thông báo Email/Telegram | Một phần; outbox chưa nối live |
++| A08 | Coupon/Affiliate | Một phần; chưa consume và quyết toán live |
++| A09 | Ticket nâng cao | Một phần; chưa nghiệm thu tích hợp Ticket/AI |
++| A10 | Import dữ liệu cũ | Một phần; staging chưa chạy |
++| A11 | Child Panel | Một phần; chưa cấp DNS/SSL/checkout tenant |
++| A12 | Admin API | Một phần; chỉ ghi yêu cầu rà soát QA |
++| X02 | Đa tiền tệ | Một phần; chủ yếu hiển thị trong SMM |
++| X03 | Đa ngôn ngữ | Một phần; chỉ màn hình SMM chọn lọc |
++| X04 | RBAC Admin | Một phần; chưa triển khai/kiểm chứng rộng toàn VNHOST |
++| X05 | Bảo mật phiên | Một phần; chưa ngắt mọi WebSocket đang mở |
++| X06 | Menu/theme động | Một phần; chỉ vùng SMM |
++| X07 | Log/UTM | Một phần; TTL UTM, chưa dọn toàn hệ thống |
++| X08 | Admin hỗ trợ khách | Một phần; chỉ xem khi đồng ý, chưa nghiệm thu DB/RBAC |
++
++**P31:** Bộ kiểm toán QA tài chính (C05/C06) đối chiếu thêm orderId, userId, businessKey của từng bút toán, quyền sở hữu send-intent và hai admin, kiểm tra unique index (chỉ đọc), không đổi số nghiệm thu. C02 P30 vẫn chưa chạy staging rollback. P30 vẫn không mở gửi NCC thật hay giao dịch ví production.
++
++
++**P32:** Bổ sung kiểm soát NGAY TRONG transaction duyệt UNKNOWN QA: xác thực chủ đơn/chủ ví/NCC, trạng thái worker kết thúc, dấu claim, thời điểm ghi kết quả và chưa có bút toán terminal. Lệnh duyệt lặp phải đối chiếu bút toán CAPTURE/RELEASE đã có, đúng người, đúng khoá và chỉ có một bút toán. Không mở NCC/checkout production. **Nghiệm thu vẫn 0/29.**
++
++
++**P33:** Thêm fence trong transaction QA tại `qaSimulateSmmDispatchResult` cho cả xử lý lần đầu và kết quả idempotent: định danh đơn/chủ ví/NCC; một khoản RESERVE; không có CAPTURE/RELEASE/REFUND trước khi xử lý; bằng chứng CAPTURE/RELEASE hợp lệ khi lặp; hoàn tiền PARTIAL/CANCELED hợp lệ; dấu worker và thời điểm. Bổ sung smoke staging mới (chưa chạy MongoDB thật). Không có NCC HTTP, không bật thanh toán production. **Nghiệm thu 0/29.**
++
++
++**P34:** Đã bổ sung fence tài chính cho bước cách ly worker QA `CLAIMED` bị treo; xác thực một RESERVE, không có CAPTURE/RELEASE/REFUND, đúng orderId/userId/providerId, dấu claim và thời điểm trong một transaction. Có công cụ staging chỉ đọc báo cáo worker treo và lệnh cách ly thủ công từng đơn, mặc định khóa. Chưa chạy MongoDB staging thật, NCC thật hoặc build toàn dự án. **Vẫn 0/29 nghiệm thu đầy đủ.**
++
++
++## Bổ sung P35
++
++P35 siết C05/C06: kiểm tra **toàn bộ sổ tiền** (một RESERVE, đúng chủ/đơn, không có dòng lạ) trước khi quyết toán UNKNOWN và chứng cứ REFUND/trạng thái ví khi lặp lại phê duyệt. **Chưa có thử nghiệm MongoDB staging thật hoặc NCC sandbox**, do đó **0/29 chức năng nghiệm thu đầy đủ**.
++
++## Bổ sung P36
++
++Đã bổ sung chốt kiểm tra **unique index thực tế, đầy đủ và không partial/sparse** trước giao dịch duyệt `UNKNOWN_UPSTREAM` (C05/C06), cùng fault injection sau khi ghi toàn bộ state trong transaction và staging smoke cho **3 admin: 1 đề xuất, 2 cạnh tranh phê duyệt**. Các thay đổi này mới được kiểm chứng bằng 276 kiểm thử SMM offline và 175 Marketplace; chưa chạy MongoDB replica set staging hay NCC sandbox. **Vẫn 29/29 có mã một phần, 0/29 nghiệm thu đầy đủ, 29 cần hoàn thiện/nghiệm thu.**
++
++
++## Bổ sung P37 – Bài kiểm thử MongoDB replica set CI có thể chạy độc lập
++
++P37 cung cấp một workflow GitHub Actions tạo **MongoDB replica set `rs0` trong container cục bộ**, dựng fixture QA hoàn toàn giả và chạy các kịch bản P24 (4 kết quả NCC giả), P26 (cạnh tranh giữ tiền và rollback), P36 (3 Admin cạnh tranh và rollback sau ghi sổ). Trước khi kết nối DB, script từ chối mọi URI không phải `127.0.0.1:27017/vnhost_smm_ci_staging`, chế độ production và thiếu ACK CI. Không cần dữ liệu hoặc khóa NCC production. Bài test được thiết kế chạy trong CI và **chưa có biên bản chạy GitHub Actions/MongoDB thật**.
++
++**Tổng trạng thái giữ nguyên:** 29/29 có mã một phần; 0/29 nghiệm thu đầy đủ; 29/29 còn cần hoàn thiện/kiểm chứng.
++
++## Bổ sung P38 – Kiểm toán CI toàn bộ từng đơn QA
++
++P38 bổ sung logic thuần `auditSmmP38CiSnapshot` và nối vào bước cuối workflow P37. Bước này kiểm soát **từng** đơn, bút toán ví, khoản giữ, bản ghi gửi NCC, bằng chứng hai Admin, các bản ghi mồ côi, tổng số dư bị trừ và tổng số dư còn giữ trên database tổng hợp. Bộ thử gồm **297/297 SMM** và **175/175 Marketplace** đạt, nhưng chưa có kết quả workflow MongoDB chạy thật. Kết luận không đổi: **29/29 có mã một phần; 0/29 nghiệm thu đầy đủ; 29/29 cần hoàn thiện/nghiệm thu**.
++
++
++## Bổ sung P39 – Đối soát độc lập `LogBalance` gốc VNHOST
++
++P39 thêm bước kiểm toán thứ hai trong **cùng workflow MongoDB CI synthetic**. Sau khi P38 đối chiếu từng đơn, bút toán SMM và số dư, P39 đọc `LogBalance` của VNHOST để yêu cầu **đúng một bản ghi trừ tiền cho mỗi CAPTURE và đúng một bản ghi hoàn tiền cho mỗi REFUND**. Các log phải đúng chủ ví/đơn, đúng dấu tiền, `moneyBefore + moneyChange = moneyAfter` và tổng biến động bằng `money - initialMoney`. Phát hiện log mồ côi, trùng, sai định dạng hoặc log không dự kiến trong database CI. Các bản ghi QA thử nghiệm không bị sửa hoặc xóa.
++
++**Kết quả tại môi trường soạn mã:** 309/309 kiểm thử SMM offline, 175/175 kiểm thử Marketplace, 1.138 TS/TSX qua quét cú pháp; helper TypeScript thuần đạt. **Chưa chạy MongoDB replica set thật, workflow GitHub Actions hay NCC sandbox** vì môi trường hiện không có Docker/MongoDB và dependencies đầy đủ.
++
++**Giữ nguyên:** 29/29 có mã một phần; **0/29 hoàn thành và nghiệm thu đầy đủ**; 29/29 cần hoàn thiện/kiểm chứng. Không mở checkout production hay lệnh ghi NCC.
+diff --git a/docs/SMM_PHASE39_CHANGED_FILES.md b/docs/SMM_PHASE39_CHANGED_FILES.md
+new file mode 100644
+index 0000000..4d4eff3
+--- /dev/null
++++ b/docs/SMM_PHASE39_CHANGED_FILES.md
+@@ -0,0 +1,16 @@
++# P39 – Danh sách thay đổi so với ZIP P38
++
++Các file dưới đây là toàn bộ thay đổi dự kiến so với `VNHOST_V454_SMM_P38_FULL_CI_LEDGER_AUDIT_LATEST_SAFE_SOURCE.zip` (không tính file bản vá và manifest sinh ra sau):
++
++1. `.github/workflows/smm-p37-ephemeral-replica-set.yml` — đổi nhãn workflow, watch cả user/log models.
++2. `scripts/smm-p37-ephemeral-ci-integration.ts` — tạo indexes LogBalance trước smoke; đọc nhật ký ví VNHOST; gọi audit P39 trước PASS.
++3. `src/lib/smm/ephemeral-ci-balance-log-audit.ts` — helper thuần kiểm chứng lịch sử tiền VNHOST.
++4. `tests/smm-p39-ci-balance-log-audit.test.mjs` — 12 ca kiểm thử đúng/sai, bao gồm thiếu/trùng log, sai chủ và số tiền.
++5. `docs/SMM_IMPLEMENTATION_PHASE39_PROGRESS.md` — báo cáo kỹ thuật và các giới hạn.
++6. `docs/SMM_P39_STATUS_29.md` — bảng 29 tính năng và ghi chú P39.
++7. `SMM_P39_RELEASE_NOTES.md` — release notes.
++8. `docs/SMM_PHASE39_CHANGED_FILES.md` — danh sách thay đổi này.
++
++`docs/SMM_PHASE39_DELTA_SOURCE_CHANGES.patch` và `docs/SMM_PHASE39_SHA256_MANIFEST.txt` được tạo sau, không tự bao gồm trong bản vá để tránh vòng lặp.
++
++**Tuyệt đối không đưa `.env` thật, private key, SQL dữ liệu khách, hoặc node_modules vào ZIP.**
+diff --git a/scripts/smm-p37-ephemeral-ci-integration.ts b/scripts/smm-p37-ephemeral-ci-integration.ts
+index 2b2fb32..35ad4ff 100644
+--- a/scripts/smm-p37-ephemeral-ci-integration.ts
++++ b/scripts/smm-p37-ephemeral-ci-integration.ts
+@@ -27,8 +27,10 @@ import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
+ import { SmmDispatchAttempt } from "../src/models/smm-dispatch-attempt.model"
+ import { SmmDispatchReview } from "../src/models/smm-dispatch-review.model"
+ import { User } from "../src/models/user.model"
++import { LogBalance } from "../src/models/log.model"
+ import { assertDispatchQaGate } from "../src/services/smm/dispatch-qa.service"
+ import { auditSmmP38CiSnapshot, SMM_EPHEMERAL_CI_INITIAL_MONEY } from "../src/lib/smm/ephemeral-ci-audit"
++import { auditSmmP39CiBalanceLogs } from "../src/lib/smm/ephemeral-ci-balance-log-audit"
+ 
+ function check(value: unknown, message: string): asserts value {
+   if (!value) throw new Error(message)
+@@ -67,7 +69,7 @@ async function main() {
+   // The application itself MUST run against actual unique indexes. Creating
+   // them is part of disposable CI fixture provisioning, not the QA services.
+   for (const model of [User, SmmProvider, SmmCategory, SmmService, SmmOrder,
+-    SmmWalletOperation, SmmDispatchAttempt, SmmDispatchReview]) await model.createIndexes()
++    SmmWalletOperation, SmmDispatchAttempt, SmmDispatchReview, LogBalance]) await model.createIndexes()
+   await assertDispatchQaGate()
+ 
+   const nonce = randomUUID().replaceAll("-", "").slice(0, 12)
+@@ -119,15 +121,16 @@ async function main() {
+   // P38: audit EVERY synthetic order, journal entry, send-intent and review.
+   // Comparing heldMoney alone could hide incorrect captures/refunds, foreign
+   // journal owners or orphan records while still printing a false PASS.
+-  const [allOrders, operations, attempts, reviews, wallet] = await Promise.all([
++  const [allOrders, operations, attempts, reviews, wallet, balanceLogs] = await Promise.all([
+     SmmOrder.find({}).lean(),
+     SmmWalletOperation.find({}).lean(),
+     SmmDispatchAttempt.find({}).lean(),
+     SmmDispatchReview.find({}).lean(),
+     User.findById(customer).select("money reservedMoney balanceReservations").lean(),
++    LogBalance.find({}).limit(1_501).lean(),
+   ])
+   check(wallet, "P38 final fixture wallet missing")
+-  const report = auditSmmP38CiSnapshot({
++  const snapshot = {
+     expectedUserId: customer, expectedProviderId: String(provider._id),
+     expectedServiceId: serviceId, initialMoney: SMM_EPHEMERAL_CI_INITIAL_MONEY,
+     wallet: { money: wallet.money, reservedMoney: wallet.reservedMoney,
+@@ -147,11 +150,19 @@ async function main() {
+       state: row.state, decision: row.decision,
+       proposedBy: String(row.proposedBy),
+       approvedBy: row.approvedBy ? String(row.approvedBy) : null })),
+-  })
++  }
++  const report = auditSmmP38CiSnapshot(snapshot)
+   check(report.errors.length === 0, `P38 full CI ledger audit failed: ${report.errors.join(",")}`)
++  const balanceLogReport = auditSmmP39CiBalanceLogs(snapshot, balanceLogs.map(row => ({
++    userId: String(row.userId), content: row.content, moneyBefore: row.moneyBefore,
++    moneyChange: row.moneyChange, moneyAfter: row.moneyAfter,
++  })))
++  check(balanceLogReport.errors.length === 0,
++    `P39 VNHOST LogBalance audit failed: ${balanceLogReport.errors.join(",")}`)
+   console.log(JSON.stringify({ p38: "full-ephemeral-ledger-audit", mongoReplicaSet: "rs0",
+     qaOrdersAudited: report.auditedOrders, journalRowsAudited: report.auditedOperations,
+-    supplierCallsMade: 0, expectedMoney: report.expectedMoney,
++    supplierCallsMade: 0, vnhostBalanceLogsAudited: balanceLogReport.checkedLogs,
++    expectedMoney: report.expectedMoney,
+     expectedReservedMoney: report.expectedReservedMoney,
+     outcome: "PASS", productionValidated: false }, null, 2))
+ }
+diff --git a/src/lib/smm/ephemeral-ci-balance-log-audit.ts b/src/lib/smm/ephemeral-ci-balance-log-audit.ts
+new file mode 100644
+index 0000000..975c26f
+--- /dev/null
++++ b/src/lib/smm/ephemeral-ci-balance-log-audit.ts
+@@ -0,0 +1,83 @@
++/**
++ * P39: independent, pure verification of the existing VNHOST LogBalance book
++ * after an ephemeral MongoDB CI transaction run. The SMM journal and the
++ * wallet balance can agree even if VNHOST's ordinary balance history is wrong.
++ * Never repairs money, writes a document, or calls a supplier.
++ */
++import type { P38CiSnapshot, P38Op } from "./ephemeral-ci-audit"
++
++export type P39BalanceLog = {
++  userId: string
++  content: string
++  moneyBefore: number
++  moneyChange: number
++  moneyAfter: number
++}
++
++export type P39BalanceLogAudit = {
++  checkedLogs: number
++  expectedLogCount: number
++  totalLoggedChange: number
++  errors: string[]
++}
++
++export function auditSmmP39CiBalanceLogs(
++  snapshot: P38CiSnapshot,
++  logs: readonly P39BalanceLog[],
++): P39BalanceLogAudit {
++  const errors = new Set<string>()
++  const issue = (code: string) => { errors.add(code) }
++  const orders = new Map(snapshot.orders.map(order => [order.id.toLowerCase(), order]))
++  const entriesByOrder = new Map<string, P39BalanceLog[]>()
++  const userId = snapshot.expectedUserId.toLowerCase()
++  let totalLoggedChange = 0
++  let expectedLogCount = 0
++
++  if (logs.length > 1_500 || snapshot.orders.length > 500) issue("LOG_FIXTURE_SIZE_INVALID")
++  for (const row of logs) {
++    const match = /^SMM QA (CAPTURE|DUAL-REVIEW CAPTURE|REFUND) ([a-f\d]{24})$/i.exec(row.content)
++    if (!match) { issue("UNEXPECTED_CI_BALANCE_LOG"); continue }
++    const orderId = match[2].toLowerCase()
++    if (!orders.has(orderId)) issue("ORPHAN_CI_BALANCE_LOG")
++    if (row.userId.toLowerCase() !== userId) issue("CI_BALANCE_LOG_OWNER_MISMATCH")
++    if (![row.moneyBefore, row.moneyChange, row.moneyAfter].every(Number.isSafeInteger) ||
++        row.moneyBefore < 0 || row.moneyAfter < 0 ||
++        row.moneyBefore + row.moneyChange !== row.moneyAfter) issue("CI_BALANCE_LOG_ARITHMETIC")
++    totalLoggedChange += row.moneyChange
++    const previous = entriesByOrder.get(orderId) ?? []
++    previous.push(row)
++    entriesByOrder.set(orderId, previous)
++  }
++
++  for (const [orderId, order] of orders) {
++    const operations = snapshot.operations.filter(op => op.orderId.toLowerCase() === orderId)
++    const applied = (kind: P38Op["kind"]) => operations.filter(op => op.kind === kind && op.status === "APPLIED")
++    const capture = applied("CAPTURE")
++    const refund = applied("REFUND")
++    const byKind = entriesByOrder.get(orderId) ?? []
++    const captureLogs = byKind.filter(log => /^SMM QA (CAPTURE|DUAL-REVIEW CAPTURE) /i.test(log.content))
++    const refundLogs = byKind.filter(log => /^SMM QA REFUND /i.test(log.content))
++    const captureExpected = order.chargedVnd > 0 ? 1 : 0
++    const refundExpected = order.refundedVnd > 0 ? 1 : 0
++    expectedLogCount += captureExpected + refundExpected
++    if (captureLogs.length !== captureExpected || capture.length !== captureExpected) issue("CI_CAPTURE_LOG_COUNT")
++    if (refundLogs.length !== refundExpected || refund.length !== refundExpected) issue("CI_REFUND_LOG_COUNT")
++    if (captureLogs.some(log => log.moneyChange !== -order.chargedVnd) ||
++        capture.some(op => op.amountVnd !== order.chargedVnd)) issue("CI_CAPTURE_LOG_AMOUNT")
++    if (refundLogs.some(log => log.moneyChange !== order.refundedVnd) ||
++        refund.some(op => op.amountVnd !== order.refundedVnd)) issue("CI_REFUND_LOG_AMOUNT")
++  }
++  if (logs.length !== expectedLogCount) issue("CI_BALANCE_LOG_TOTAL_COUNT")
++  if (!Number.isSafeInteger(totalLoggedChange) ||
++      !Number.isSafeInteger(snapshot.wallet.money) ||
++      !Number.isSafeInteger(snapshot.initialMoney) ||
++      snapshot.initialMoney + totalLoggedChange !== snapshot.wallet.money) {
++    issue("CI_BALANCE_LOG_NET_CHANGE")
++  }
++  return {
++    checkedLogs: logs.length,
++    expectedLogCount,
++    totalLoggedChange,
++    errors: [...errors].sort(),
++  }
++}
+diff --git a/tests/smm-p39-ci-balance-log-audit.test.mjs b/tests/smm-p39-ci-balance-log-audit.test.mjs
+new file mode 100644
+index 0000000..62ad892
+--- /dev/null
++++ b/tests/smm-p39-ci-balance-log-audit.test.mjs
+@@ -0,0 +1,117 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { auditSmmP39CiBalanceLogs } from '../src/lib/smm/ephemeral-ci-balance-log-audit.ts'
++import { auditSmmP38CiSnapshot, SMM_EPHEMERAL_CI_INITIAL_MONEY } from '../src/lib/smm/ephemeral-ci-audit.ts'
++
++const user = '111111111111111111111111'
++const provider = '222222222222222222222222'
++const service = '333333333333333333333333'
++const id = i => i.toString(16).padStart(24, '0')
++function fixture() {
++  const orders = [], operations = [], attempts = [], reviews = [], logs = []
++  const balanceReservations = {}
++  let money = SMM_EPHEMERAL_CI_INITIAL_MONEY
++  let reservedMoney = 0
++  for(let i=1; i<=10; i++) {
++    const orderId=id(i), amount=100+i
++    const status=i <= 3 ? 'COMPLETED' : i <= 5 ? 'PARTIAL' : i === 6 ? 'CANCELED' :
++      i <= 8 ? 'REJECTED' : 'UNKNOWN_UPSTREAM'
++    const charge=['COMPLETED','PARTIAL','CANCELED'].includes(status) ? amount : 0
++    const refund=status==='CANCELED' ? amount : status==='PARTIAL' ? 40 : 0
++    const action = (label, change) => {
++      const before = money
++      money += change
++      logs.push({userId:user, content:`SMM QA ${label} ${orderId}`,
++        moneyBefore:before, moneyChange:change, moneyAfter:money})
++    }
++    if(charge) action(i===3?'DUAL-REVIEW CAPTURE':'CAPTURE', -charge)
++    if(refund) action('REFUND',refund)
++    if(status==='UNKNOWN_UPSTREAM') reservedMoney+=amount
++    balanceReservations[orderId]={amount,status:status==='UNKNOWN_UPSTREAM'?'reserved':
++      status==='REJECTED'?'released':'consumed'}
++    orders.push({id:orderId,userId:user,providerId:provider,serviceId:service,
++      qaSandbox:true,status,reservedVnd:amount,chargedVnd:charge,refundedVnd:refund})
++    operations.push({orderId,userId:user,businessKey:`smm:${orderId}:RESERVE`,
++      kind:'RESERVE',status:'APPLIED',amountVnd:amount})
++    if(charge) operations.push({orderId,userId:user,businessKey:`smm:${orderId}:CAPTURE`,
++      kind:'CAPTURE',status:'APPLIED',amountVnd:amount})
++    if(status==='REJECTED')operations.push({orderId,userId:user,businessKey:`smm:${orderId}:RELEASE`,
++      kind:'RELEASE',status:'APPLIED',amountVnd:amount})
++    if(refund) operations.push({orderId,userId:user,businessKey:`smm:${orderId}:REFUND:terminal`,
++      kind:'REFUND',status:'APPLIED',amountVnd:refund})
++    const phase=charge?'ACCEPTED':status==='REJECTED'?'REJECTED':'UNKNOWN'
++    const attemptToken=`p39-attempt-${i}`
++    attempts.push({orderId,userId:user,providerId:provider,attemptToken,phase,
++      workerState:status==='UNKNOWN_UPSTREAM'?'REVIEW_REQUIRED':'DONE',supplierRequestSent:false})
++    if(status==='UNKNOWN_UPSTREAM') reviews.push({orderId,attemptToken,
++      state:'PENDING',decision:'ACCEPTED',proposedBy:'444444444444444444444444',approvedBy:null})
++  }
++  return {snapshot:{expectedUserId:user,expectedProviderId:provider,expectedServiceId:service,
++    initialMoney:SMM_EPHEMERAL_CI_INITIAL_MONEY,wallet:{money,reservedMoney,balanceReservations},
++    orders,operations,attempts,reviews},logs}
++}
++const errors = data => auditSmmP39CiBalanceLogs(data.snapshot,data.logs).errors
++const rejects=(data,code)=>assert.ok(errors(data).includes(code),`${code} absent: ${errors(data)}`)
++
++test('P39 full legitimate fixture: VNHOST LogBalance and SMM journals match',()=>{
++  const data=fixture()
++  assert.deepEqual(auditSmmP38CiSnapshot(data.snapshot).errors,[])
++  const result=auditSmmP39CiBalanceLogs(data.snapshot,data.logs)
++  assert.deepEqual(result.errors,[])
++  assert.equal(result.checkedLogs,9)
++  assert.equal(result.expectedLogCount,9)
++  assert.equal(result.totalLoggedChange,data.snapshot.wallet.money-data.snapshot.initialMoney)
++})
++test('P39 detects omitted capture log even if SMM journal and wallet still agree',()=>{
++  const d=fixture();d.logs.splice(0,1)
++  assert.deepEqual(auditSmmP38CiSnapshot(d.snapshot).errors,[])
++  rejects(d,'CI_CAPTURE_LOG_COUNT')
++})
++test('P39 detects duplicate capture log',()=>{
++  const d=fixture();d.logs.push({...d.logs[0]})
++  rejects(d,'CI_CAPTURE_LOG_COUNT')
++  rejects(d,'CI_BALANCE_LOG_TOTAL_COUNT')
++})
++test('P39 detects refund receipt missing from existing VNHOST LogBalance',()=>{
++  const d=fixture();d.logs=d.logs.filter(row=>!row.content.includes('REFUND'))
++  rejects(d,'CI_REFUND_LOG_COUNT')
++})
++test('P39 refuses a balance log belonging to a different user',()=>{
++  const d=fixture();d.logs[0].userId='aaaaaaaaaaaaaaaaaaaaaaaa'
++  rejects(d,'CI_BALANCE_LOG_OWNER_MISMATCH')
++})
++test('P39 refuses orphan LogBalance from unknown order even with valid amount',()=>{
++  const d=fixture();d.logs.push({...d.logs[0],content:`SMM QA CAPTURE ${id(99)}`})
++  rejects(d,'ORPHAN_CI_BALANCE_LOG')
++})
++test('P39 refuses non-SMM financial log in isolated fixture',()=>{
++  const d=fixture();d.logs.push({...d.logs[0],content:'VNHOST transfer (not SMM)'})
++  rejects(d,'UNEXPECTED_CI_BALANCE_LOG')
++})
++test('P39 checks each before + change = after, even if net sum is correct',()=>{
++  const d=fixture();d.logs[0].moneyBefore+=1
++  rejects(d,'CI_BALANCE_LOG_ARITHMETIC')
++})
++test('P39 detects wrong capture amount and net movement',()=>{
++  const d=fixture();d.logs[0].moneyChange=-12
++  d.logs[0].moneyAfter=d.logs[0].moneyBefore-12
++  rejects(d,'CI_CAPTURE_LOG_AMOUNT')
++  rejects(d,'CI_BALANCE_LOG_NET_CHANGE')
++})
++test('P39 refuses forged refund amount',()=>{
++  const d=fixture();const row=d.logs.find(x=>x.content.includes('REFUND'))
++  row.moneyChange=5;row.moneyAfter=row.moneyBefore+5
++  rejects(d,'CI_REFUND_LOG_AMOUNT')
++})
++test('P39 requires a corresponding APPLIED SMM journal for each money log',()=>{
++  const d=fixture();d.snapshot.operations.find(x=>x.kind==='CAPTURE').status='FAILED'
++  rejects(d,'CI_CAPTURE_LOG_COUNT')
++})
++test('P39 validates CI runner fetches all VNHOST balance history and fails before PASS',()=>{
++  const src=readFileSync(new URL('../scripts/smm-p37-ephemeral-ci-integration.ts',import.meta.url),'utf8')
++  assert.match(src,/LogBalance\.find\(\{\}\)/)
++  assert.match(src,/LogBalance\]\) await model\.createIndexes\(\)/)
++  assert.ok(src.indexOf('auditSmmP39CiBalanceLogs(') < src.indexOf('outcome: "PASS"'))
++  assert.ok(src.indexOf('check(balanceLogReport.errors.length === 0') < src.indexOf('outcome: "PASS"'))
++})

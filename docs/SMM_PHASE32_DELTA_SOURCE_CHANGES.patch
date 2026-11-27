@@ -1,0 +1,241 @@
+--- a/src/lib/smm/unknown-review-qa.ts
++++ b/src/lib/smm/unknown-review-qa.ts
+@@ -34,6 +34,66 @@
+     input.reservedVnd > 0 && input.chargedVnd === 0 && input.refundedVnd === 0
+ }
+ 
++/**
++ * P32: This is a LAST-MILE settlement fence, not merely an audit warning.
++ * Evaluate it inside the same snapshot transaction as the two-admin decision.
++ * A synthetic timeout can only be resolved if its immutable intent belongs to
++ * the held order and its one-shot worker has finished/quarantined the attempt.
++ */
++export function smmUnknownSettlementEvidenceIntact(input: {
++  orderId: string; userId: string; providerId: string
++  attemptOrderId: string; attemptUserId: string; attemptProviderId: string
++  attemptToken: string; attemptPhase: string; workerState: string
++  supplierRequestSent: boolean
++  resultRecordedAt?: Date | null; workerFinalizedAt?: Date | null
++  workerClaimToken?: string | null; workerClaimedAt?: Date | null
++  pollPausedForReview: boolean; nextProviderPollAt?: Date | null
++  existingSettlementRows: number
++}): boolean {
++  const validId = (value: string) => /^[a-f0-9]{24}$/i.test(value)
++  const validDate = (value: Date | null | undefined) =>
++    value instanceof Date && Number.isFinite(value.getTime())
++  if (![input.orderId, input.userId, input.providerId].every(validId) ||
++      input.orderId.toLowerCase() !== input.attemptOrderId?.toLowerCase() ||
++      input.userId.toLowerCase() !== input.attemptUserId?.toLowerCase() ||
++      input.providerId.toLowerCase() !== input.attemptProviderId?.toLowerCase() ||
++      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input.attemptToken) ||
++      input.attemptPhase !== "UNKNOWN" || input.workerState !== "REVIEW_REQUIRED" ||
++      input.supplierRequestSent !== false || input.pollPausedForReview !== true ||
++      input.nextProviderPollAt != null || input.existingSettlementRows !== 0 ||
++      !validDate(input.resultRecordedAt) || !validDate(input.workerFinalizedAt)) return false
++  // A claimed worker must have a timestamp, and a manually simulated timeout
++  // must not contain a partial, unverifiable claim. Never reset it to PENDING.
++  if (input.workerClaimToken) {
++    return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input.workerClaimToken) &&
++      validDate(input.workerClaimedAt) &&
++      input.workerClaimedAt!.getTime() <= input.workerFinalizedAt!.getTime()
++  }
++  return input.workerClaimToken == null && input.workerClaimedAt == null
++}
++
++/** Repeating an approved decision only confirms existing money evidence. */
++export function smmUnknownPriorSettlementIntact(input: {
++  decision: SmmQaReviewDecision; orderId: string; userId: string; providerId: string
++  attemptOrderId: string; attemptUserId: string; attemptProviderId: string
++  attemptPhase: string; workerState: string; supplierRequestSent: boolean
++  journalOrderId?: string; journalUserId?: string; journalKey?: string
++  journalKind?: string; journalStatus?: string; journalAmount?: number
++  reservedVnd: number; captureOrReleaseRows: number
++}): boolean {
++  const expectedKind = input.decision === "ACCEPTED" ? "CAPTURE" : "RELEASE"
++  return input.attemptOrderId === input.orderId &&
++    input.attemptUserId === input.userId && input.attemptProviderId === input.providerId &&
++    input.attemptPhase === input.decision && input.workerState === "DONE" &&
++    input.supplierRequestSent === false &&
++    input.journalOrderId === input.orderId && input.journalUserId === input.userId &&
++    input.journalKey === `smm:${input.orderId}:${expectedKind}` &&
++    input.journalKind === expectedKind && input.journalStatus === "APPLIED" &&
++    input.captureOrReleaseRows === 1 &&
++    Number.isSafeInteger(input.reservedVnd) && input.reservedVnd > 0 &&
++    input.journalAmount === input.reservedVnd
++}
++
+ export function smmCanApproveUnknownReview(input: {
+   proposerId: string
+   approverId: string
+--- a/src/services/smm/unknown-review-qa.service.ts
++++ b/src/services/smm/unknown-review-qa.service.ts
+@@ -16,6 +16,7 @@
+ import {
+   smmUnknownReviewQaAllowed, smmValidateUnknownReviewEvidence,
+   smmCanReviewUnknown, smmCanApproveUnknownReview,
++  smmUnknownSettlementEvidenceIntact, smmUnknownPriorSettlementIntact,
+   type SmmQaReviewDecision,
+ } from "@/lib/smm/unknown-review-qa"
+ 
+@@ -81,6 +82,22 @@
+     reservedVnd: order.reservedVnd, chargedVnd: order.chargedVnd,
+     refundedVnd: order.refundedVnd, hasUpstreamId: Boolean(order.upstreamOrderId),
+   })) throw new Error("Đơn không ở trạng thái UNKNOWN sandbox cần đối soát")
++  // Read settlement evidence in the SAME snapshot as the wallet and the order.
++  // Even a single prior CAPTURE/RELEASE/REFUND blocks a new settlement.
++  const existingSettlementRows = await SmmWalletOperation.countDocuments({
++    orderId, kind: { $in: ["CAPTURE", "RELEASE", "REFUND"] },
++  }).session(session)
++  if (!smmUnknownSettlementEvidenceIntact({
++    orderId: String(orderId), userId: String(order.userId), providerId: String(order.providerId),
++    attemptOrderId: String(attempt.orderId), attemptUserId: String(attempt.userId),
++    attemptProviderId: String(attempt.providerId), attemptToken: attempt.attemptToken,
++    attemptPhase: attempt.phase, workerState: attempt.workerState,
++    supplierRequestSent: attempt.supplierRequestSent,
++    resultRecordedAt: attempt.resultRecordedAt, workerFinalizedAt: attempt.workerFinalizedAt,
++    workerClaimToken: attempt.workerClaimToken, workerClaimedAt: attempt.workerClaimedAt,
++    pollPausedForReview: Boolean(order.pollPausedForReview),
++    nextProviderPollAt: order.nextProviderPollAt, existingSettlementRows,
++  })) throw new Error("Send-intent, trạng thái worker hoặc sổ quyết toán UNKNOWN QA sai lệch")
+   const reserve = await SmmWalletOperation.findOne({
+     businessKey: `smm:${orderId}:RESERVE`, orderId, userId: order.userId,
+     kind: "RESERVE", amountVnd: order.reservedVnd, status: "APPLIED",
+@@ -92,6 +109,9 @@
+   }).session(session).select("money reservedMoney")
+   if (!wallet) throw new Error("Không tìm thấy tiền giữ cho đơn UNKNOWN")
+   assertSafeWallet(wallet.money, wallet.reservedMoney)
++  if (wallet.reservedMoney < order.reservedVnd) {
++    throw new Error("Tổng tiền đang giữ nhỏ hơn khoản giữ của đơn UNKNOWN")
++  }
+   return { order, attempt }
+ }
+ 
+@@ -157,6 +177,26 @@
+       if (!order || (order.status !== expected && !settledLater)) {
+         throw new Error("Trạng thái đơn không khớp bản duyệt")
+       }
++      const attempt = await SmmDispatchAttempt.findOne({ orderId }).session(session)
++      const kind = input.decision === "ACCEPTED" ? "CAPTURE" : "RELEASE"
++      const journal = await SmmWalletOperation.findOne({ orderId, kind }).session(session)
++      // Exactly one terminal debit/release is allowed; a later REFUND is a
++      // separate lifecycle event and does not make repeat approval unsafe.
++      const captureOrReleaseRows = await SmmWalletOperation.countDocuments({
++        orderId, kind: { $in: ["CAPTURE", "RELEASE"] },
++      }).session(session)
++      if (!attempt || !smmUnknownPriorSettlementIntact({
++        decision: input.decision,
++        orderId: String(orderId), userId: String(order.userId), providerId: String(order.providerId),
++        attemptOrderId: String(attempt.orderId), attemptUserId: String(attempt.userId),
++        attemptProviderId: String(attempt.providerId), attemptPhase: attempt.phase,
++        workerState: attempt.workerState, supplierRequestSent: attempt.supplierRequestSent,
++        journalOrderId: journal ? String(journal.orderId) : undefined,
++        journalUserId: journal ? String(journal.userId) : undefined,
++        journalKey: journal?.businessKey, journalKind: journal?.kind,
++        journalStatus: journal?.status, journalAmount: journal?.amountVnd,
++        reservedVnd: order.reservedVnd, captureOrReleaseRows,
++      })) throw new Error("Quyết toán QA đã duyệt không còn khớp sổ tiền hoặc send-intent")
+       return { orderId: String(orderId), state: "APPROVED" as const, status: order.status, idempotent: true }
+     }
+     if (!smmCanApproveUnknownReview({
+--- /dev/null
++++ b/tests/smm-p32-unknown-settlement-fence.test.mjs
+@@ -0,0 +1,99 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  smmUnknownSettlementEvidenceIntact,
++  smmUnknownPriorSettlementIntact,
++} from '../src/lib/smm/unknown-review-qa.ts'
++
++const orderId = 'a'.repeat(24), userId = 'b'.repeat(24), providerId = 'c'.repeat(24)
++const token = '59c1639e-614d-4acb-9ab7-26c20a4b9494'
++const start = new Date('2026-11-22T01:00:00Z')
++const finish = new Date('2026-11-22T01:00:03Z')
++const base = {
++  orderId, userId, providerId,
++  attemptOrderId: orderId, attemptUserId: userId, attemptProviderId: providerId,
++  attemptToken: token, attemptPhase: 'UNKNOWN', workerState: 'REVIEW_REQUIRED',
++  supplierRequestSent: false, resultRecordedAt: finish, workerFinalizedAt: finish,
++  workerClaimToken: null, workerClaimedAt: null, pollPausedForReview: true,
++  nextProviderPollAt: null, existingSettlementRows: 0,
++}
++const prior = {
++  decision: 'ACCEPTED', orderId, userId, providerId,
++  attemptOrderId: orderId, attemptUserId: userId, attemptProviderId: providerId,
++  attemptPhase: 'ACCEPTED', workerState: 'DONE', supplierRequestSent: false,
++  journalOrderId: orderId, journalUserId: userId,
++  journalKey: `smm:${orderId}:CAPTURE`, journalKind: 'CAPTURE',
++  journalStatus: 'APPLIED', journalAmount: 2000, reservedVnd: 2000,
++  captureOrReleaseRows: 1,
++}
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
++
++test('P32 manual synthetic timeout may settle only with intact, completed UNKNOWN intent', () => {
++  assert.equal(smmUnknownSettlementEvidenceIntact(base), true)
++})
++test('P32 completed/quarantined one-shot worker may settle with its original claim', () => {
++  assert.equal(smmUnknownSettlementEvidenceIntact({...base,workerClaimToken: token,workerClaimedAt: start}),true)
++})
++test('P32 rejects foreign order, wallet owner or NCC identity', () => {
++  for(const change of [
++    {attemptOrderId: providerId}, {attemptUserId:orderId}, {attemptProviderId:userId},
++    {attemptOrderId:''}, {providerId:'bad-id'},
++  ]) assert.equal(smmUnknownSettlementEvidenceIntact({...base,...change}),false)
++})
++test('P32 blocks stale/claimed/unrecorded worker and any unsent-intent mismatch', () => {
++  for(const change of [
++    {workerState:'CLAIMED'}, {workerState:'PENDING'}, {workerState:'DONE'},
++    {attemptPhase:'PREPARED'}, {supplierRequestSent:true},
++    {resultRecordedAt:null}, {workerFinalizedAt:null},
++    {attemptToken:'foreign'}, {pollPausedForReview:false},
++    {nextProviderPollAt:new Date()}, {existingSettlementRows:1},
++  ]) assert.equal(smmUnknownSettlementEvidenceIntact({...base,...change}),false)
++})
++test('P32 rejects partial, invalid and backward-going worker claim evidence', () => {
++  for(const change of [
++    {workerClaimToken:token}, {workerClaimedAt:start},
++    {workerClaimToken:'broken',workerClaimedAt:start},
++    {workerClaimToken:token,workerClaimedAt:new Date('2026-11-22T02:00:00Z')},
++    {workerClaimToken:token,workerClaimedAt:new Date('invalid')},
++  ]) assert.equal(smmUnknownSettlementEvidenceIntact({...base,...change}),false)
++})
++test('P32 repeated approved ACCEPTED is safe only if CAPTURE journal belongs to exact order and wallet', () => {
++  assert.equal(smmUnknownPriorSettlementIntact(prior),true)
++  for(const change of [
++    {attemptOrderId:providerId},{attemptUserId:providerId},{attemptProviderId:userId},
++    {attemptPhase:'UNKNOWN'},{workerState:'REVIEW_REQUIRED'},{supplierRequestSent:true},
++    {journalOrderId:providerId},{journalUserId:providerId},{journalKey:'fake'},
++    {journalKind:'RELEASE'},{journalStatus:'PENDING'},{journalAmount:1999},
++    {reservedVnd:0}, {captureOrReleaseRows:0}, {captureOrReleaseRows:2},
++  ]) assert.equal(smmUnknownPriorSettlementIntact({...prior,...change}),false)
++})
++test('P32 repeated approved REJECTED requires RELEASE journal, never CAPTURE', () => {
++  const released={...prior,decision:'REJECTED',attemptPhase:'REJECTED',journalKind:'RELEASE',
++    journalKey:`smm:${orderId}:RELEASE`}
++  assert.equal(smmUnknownPriorSettlementIntact(released),true)
++  assert.equal(smmUnknownPriorSettlementIntact({...released,journalKind:'CAPTURE'}),false)
++  assert.equal(smmUnknownPriorSettlementIntact({...released,journalKey:`smm:${orderId}:CAPTURE`}),false)
++})
++test('P32 QA review service fences both fresh and repeated settlement within a transaction',()=>{
++  const source=read('src/services/smm/unknown-review-qa.service.ts')
++  assert.match(source,/smmUnknownSettlementEvidenceIntact\(/)
++  assert.match(source,/smmUnknownPriorSettlementIntact\(/)
++  assert.match(source,/existingSettlementRows = await SmmWalletOperation\.countDocuments/)
++  assert.match(source,/kind: \{ \$in: \["CAPTURE", "RELEASE", "REFUND"\] \}/)
++  assert.match(source,/\.session\(session\)/)
++  assert.match(source,/wallet\.reservedMoney < order\.reservedVnd/)
++  assert.match(source,/review\.state === "APPROVED"/)
++  assert.match(source,/journal = await SmmWalletOperation\.findOne/)
++  assert.match(source,/captureOrReleaseRows = await SmmWalletOperation\.countDocuments/)
++  assert.match(source,/session\.withTransaction\(/)
++  assert.doesNotMatch(source,/callSmmProvider\(|fetch\(|axios\.|https\.request/)
++})
++test('P32 opt-in still defaults off; customer/API/cron cannot invoke settlement QA',()=>{
++  assert.match(read('.env.example'),/SMM_UNKNOWN_REVIEW_QA_ENABLED=false/)
++  assert.match(read('.env.example'),/SMM_CHECKOUT_ENABLED=false/)
++  for(const path of [
++    'src/trpc/routers/smm.router.ts', 'src/trpc/routers/admin-smm.router.ts',
++    'src/app/api/v2/route.ts', 'src/services/smm/status-scheduler.service.ts',
++  ]) assert.doesNotMatch(read(path),/qaApproveUnknownSmmResolution|qaProposeUnknownSmmResolution/)
++})

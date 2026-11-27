@@ -1,0 +1,823 @@
+--- a/.env.example
++++ b/.env.example
+@@ -57,6 +57,10 @@
+ 
+ # Staging-only submission outbox QA, NO network calls and NO public endpoint.
+ SMM_DISPATCH_QA_ENABLED=false
++# P27 synthetic worker: separate staging-only flags, no provider/network action.
++SMM_DISPATCH_WORKER_QA_ENABLED=false
++SMM_P27_WORKER_ACK=false
++SMM_P27_CRASH_PROBE_ACK=false
+ 
+ # Dual-admin synthetic UNKNOWN resolution, strictly isolated MongoDB QA only.
+ SMM_UNKNOWN_REVIEW_QA_ENABLED=false
+--- /dev/null
++++ b/SMM_P27_RELEASE_NOTES.md
+@@ -0,0 +1,8 @@
++# VNHOST V4.5.4 + SMMPANEL2 P27 (nguồn an toàn)
++
++- Nguồn nền: ZIP P26; P27 thêm worker giả lập một lần với atomic claim, token fencing, cách ly worker treo và kiểm toán ledger.
++- 186/186 SMM + 175/175 Marketplace test đạt; 1.120 file TS/TSX không lỗi parse; logic thuần TS đạt.
++- Không mở checkout hoặc gọi NCC. Typecheck/build toàn dự án và MongoDB staging chưa chạy đạt.
++- 29/29 mã nền, 0/29 nghiệm thu production, 29/29 còn phải hoàn thiện/kiểm chứng.
++- Hướng dẫn chi tiết: `docs/SMM_IMPLEMENTATION_PHASE27_PROGRESS.md`.
++- Không bao gồm `.env` bí mật, key, database dump, `node_modules` hay dữ liệu staging.
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE27_PROGRESS.md
+@@ -0,0 +1,67 @@
++# VNHOST V4.5.4 + SMM P27 — Worker QA one-shot, crash quarantine
++
++**Ngày:** 2026-11-22. **Nguồn nền:** `VNHOST_V454_SMM_P26_CONCURRENCY_ROLLBACK_LATEST_SAFE_SOURCE.zip`. **Phạm vi:** C05/C06, làm cứng luồng `send-intent` QA trước khi xét kết nối NCC thật.
++
++## Mã được bổ sung/sửa
++
++| Tệp | Nội dung thực tế |
++|---|---|
++| `src/lib/smm/dispatch-worker-qa.ts` | Chính sách gating staging, điều kiện worker được claim một lần, chờ ít nhất 10 phút mới cho cách ly claim treo. Module thuần có kiểm thử trực tiếp. |
++| `src/models/smm-dispatch-attempt.model.ts` | Thêm `workerState` (`PENDING`, `CLAIMED`, `DONE`, `REVIEW_REQUIRED`), `workerClaimToken`, thời điểm claim/kết thúc; index truy vấn. Giữ unique send-intent cũ. |
++| `src/services/smm/dispatch-worker-qa.service.ts` | Claim nguyên tử theo `PREPARED + PENDING`, đối chiếu tiền giữ trước khi claim; chạy 1 phản hồi **giả lập**; claim không được tự thử lại; cách ly claim treo thành `UNKNOWN_UPSTREAM` trong MongoDB transaction, giữ nguyên tiền. |
++| `src/services/smm/dispatch-qa.service.ts` | Ràng buộc claim token trong cùng transaction quyết toán. Bên ngoài worker không thể quyết toán attempt đã CLAIMED. Quyết định `UNKNOWN` chuyển `REVIEW_REQUIRED`. |
++| `src/services/smm/mock-add-qa.service.ts` | Truyền worker claim token sang cơ chế quyết toán; không có lời gọi HTTP. |
++| `src/services/smm/unknown-review-qa.service.ts` | Sau khi hai admin duyệt UNKNOWN, đóng worker state `DONE` trong cùng transaction. |
++| `src/lib/smm/staging-ledger-audit.ts` | Kiểm toán trạng thái worker với trạng thái đơn/sổ gửi, tương thích bản ghi cũ chưa có workerState. |
++| `scripts/smm-p27-worker-smoke.ts` | Kịch bản staging: hai worker claim đồng thời, synthetic ACCEPTED/REJECTED/TIMEOUT/PANEL_ERROR/MALFORMED, crash sau claim, cách ly và hai-admin review. **Chỉ chạy khi tự bật cờ và cung cấp fixture staging.** |
++| `tests/smm-p27-worker.test.mjs` | 11 ca kiểm thử chính sách, ranh giới API, CAS, chống retry, cách ly, kiểm toán worker. |
++| `.env.example` / `package.json` | Các cờ mặc định `false` và lệnh `smm:smoke:worker:staging`. |
++
++### Bảo vệ và giới hạn
++
++- `qaRunOneSyntheticSmmDispatch` nhận **một** đơn QA đã RESERVE + PREPARE; không tạo đơn NCC thật. CAS `workerState=PENDING` → `CLAIMED` là một chiều; retry không thể claim lần hai.
++- Kết quả mô phỏng `ACCEPTED` quyết toán CAPTURE; `REJECTED_BEFORE_SEND` RELEASE; lỗi/timeout/JSON không rõ chỉ tạo UNKNOWN và **giữ nguyên tiền** chờ hai admin. Không suy đoán NCC đã từ chối khi timeout.
++- Worker treo quá **10 phút** chỉ được cách ly khi trạng thái, khoản giữ và claim token khớp. `qaQuarantineStaleSmmWorkerClaim` không chuyển về `PENDING`, không gửi lại, không CAPTURE hoặc RELEASE; sau đó dùng quy trình hai-admin đã có để đối soát.
++- Không có route HTTP/tRPC/cron cho worker mới. NCC adapter `provider-client.ts` tiếp tục cấm `add/cancel/refill`; `supplierRequestSent=false` vĩnh viễn trong luồng QA. **Đây không phải worker gửi NCC thật.**
++- `SMM_DISPATCH_WORKER_QA_ENABLED=false`, `SMM_P27_WORKER_ACK=false`, `SMM_P27_CRASH_PROBE_ACK=false` theo `.env.example`; ngoài ra yêu cầu `NODE_ENV=development`, `SMM_MODE=mock`, `SMM_CHECKOUT_ENABLED=false`, cờ finance/dispatch và replica set test có unique indexes.
++- **Schema mới**: các attempt QA cũ thiếu `workerState` sẽ không được claim tự động. Không migration tự động, tránh vô tình gửi lại đơn cũ. Cần kiểm tra index và dữ liệu QA trước khi chạy staging smoke.
++
++### Kiểm thử đã thực sự thực hiện
++
++| Hạng mục | Kết quả |
++|---|---|
++| `node --experimental-strip-types --import ./scripts/smm-test-register.mjs --test tests/smm-*.test.mjs` | **186/186 PASS** (P26: 175 + 11 ca P27) |
++| `node --test tests/marketplace-*.test.mjs` | **175/175 PASS** |
++| `node scripts/marketplace-static-smoke.cjs` | PASS |
++| `node scripts/marketplace-parse-check.cjs` | **1.120 TS/TSX, 0 parse errors** |
++| Typecheck module thuần P27 | PASS (`tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --skipLibCheck`) |
++| `tsc --noEmit` toàn dự án | **FAIL**, thiếu dependencies (`mongoose`, `@types/node`, Next.js, React...) vì không có `node_modules`; không được coi là build thành công |
++| Smoke P27 kết nối MongoDB staging | **CHƯA CHẠY** — chưa có replica-set DB riêng, fixtures và dependencies |
++| NCC HTTP, checkout, rollback/settlement production | **CHƯA CHẠY/CHƯA BẬT** |
++
++### Hướng dẫn thực thi smoke staging (CÓ GHI DỮ LIỆU QA)
++
++Chỉ thực hiện trên replica set MongoDB staging **tách biệt hoàn toàn**, có fixture khách với tiền giả lập, dịch vụ Default và NCC mock, hai admin riêng; các unique index của các collection tài chính phải tồn tại. `MONGODB_URI` lấy từ secret manager, không lưu vào ZIP hoặc repository. Script giữ các bản ghi staging để phục vụ audit.
++
++```bash
++export NODE_ENV=development
++export SMM_MODE=mock
++export SMM_CHECKOUT_ENABLED=false
++export SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_DISPATCH_WORKER_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_P27_WORKER_ACK=STAGING_P27_WRITES_ARE_OK
++export SMM_P27_CRASH_PROBE_ACK=STAGING_P27_CRASH_IS_OK
++export SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging
++npm run smm:smoke:worker:staging -- --execute USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID
++```
++
++**Không tự thay đổi các cờ mặc định trong production.** Cần cài dependencies và chuẩn bị database staging trước. Nếu script lỗi giữa chừng, xem lại các bản ghi QA; không xóa sổ hoặc ép trạng thái thủ công.
++
++### Tiến độ 29 chức năng
++
++- **29/29** có mã nền hoặc đã triển khai một phần; **0** chưa bắt đầu.
++- **0/29** đã nghiệm thu tích hợp đầy đủ; **29/29** còn phải hoàn thiện/kiểm chứng.
++- P27 bổ sung cơ chế an toàn worker QA chứ **chưa hoàn thành** C05/C06, chưa kích hoạt NCC live hoặc thanh toán ví production.
++- Tiếp theo: nghiệm thu MongoDB replica set staging và kiểm chứng đầy đủ các kịch bản P24–P27, bổ sung provider sandbox thực tế nếu có endpoint thử nghiệm và chính sách tách biệt tiền NCC, cuối cùng mới đánh giá worker/checkout thật.
+--- /dev/null
++++ b/docs/SMM_P27_STATUS_29.md
+@@ -0,0 +1,92 @@
++# Bảng kiểm 29 chức năng SMMPANEL2 → VNHOST V4.5.4 (P27 · worker QA một lần)
++
++**Ngày:** 2026-11-22. Chỉ đánh dấu “hoàn thành” khi nghiệp vụ chạy đủ và đã nghiệm thu kiểm thử tích hợp, không chỉ khi file mã nguồn xuất hiện.
++
++## P27 — 29/29 có mã một phần, 0/29 nghiệm thu toàn phần
++
++**C05/C06:** Bổ sung trạng thái worker QA `PENDING→CLAIMED→DONE/REVIEW_REQUIRED`, claim nguyên tử theo `workerClaimToken`, đối chiếu khoản giữ trước khi nhận xử lý, cách ly claim treo sau 10 phút thành `UNKNOWN_UPSTREAM` mà không tự gửi lại hoặc tự quyết toán. Worker chỉ xử lý phản hồi **NCC giả lập**, không có HTTP/cron/route gửi NCC. Trạng thái QA `UNKNOWN` phải được hai admin duyệt trước khi quyết toán. Bộ kiểm thử SMM 186/186 và Marketplace 175/175 đạt; **staging MongoDB vẫn chưa chạy**, typecheck/build toàn dự án chưa thành công vì thiếu dependencies. Xem `docs/SMM_IMPLEMENTATION_PHASE27_PROGRESS.md`.
++
++**Tổng sau P27:** 29 chức năng có mã nền/một phần; **0 đã nghiệm thu đầy đủ**; **29 còn phải hoàn thiện/nghiệm thu**; 0 chưa bắt đầu lập trình. Mốc P27 không biến một chức năng một phần thành hoàn thành production.
++
++## P26 — Chưa thay đổi số lượng hoàn thành
++
++**C05/C06:** Đã bổ sung mã kiểm thử cạnh tranh giữ tiền, idempotency key và phê duyệt UNKNOWN đồng thời, cùng failpoint chủ động abort sau ba ghi dữ liệu trong MongoDB transaction. Kịch bản có thể chạy với replica set staging riêng qua `smm:smoke:race:staging`, nhưng **chưa chạy DB thật**. Bộ test logic/tĩnh mới đạt; NCC production vẫn khóa.
++
++**Trạng thái hiện tại:** 29/29 đã có mã một phần, **0/29 nghiệm thu đầy đủ**, 29/29 còn phải hoàn thiện hoặc nghiệm thu.
++
++| Phân loại | Số mục | Ý nghĩa |
++|---|---:|---|
++| **Đã có mã nền / triển khai một phần** | **29/29** | Toàn bộ 29 mục có dấu vết triển khai trong mã; không có nghĩa là đã chạy production |
++| **Chưa bắt đầu lập trình** | **0/29** | Toàn bộ 29 mục có mã nền từ P21 |
++| **Đã nghiệm thu đầy đủ** | **0/29** | Thiếu typecheck/build toàn dự án, kiểm thử MongoDB/NCC và nghiệm thu bảo mật |
++| **Còn phải hoàn thiện/nghiệm thu** | **29/29** | Chức năng một phần vẫn cần kiểm thử và hoàn thiện nghiệp vụ |
++
++## Bổ sung P25 (không thay đổi số mục nghiệm thu)
++
++**C05/C06**: Thêm smoke test tích hợp có thể chạy trên replica set staging thật: giữ tiền → `UNKNOWN_UPSTREAM` tổng hợp → Admin A đề xuất → Admin B duyệt chính xác bằng chứng → quyết toán nguyên tử → kiểm toán sổ. Bài test chặn tự duyệt, đổi quyết định và lặp phê duyệt. **Chưa thực thi được trên MongoDB staging**; không có lời gọi NCC thật; `checkout` production vẫn tắt.
++
++**Đếm toàn bộ tại P25:** 29/29 có mã một phần, **0/29 nghiệm thu đầy đủ**, 29/29 còn cần hoàn thiện/nghiệm thu.
++
++**Bốn đợt 11 mục đã bắt đầu đủ:** P18 (C10, A09, X03), P19 (X04, A12, A10), P20 (X05, X06, X07), P21 (A11, X08).
++
++## Thay đổi P24 (không thay đổi số mục đã nghiệm thu)
++
++**C05/C06:** Thêm bộ phân loại kết quả `add` của SMMv2: chỉ phản hồi có `order` hợp lệ, không có `error` mới được hiểu là `ACCEPTED`; mọi timeout, lỗi mạng, phản hồi không rõ hoặc `{error}` đều thành `UNKNOWN` và **không bao giờ tự retry**.
++
++Thêm service QA nối phản hồi **giả lập** tới sổ dispatch một lần và lệnh smoke staging `smm:smoke:staging` (bật đặc biệt, yêu cầu MongoDB replica set và test user/service riêng). Smoke kiểm tra idempotency, giữ/ghi nợ/hoàn tiền giả lập và ledger, không kết nối NCC thật. **Chưa chạy được staging smoke** do chưa có database/dependencies.
++
++**Đếm toàn bộ:** 29/29 có mã một phần; 0/29 đã nghiệm thu tích hợp; 29/29 còn cần hoàn thiện/nghiệm thu.
++
++## Thay đổi P23
++
++**C05/C06:** Bổ sung kiểm toán QA cho `SUBMITTING`, `UNKNOWN_UPSTREAM`, `REJECTED`, `PARTIAL`, kết quả duyệt 2 admin, tiền giữ và sổ giao dịch; có lệnh audit chỉ đọc trên MongoDB staging. **Chưa chạy staging và chưa đủ điều kiện nghiệm thu production**.
++
++## Tổng kết thay đổi P22 (giữ nguyên)
++
++**C02:** Quản trị có nút "Xem trước đồng bộ" và "Xác nhận đồng bộ". Nếu nhà cung cấp trả danh mục thiếu hơn 10% so với dịch vụ hiện tại, server từ chối đồng bộ; không áp dụng trạng thái ngừng cung cấp hàng loạt từ phản hồi nghi vấn. Có thêm fencing lease token và bộ test offline. Chưa hỗ trợ phê duyệt thay đổi danh mục lớn theo quy trình đặc biệt; chưa chạy thử với NCC/MongoDB thật.
++
++**Tổng trạng thái tại P24:** 29/29 có mã nền, 0/29 được nghiệm thu đầy đủ, 29/29 còn phải hoàn thiện và nghiệm thu.
++
++## Trạng thái 29 chức năng sau P23
++
++| Mã | Nội dung | Trạng thái | Dấu vết / phần chưa hoàn thiện |
++|---|---|---|---|
++| C01 | NCC SMMv2 | Một phần | `src/services/smm/provider-client.ts`; `src/models/smm-provider.model.ts` | Staging NCC, quản lý secret/khóa trong triển khai thực |
++| C02 | Đồng bộ danh mục và dịch vụ | Một phần | `src/services/smm/catalog.service.ts`; `src/lib/smm/catalog-snapshot.ts` | P22: preview chênh lệch và chặn rơi >10%, lease token chống race; vẫn cần nghiệm thu MongoDB và xử lý đồng bộ lỗi một phần |
++| C03 | Giá và lợi nhuận | Một phần | `src/services/smm/pricing.service.ts`; `src/lib/smm/core.ts` | Snapshot ở giao dịch mua thật, đối chiếu chi phí |
++| C04 | Giao diện đặt đơn SMM | Một phần | `src/app/smm/page.tsx` | Mẫu đơn động và checkout thật chưa mở |
++| C05 | Thanh toán ví VNHOST | Một phần | `src/services/smm/staging-finance.service.ts`; `smm-wallet-operation.model.ts`; `dispatch-worker-qa.service.ts` | P27: worker chỉ mô phỏng NCC, claim một lần và cách ly timeout; thiếu checkout production và DB transaction staging |
++| C06 | Trạng thái và hoàn tiền | Một phần | `src/services/smm/reconciliation.service.ts`; `status-scheduler.service.ts` | Chưa hoàn tiền tự động production, chưa tích hợp NCC đầu-cuối |
++| C07 | Hủy đơn và Refill | Một phần | `src/services/smm/aftercare.service.ts` | Mới yêu cầu nội bộ, chưa gọi cancel/refill NCC |
++| C08 | Quản trị đơn SMM | Một phần | `src/trpc/routers/admin-smm.router.ts`; `src/app/adminPanel/smm/` | Thiếu workflow admin đầy đủ và RBAC riêng |
++| C09 | API SMMv2 khách/đại lý | Một phần | `src/app/api/v2/route.ts`; `src/services/smm/api-key.service.ts` | Chỉ đọc; chưa có `add/cancel/refill` thực |
++| C10 | Báo cáo lợi nhuận, doanh thu | Một phần | `src/lib/smm/report.ts`; `src/services/smm/report.service.ts`; `/adminPanel/smm/reports` | Có báo cáo QA/production riêng, doanh thu sổ ví, giá vốn ước tính; chưa có chi phí NCC thực và chưa kiểm thử database |
++| A01 | Đặt lịch chạy đơn | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, chưa có scheduler chạy thật |
++| A02 | Dripfeed | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, thiếu batch worker/settlement |
++| A03 | Nhiều link / bulk | Một phần | `/smm/plan` | Chưa tạo nhiều đơn hoặc giữ ngân sách production |
++| A04 | AI hỗ trợ tạo bình luận | Một phần | `src/services/smm/assistant.service.ts`; `/smm/assistant` | Đã có bản nháp 1–5 câu; chưa kiểm thử provider AI staging / kiểm duyệt thực |
++| A05 | Giá VIP/CTV/đại lý | Một phần | `src/models/smm-customer-tier.model.ts`; `pricing.service.ts` | Chưa kiểm chứng checkout, chống biến đổi snapshot |
++| A06 | AI Chat tư vấn SMM | Một phần | `src/lib/smm/ai-assistant.ts`; `/smm/assistant` | Đọc catalog công khai, chưa test AI provider thực / chính xác dữ liệu |
++| A07 | Email/Telegram đơn SMM | Một phần | `src/services/smm/notification.service.ts` | Chưa nối sự kiện production/runner gửi thật |
++| A08 | Coupon, affiliate, khuyến mãi | Một phần | `src/services/smm/catalog.service.ts` (preview coupon) | Thiếu consume/refund coupon và affiliate khi đơn thật |
++| A09 | Ticket quick replies/note/translate | Một phần | `src/models/ticket-admin-tool.model.ts`; `src/components/tickets/AdminTicketHelpers.tsx`; `adminTicket` router | Mẫu, ghi chú nội bộ và dịch bản nháp (opt-in); chưa nghiệm thu MongoDB/AI hoặc RBAC chi tiết |
++| A10 | Import SMMPANEL2 chọn lọc | Một phần | `scripts/smm-legacy-sanitize.py`; `scripts/smm-legacy-import-staging.ts`; `smm-legacy-staged-row.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| A11 | Child Panel | Một phần | `src/models/smm-tenant.model.ts`; `src/services/smm/child-panel.service.ts`; `/smm/child`, `/adminPanel/smm/child` | Mới lưu tenant + nhận diện domain DNS TXT; chưa cấp SSL, định tuyến domain, tenant checkout, phân quyền tenant và xử lý tiền |
++| A12 | API quản trị xử lý đơn thủ công | Một phần | `src/app/api/internal/smm/manual-orders/route.ts`; `smm-manual-review-event.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X02 | Đa tiền tệ | Một phần | `src/services/smm/currency.service.ts`; `smm-display-rate.model.ts` | Chỉ tỷ giá hiển thị SMM, chưa hỗ trợ toàn site |
++| X03 | Đa ngôn ngữ | Một phần | `src/lib/smm/i18n.ts`; `src/components/smm/SmmLocaleProvider.tsx`; `src/app/smm/layout.tsx` | Việt/Anh cho danh mục, batch, AI SMM; chưa phủ toàn bộ VNHOST/admin, SEO/route locale |
++| X04 | Phân quyền admin chi tiết | Một phần | `src/services/smm/admin-rbac.service.ts`; `src/app/adminPanel/smm/access` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X05 | Quản lý phiên nâng cao | Một phần | `src/models/auth-browser-session.model.ts`, `src/services/smm/session-control.service.ts`, `/smm/sessions` | Registry opt-in, cấp/thu hồi token theo thiết bị; chưa chạy DB, chưa ngắt Socket.IO đã kết nối, thiếu step-up và rollout production |
++| X06 | Menu/theme động | Một phần | `src/lib/smm/menu.ts`, `src/services/smm/menu.service.ts`, `/adminPanel/smm/menu`, `SmmNavigation` | Chỉ SMM menu + màu nhấn; chưa cấu hình toàn VNHOST; chưa nghiệm thu DB |
++| X07 | Dọn log/UTM | Một phần | `src/models/smm-utm-daily.model.ts`, `src/services/smm/utm.service.ts`, `/adminPanel/smm/attribution` | Chỉ thống kê UTM sau consent và TTL 90 ngày; chưa triển khai quy tắc dọn log tạm tổng quát |
++| X08 | Admin hỗ trợ phiên khách | Một phần | `src/models/smm-support-grant.model.ts`; `src/services/smm/support-access.service.ts`; `/smm/support`, `/adminPanel/smm/support` | Yêu cầu khách duyệt trước, admin chỉ xem snapshot SMM đã lọc 15 phút; chưa nghiệm thu MongoDB/RBAC staging; không có đăng nhập hộ vào tài khoản khách |
++
++## Cụ thể P21
++
++**A11 Child Panel**: một tenant/owner, `slug` và domain unique, tạo DNS TXT chứng minh quyền kiểm soát, trạng thái `PENDING_DOMAIN` → `VERIFIED`, admin có thể tạm dừng. Chỉ là đăng ký cấu hình và xác minh DNS, không chạy bộ máy cung cấp website, không định tuyến hostname hoặc bán hàng/thu tiền qua child domain. Flag `SMM_CHILD_PANEL_ENABLED=false`.
++
++**X08 Hỗ trợ có ủy quyền**: admin VNHOST có quyền SMM `support.view` gửi yêu cầu ghi rõ lý do; khách chỉ duyệt yêu cầu của chính mình, có quyền từ chối/thu hồi; quyền chỉ xem tồn tại 15 phút. Server chỉ trả `username`, tổng số đơn SMM, ID/trạng thái/thời gian 5 đơn gần nhất. Không có cookie/JWT, email, số dư, link đơn, mật khẩu, quyền đổi tài khoản hay hành động tài chính. Nhật ký yêu cầu/đồng ý nằm trong hồ sơ; mỗi lượt xem ghi riêng, khách thấy 30 lượt xem gần nhất. Flag `SMM_SUPPORT_ACCESS_ENABLED=false`.
++
++**Tương thích P20**: menu lưu từ P20 có 7 mục được nâng cấp thêm `child`/`support` mà không mất thứ tự/trạng thái cũ; 2 mục mới mặc định ẩn. Không sửa module thanh toán và order của VNHOST.
++
++**Kiểm thử còn thiếu**: cần chạy MongoDB replica set staging, kiểm tra unique/TTL index P21, kiểm thử đồng thời approve/revoke/view, DNS TXT thật, typecheck/Next.js build với đủ dependencies và kiểm tra an ninh. A11 đặc biệt vẫn thiếu provisioning DNS/SSL/domain routing, tenant checkout và cách ly giao dịch từng tenant.
+--- a/package.json
++++ b/package.json
+@@ -26,7 +26,8 @@
+     "smm:audit:staging": "tsx scripts/smm-p23-staging-ledger-preflight.ts",
+     "smm:smoke:staging": "tsx scripts/smm-p24-staging-smoke.ts",
+     "smm:smoke:unknown:staging": "tsx scripts/smm-p25-unknown-review-smoke.ts",
+-    "smm:smoke:race:staging": "tsx scripts/smm-p26-concurrency-rollback-smoke.ts"
++    "smm:smoke:race:staging": "tsx scripts/smm-p26-concurrency-rollback-smoke.ts",
++    "smm:smoke:worker:staging": "tsx scripts/smm-p27-worker-smoke.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+--- /dev/null
++++ b/scripts/smm-p27-worker-smoke.ts
+@@ -0,0 +1,150 @@
++/**
++ * P27: ONE-SHOT SYNTHETIC worker smoke. Requires isolated MongoDB replica-set staging.
++ * NO NCC HTTP, no supplier keys, no checkout. Never auto-retries claimed work.
++ * Keeps staging ledger evidence (does not auto-delete). Flags are all opt-in.
++ *
++ * NODE_ENV=development SMM_MODE=mock SMM_CHECKOUT_ENABLED=false \
++ * SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_DISPATCH_WORKER_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_P27_WORKER_ACK=STAGING_P27_WRITES_ARE_OK \
++ * SMM_P27_CRASH_PROBE_ACK=STAGING_P27_CRASH_IS_OK \
++ * SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging MONGODB_URI=... \
++ * npm run smm:smoke:worker:staging -- --execute USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID
++ */
++import { randomUUID } from "node:crypto"
++import mongoose from "mongoose"
++import { assertDispatchQaGate, qaPrepareSmmDispatch } from "../src/services/smm/dispatch-qa.service"
++import { qaReserveSmmOrder, qaFinishSmmOrder } from "../src/services/smm/staging-finance.service"
++import {
++  assertSmmQaWorkerGate, qaRunOneSyntheticSmmDispatch,
++  qaQuarantineStaleSmmWorkerClaim,
++} from "../src/services/smm/dispatch-worker-qa.service"
++import { qaProposeUnknownSmmResolution, qaApproveUnknownSmmResolution } from "../src/services/smm/unknown-review-qa.service"
++import { SmmDispatchAttempt } from "../src/models/smm-dispatch-attempt.model"
++import { SmmDispatchReview } from "../src/models/smm-dispatch-review.model"
++import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
++import { SmmOrder } from "../src/models/smm-order.model"
++import { User } from "../src/models/user.model"
++import { auditSmmQaLedger } from "../src/lib/smm/staging-ledger-audit"
++import { SMM_QA_WORKER_STALE_MS } from "../src/lib/smm/dispatch-worker-qa"
++import type { SmmMockAddScenario } from "../src/lib/smm/upstream-add-protocol"
++
++function assert(value: unknown, description: string): asserts value {
++  if (!value) throw new Error(description)
++}
++async function mustReject(fn: () => Promise<unknown>, description: string) {
++  try { await fn() } catch { return }
++  throw new Error(`Must reject: ${description}`)
++}
++async function verifyLedger(orderId: string) {
++  const order = await SmmOrder.findById(orderId).lean()
++  assert(order && order.qaSandbox, "Staging order missing")
++  const ops = await SmmWalletOperation.find({ orderId }).lean()
++  const attempt = await SmmDispatchAttempt.findOne({ orderId }).lean()
++  const review = await SmmDispatchReview.findOne({ orderId }).lean()
++  const wallet = await User.collection.findOne({ _id: order.userId }, {
++    projection: { [`balanceReservations.${orderId}`]: 1 },
++  })
++  const reservation = (wallet?.balanceReservations as Record<string, { amount: number; status: string }> | undefined)?.[orderId] ?? null
++  const errors = auditSmmQaLedger(order, ops, reservation, attempt, review)
++  assert(errors.length === 0, `QA ledger inconsistent: ${errors.join(",")}`)
++  assert(attempt?.supplierRequestSent === false, "Worker must not contact supplier")
++  assert(ops.filter(x => x.kind === "RESERVE").length === 1, "Duplicate hold")
++  return { order, attempt, ops }
++}
++async function settleUnknown(orderId: string, decision: "ACCEPTED" | "REJECTED", first: string, second: string) {
++  const input = { orderId, adminId: first, decision, evidenceRef: `QA-P27_${randomUUID().replaceAll("-", "")}` }
++  await qaProposeUnknownSmmResolution(input)
++  await mustReject(() => qaApproveUnknownSmmResolution(input), "self approval")
++  const result = await qaApproveUnknownSmmResolution({ ...input, adminId: second })
++  assert(result.state === "APPROVED", "Independent review failed")
++  assert((await qaApproveUnknownSmmResolution({ ...input, adminId: second })).idempotent, "Repeated approval mutated ledger")
++}
++async function oneScenario(userId: string, serviceId: string, first: string, second: string, scenario: SmmMockAddScenario) {
++  const reservation = await qaReserveSmmOrder({
++    userId, serviceId, quantity: 100,
++    targetLink: "https://example.com/smm-p27-qa-only",
++    clientIdempotencyKey: `p27-${randomUUID().replaceAll("-", "")}`,
++  })
++  const prepared = await qaPrepareSmmDispatch(userId, reservation.orderId)
++  const competing = await Promise.all([
++    qaRunOneSyntheticSmmDispatch({ orderId: reservation.orderId, scenario }),
++    qaRunOneSyntheticSmmDispatch({ orderId: reservation.orderId, scenario }),
++  ])
++  assert(competing.filter(r => r.claimed).length === 1, "More than one worker won the claim")
++  assert(competing.filter(r => !r.claimed).length === 1, "Losing worker was not fenced")
++  const repeated = await qaRunOneSyntheticSmmDispatch({ orderId: reservation.orderId, scenario })
++  assert(!repeated.claimed && repeated.providerCallMade === false, "A completed claim was rerun")
++  const before = await verifyLedger(reservation.orderId)
++  assert(before.attempt?.attemptToken === prepared.attemptToken, "Send intent changed")
++  if (before.order.status === "UNKNOWN_UPSTREAM") {
++    assert(before.attempt.workerState === "REVIEW_REQUIRED", "Unknown worker is not quarantined")
++    await settleUnknown(reservation.orderId, "REJECTED", first, second)
++  } else {
++    assert(before.attempt?.workerState === "DONE", "Completed claim did not finalize")
++  }
++  const after = await verifyLedger(reservation.orderId)
++  if (after.order.status === "PROCESSING") await qaFinishSmmOrder(userId, reservation.orderId, "COMPLETED", 0)
++  const end = await verifyLedger(reservation.orderId)
++  assert(end.ops.filter(x => x.kind === "CAPTURE" || x.kind === "RELEASE").length === 1,
++    "One order created duplicate or missing wallet decision")
++  return { scenario, orderId: reservation.orderId, status: end.order.status, supplierCalls: 0 }
++}
++async function crashAndQuarantine(userId: string, serviceId: string, first: string, second: string) {
++  const reservation = await qaReserveSmmOrder({
++    userId, serviceId, quantity: 100,
++    targetLink: "https://example.com/smm-p27-crash-only",
++    clientIdempotencyKey: `p27-crash-${randomUUID().replaceAll("-", "")}`,
++  })
++  await qaPrepareSmmDispatch(userId, reservation.orderId)
++  await mustReject(() => qaRunOneSyntheticSmmDispatch({
++    orderId: reservation.orderId, scenario: "ACCEPTED", qaCrashAfterClaim: true,
++  }), "crash after durable claim")
++  const stored = await SmmDispatchAttempt.findOne({ orderId: reservation.orderId }).lean()
++  assert(stored?.workerState === "CLAIMED" && stored.phase === "PREPARED", "Crash did not leave claim durable")
++  assert(!(await qaRunOneSyntheticSmmDispatch({
++    orderId: reservation.orderId, scenario: "ACCEPTED",
++  })).claimed, "Crash caused duplicate synthetic dispatch")
++  await mustReject(() => qaQuarantineStaleSmmWorkerClaim(reservation.orderId), "fresh claim cannot quarantine")
++  // Only this opt-in staging smoke can age its own synthetic crash fixture.
++  const agedAt = new Date(Date.now() - SMM_QA_WORKER_STALE_MS - 1000)
++  const aged = await SmmDispatchAttempt.updateOne({ _id: stored._id, workerState: "CLAIMED",
++    phase: "PREPARED", workerClaimToken: stored.workerClaimToken }, { $set: { workerClaimedAt: agedAt } })
++  assert(aged.modifiedCount === 1, "Staging crash fixture was not aged")
++  const quarantined = await qaQuarantineStaleSmmWorkerClaim(reservation.orderId)
++  assert(quarantined.requiresTwoAdminReview && !quarantined.retried, "Stale worker was resubmitted")
++  await mustReject(() => qaQuarantineStaleSmmWorkerClaim(reservation.orderId), "quarantine cannot repeat")
++  assert(!(await qaRunOneSyntheticSmmDispatch({ orderId: reservation.orderId,
++    scenario: "ACCEPTED" })).claimed, "Quarantined claim was replayed")
++  await verifyLedger(reservation.orderId)
++  await settleUnknown(reservation.orderId, "REJECTED", first, second)
++  const after = await verifyLedger(reservation.orderId)
++  assert(after.order.status === "REJECTED" && after.attempt?.workerState === "DONE", "Crash was not reviewed")
++  return { scenario: "CRASH_AFTER_CLAIM", orderId: reservation.orderId, status: after.order.status, supplierCalls: 0 }
++}
++async function main() {
++  if (process.argv[2] !== "--execute" ||
++      process.env.SMM_P27_WORKER_ACK !== "STAGING_P27_WRITES_ARE_OK" ||
++      process.env.SMM_P27_CRASH_PROBE_ACK !== "STAGING_P27_CRASH_IS_OK") {
++    console.log("P27 staging smoke locked; no database opened. Explicit flags and --execute required.")
++    return
++  }
++  const [userId, serviceId, first, second, ...extra] = process.argv.slice(3)
++  assert(extra.length === 0 && [userId, serviceId, first, second].every(x => /^[a-f\d]{24}$/i.test(x ?? "")),
++    "Provide USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID")
++  assert(first.toLowerCase() !== second.toLowerCase(), "Review requires two distinct admin users")
++  await assertSmmQaWorkerGate()
++  await assertDispatchQaGate()
++  const results = []
++  for (const scenario of ["ACCEPTED", "REJECTED_BEFORE_SEND", "TIMEOUT", "PANEL_ERROR", "MALFORMED"] as const) {
++    results.push(await oneScenario(userId, serviceId, first, second, scenario))
++  }
++  results.push(await crashAndQuarantine(userId, serviceId, first, second))
++  console.log(JSON.stringify({ stagingOnly: true, providerCallsMade: 0, allPassed: true, results }, null, 2))
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : "P27 staging worker smoke failed")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+--- /dev/null
++++ b/src/lib/smm/dispatch-worker-qa.ts
+@@ -0,0 +1,43 @@
++/** Pure one-shot staging worker rules. No provider transport or public route. */
++import { smmDispatchQaAllowed } from "./dispatch-qa"
++
++export type SmmQaWorkerState = "PENDING" | "CLAIMED" | "DONE" | "REVIEW_REQUIRED"
++export const SMM_QA_WORKER_STALE_MS = 10 * 60 * 1000
++
++export function smmQaWorkerAllowed(config: Parameters<typeof smmDispatchQaAllowed>[0] & {
++  workerFlag?: string
++  workerAck?: string
++}): boolean {
++  return smmDispatchQaAllowed(config) &&
++    config.workerFlag === "STAGING_ONLY_I_ACCEPT" &&
++    config.workerAck === "STAGING_P27_WRITES_ARE_OK"
++}
++
++export function smmQaWorkerMayClaim(input: {
++  qaSandbox: boolean
++  orderStatus: string
++  attemptPhase: string
++  workerState: SmmQaWorkerState
++  supplierRequestSent: boolean
++  hasUpstreamId: boolean
++  pollPausedForReview: boolean
++}): boolean {
++  return input.qaSandbox === true && input.orderStatus === "SUBMITTING" &&
++    input.attemptPhase === "PREPARED" && input.workerState === "PENDING" &&
++    input.supplierRequestSent === false && !input.hasUpstreamId &&
++    input.pollPausedForReview === true
++}
++
++/** A claim is never automatically retried, including if the crash occurred before network I/O. */
++export function smmQaWorkerMayRecover(input: {
++  workerState: SmmQaWorkerState
++  attemptPhase: string
++  orderStatus: string
++  claimedAt?: Date | null
++  now: Date
++}): boolean {
++  return input.workerState === "CLAIMED" && input.attemptPhase === "PREPARED" &&
++    input.orderStatus === "SUBMITTING" && input.claimedAt instanceof Date &&
++    Number.isFinite(input.claimedAt.getTime()) && Number.isFinite(input.now.getTime()) &&
++    input.now.getTime() - input.claimedAt.getTime() >= SMM_QA_WORKER_STALE_MS
++}
+--- a/src/lib/smm/staging-ledger-audit.ts
++++ b/src/lib/smm/staging-ledger-audit.ts
+@@ -8,7 +8,13 @@
+ }
+ export type QaAuditOp = { kind: string; amountVnd: number; status: string }
+ export type QaAuditReservation = { amount: number; status: string } | null
+-export type QaAuditDispatch = { phase: string; supplierRequestSent: boolean } | null
++export type QaAuditDispatch = {
++  phase: string
++  supplierRequestSent: boolean
++  workerState?: "PENDING" | "CLAIMED" | "DONE" | "REVIEW_REQUIRED"
++  workerClaimToken?: string | null
++  workerClaimedAt?: Date | null
++} | null
+ export type QaAuditReview = { state: string; decision: string } | null
+ 
+ /** An empty error list means operation journal matches the order and wallet reservation. */
+@@ -81,6 +87,32 @@
+   if (attempt) {
+     // Staging send-intents must never have caused supplier HTTP side effects.
+     if (attempt.supplierRequestSent !== false) issue("UNSAFE_SUPPLIER_SIDE_EFFECT")
++    // P27 worker claims are immutable; flag inconsistent state even when the
++    // money journal still balances. Historical pre-P27 attempts omit workerState.
++    if (attempt.workerState !== undefined) {
++      switch (attempt.workerState) {
++        case "PENDING":
++          if (attempt.phase !== "PREPARED" || order.status !== "SUBMITTING" ||
++              attempt.workerClaimToken) issue("WORKER_PENDING_MISMATCH")
++          break
++        case "CLAIMED":
++          if (attempt.phase !== "PREPARED" || order.status !== "SUBMITTING" ||
++              !attempt.workerClaimToken || !(attempt.workerClaimedAt instanceof Date)) {
++            issue("WORKER_CLAIM_MISMATCH")
++          }
++          break
++        case "REVIEW_REQUIRED":
++          if (attempt.phase !== "UNKNOWN" || order.status !== "UNKNOWN_UPSTREAM") {
++            issue("WORKER_REVIEW_MISMATCH")
++          }
++          break
++        case "DONE":
++          if (!["ACCEPTED", "REJECTED"].includes(attempt.phase) ||
++              ["SUBMITTING", "UNKNOWN_UPSTREAM"].includes(order.status)) issue("WORKER_DONE_MISMATCH")
++          break
++        default: issue("WORKER_STATE_INVALID")
++      }
++    }
+     if (order.status === "RESERVED") issue("UNEXPECTED_DISPATCH_ATTEMPT")
+     if (["PROCESSING", "PARTIAL", "COMPLETED", "CANCELED"].includes(order.status) &&
+       attempt.phase !== "ACCEPTED") issue("DISPATCH_PHASE_MISMATCH")
+--- a/src/models/smm-dispatch-attempt.model.ts
++++ b/src/models/smm-dispatch-attempt.model.ts
+@@ -9,6 +9,11 @@
+   attemptToken: string
+   phase: "PREPARED" | "ACCEPTED" | "REJECTED" | "UNKNOWN"
+   resultRecordedAt?: Date
++  /** Staging-only atomic one-shot worker claim. Never reset CLAIMED to PENDING. */
++  workerState: "PENDING" | "CLAIMED" | "DONE" | "REVIEW_REQUIRED"
++  workerClaimToken?: string | null
++  workerClaimedAt?: Date | null
++  workerFinalizedAt?: Date | null
+   /** This iteration has NO supplier HTTP I/O; always false. */
+   supplierRequestSent: boolean
+ }
+@@ -20,9 +25,14 @@
+   attemptToken: { type: String, required: true, maxlength: 70 },
+   phase: { type: String, enum: ["PREPARED", "ACCEPTED", "REJECTED", "UNKNOWN"], required: true },
+   resultRecordedAt: { type: Date, default: null },
++  workerState: { type: String, enum: ["PENDING", "CLAIMED", "DONE", "REVIEW_REQUIRED"], default: "PENDING", required: true },
++  workerClaimToken: { type: String, default: null, maxlength: 70 },
++  workerClaimedAt: { type: Date, default: null },
++  workerFinalizedAt: { type: Date, default: null },
+   supplierRequestSent: { type: Boolean, required: true, default: false, immutable: true },
+ }, { timestamps: true, collection: "smm_dispatch_attempts" })
+ 
+ schema.index({ orderId: 1 }, { unique: true })
+ schema.index({ attemptToken: 1 }, { unique: true })
++schema.index({ workerState: 1, workerClaimedAt: 1 })
+ export const SmmDispatchAttempt = registerModel<ISmmDispatchAttempt>("SmmDispatchAttempt", schema)
+--- a/src/services/smm/dispatch-qa.service.ts
++++ b/src/services/smm/dispatch-qa.service.ts
+@@ -127,6 +127,8 @@
+   orderId: string
+   attemptToken: string
+   outcome: SmmQaDispatchOutcome
++  /** One-shot QA worker claim; manual simulator has no claim token. */
++  workerClaimToken?: string
+ }) {
+   const userId = id(input.userId)
+   const orderId = id(input.orderId)
+@@ -138,6 +140,13 @@
+     const order = await SmmOrder.findOne({ _id: orderId, userId, qaSandbox: true }).session(session)
+     const attempt = await SmmDispatchAttempt.findOne({ orderId, userId, attemptToken: input.attemptToken }).session(session)
+     if (!order || !attempt || attempt.supplierRequestSent) throw new Error("Thiếu send-intent QA hợp lệ")
++    if (attempt.workerState === "CLAIMED") {
++      if (!input.workerClaimToken || attempt.workerClaimToken !== input.workerClaimToken) {
++        throw new Error("Send-intent đã được worker nhận; không cho quyết toán bên ngoài")
++      }
++    } else if (input.workerClaimToken || attempt.workerState === "REVIEW_REQUIRED") {
++      throw new Error("Claim worker không hợp lệ hoặc cần đối soát hai admin")
++    }
+     const decision = smmQaDispatchResult(attempt.phase, input.outcome)
+     if (decision.idempotent) {
+       // A previous ACCEPTED outcome may already have progressed to terminal QA settlement.
+@@ -187,6 +196,8 @@
+     order.nextProviderPollAt = null
+     await order.save({ session })
+     attempt.phase = input.outcome
++    attempt.workerState = input.outcome === "UNKNOWN" ? "REVIEW_REQUIRED" : "DONE"
++    attempt.workerFinalizedAt = new Date()
+     attempt.resultRecordedAt = new Date()
+     await attempt.save({ session })
+     return { orderId: String(orderId), status: order.status, phase: attempt.phase,
+--- /dev/null
++++ b/src/services/smm/dispatch-worker-qa.service.ts
+@@ -0,0 +1,149 @@
++/**
++ * P27 one-shot synthetic worker. Runs ONLY from a local acknowledged staging CLI.
++ * This file intentionally does not import provider-client, http, or any scheduler.
++ * A claimed intent is NEVER retried after a crash; only manual UNKNOWN review.
++ */
++import { randomUUID } from "node:crypto"
++import mongoose, { Types } from "mongoose"
++import { SmmOrder } from "@/models/smm-order.model"
++import { SmmDispatchAttempt } from "@/models/smm-dispatch-attempt.model"
++import { SmmWalletOperation } from "@/models/smm-wallet-operation.model"
++import { User } from "@/models/user.model"
++import { assertDispatchQaGate } from "./dispatch-qa.service"
++import { qaApplySyntheticSmmAddReply } from "./mock-add-qa.service"
++import { smmQaWorkerAllowed, smmQaWorkerMayClaim, smmQaWorkerMayRecover, SMM_QA_WORKER_STALE_MS } from "@/lib/smm/dispatch-worker-qa"
++import type { SmmMockAddScenario } from "@/lib/smm/upstream-add-protocol"
++
++function oid(value: string): Types.ObjectId {
++  if (!/^[a-f\d]{24}$/i.test(value)) throw new Error("ID MongoDB không hợp lệ")
++  return new Types.ObjectId(value)
++}
++
++export async function assertSmmQaWorkerGate(): Promise<void> {
++  if (process.env.SMM_DISPATCH_WORKER_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      process.env.SMM_P27_WORKER_ACK !== "STAGING_P27_WRITES_ARE_OK") {
++    throw new Error("P27 worker QA chưa được xác nhận")
++  }
++  await assertDispatchQaGate()
++  if (!smmQaWorkerAllowed({
++    nodeEnv: process.env.NODE_ENV, smmMode: process.env.SMM_MODE,
++    financeFlag: process.env.SMM_FINANCE_QA_ENABLED,
++    checkoutFlag: process.env.SMM_CHECKOUT_ENABLED,
++    dispatchFlag: process.env.SMM_DISPATCH_QA_ENABLED,
++    stagingDbName: process.env.SMM_FINANCE_STAGING_DB_NAME,
++    connectedDbName: mongoose.connection.db?.databaseName,
++    workerFlag: process.env.SMM_DISPATCH_WORKER_QA_ENABLED,
++    workerAck: process.env.SMM_P27_WORKER_ACK,
++  })) throw new Error("Worker chỉ chạy trên MongoDB staging tách biệt")
++}
++
++/** Atomically claim exactly once BEFORE any synthetic result is computed. */
++export async function qaClaimOnePreparedSmmDispatch(orderRaw: string) {
++  await assertSmmQaWorkerGate()
++  const orderId = oid(orderRaw)
++  const order = await SmmOrder.findOne({ _id: orderId, qaSandbox: true }).lean()
++  const attempt = await SmmDispatchAttempt.findOne({ orderId, supplierRequestSent: false }).lean()
++  if (!order || !attempt || !smmQaWorkerMayClaim({
++    qaSandbox: order.qaSandbox, orderStatus: order.status, attemptPhase: attempt.phase,
++    workerState: attempt.workerState, supplierRequestSent: attempt.supplierRequestSent,
++    hasUpstreamId: Boolean(order.upstreamOrderId), pollPausedForReview: Boolean(order.pollPausedForReview),
++  })) return { claimed: false as const, orderId: String(orderId), reason: "NOT_ELIGIBLE_OR_ALREADY_CLAIMED" as const }
++  // Recheck immutable financial evidence before a one-shot claim.
++  if (!Number.isSafeInteger(order.reservedVnd) || order.reservedVnd <= 0 ||
++      order.chargedVnd !== 0 || order.refundedVnd !== 0 ||
++      String(order.userId) !== String(attempt.userId) ||
++      String(order.providerId) !== String(attempt.providerId)) {
++    throw new Error("Send-intent QA không khớp đơn hoặc khoản giữ")
++  }
++  const reserved = await SmmWalletOperation.exists({
++    orderId, userId: order.userId, businessKey: `smm:${orderId}:RESERVE`,
++    kind: "RESERVE", status: "APPLIED", amountVnd: order.reservedVnd,
++  })
++  const path = `balanceReservations.${orderId}`
++  const wallet = await User.exists({ _id: order.userId,
++    [`${path}.status`]: "reserved", [`${path}.amount`]: order.reservedVnd })
++  if (!reserved || !wallet) throw new Error("Thiếu chứng cứ giữ tiền trước khi worker claim")
++  const workerClaimToken = randomUUID()
++  const claimed = await SmmDispatchAttempt.findOneAndUpdate({
++    _id: attempt._id, orderId, phase: "PREPARED", workerState: "PENDING", supplierRequestSent: false,
++  }, { $set: { workerState: "CLAIMED", workerClaimToken, workerClaimedAt: new Date() } }, { new: true })
++  if (!claimed) return { claimed: false as const, orderId: String(orderId), reason: "LOST_CLAIM_RACE" as const }
++  return { claimed: true as const, orderId: String(orderId), userId: String(claimed.userId),
++    attemptToken: claimed.attemptToken, workerClaimToken }
++}
++
++/** No network, no supplier secret; after claim even a synthetic crash is NOT re-run. */
++export async function qaRunOneSyntheticSmmDispatch(input: {
++  orderId: string
++  scenario: SmmMockAddScenario
++  /** Only for the staging crash smoke. Claim persists without settlement. */
++  qaCrashAfterClaim?: boolean
++}) {
++  await assertSmmQaWorkerGate()
++  if (!["ACCEPTED", "PANEL_ERROR", "MALFORMED", "TIMEOUT", "REJECTED_BEFORE_SEND"].includes(input.scenario)) {
++    throw new Error("Kịch bản worker QA không hợp lệ")
++  }
++  if (input.qaCrashAfterClaim && process.env.SMM_P27_CRASH_PROBE_ACK !== "STAGING_P27_CRASH_IS_OK") {
++    throw new Error("P27 crash probe chưa được xác nhận")
++  }
++  const claim = await qaClaimOnePreparedSmmDispatch(input.orderId)
++  if (!claim.claimed) return { ...claim, simulated: true as const, providerCallMade: false as const }
++  if (input.qaCrashAfterClaim) throw new Error("P27_FORCED_CRASH_AFTER_DURABLE_CLAIM")
++  const result = await qaApplySyntheticSmmAddReply({
++    userId: claim.userId, orderId: claim.orderId, attemptToken: claim.attemptToken,
++    workerClaimToken: claim.workerClaimToken, scenario: input.scenario,
++  })
++  return { ...result, claimed: true as const }
++}
++
++/**
++ * A stale claim may have reached an external provider in a future adapter.
++ * Fail CLOSED: preserve held money, convert to UNKNOWN, request two-admin review.
++ * NEVER set PENDING or try submission again.
++ */
++export async function qaQuarantineStaleSmmWorkerClaim(orderRaw: string) {
++  await assertSmmQaWorkerGate()
++  const orderId = oid(orderRaw)
++  const session = await mongoose.startSession()
++  try {
++    const result = await session.withTransaction(async () => {
++      const order = await SmmOrder.findOne({ _id: orderId, qaSandbox: true }).session(session)
++      const attempt = await SmmDispatchAttempt.findOne({ orderId, supplierRequestSent: false }).session(session)
++      if (!order || !attempt || !smmQaWorkerMayRecover({
++        workerState: attempt.workerState, attemptPhase: attempt.phase,
++        orderStatus: order.status, claimedAt: attempt.workerClaimedAt,
++        now: new Date(),
++      })) throw new Error(`Worker chưa đủ ${SMM_QA_WORKER_STALE_MS / 1000} giây hoặc đã xử lý`)
++      if (!order.pollPausedForReview || order.upstreamOrderId || order.chargedVnd !== 0 ||
++          order.refundedVnd !== 0 || order.reservedVnd <= 0 || !Number.isSafeInteger(order.reservedVnd)) {
++        throw new Error("Đơn không nhất quán; cần điều tra thủ công")
++      }
++      const reserve = await SmmWalletOperation.exists({
++        orderId, userId: order.userId, businessKey: `smm:${orderId}:RESERVE`,
++        kind: "RESERVE", status: "APPLIED", amountVnd: order.reservedVnd,
++      }).session(session)
++      const path = `balanceReservations.${orderId}`
++      const wallet = await User.exists({ _id: order.userId,
++        [`${path}.status`]: "reserved", [`${path}.amount`]: order.reservedVnd,
++      }).session(session)
++      if (!reserve || !wallet) throw new Error("Tiền giữ không khớp; không thể cách ly tự động")
++      const claimToken = attempt.workerClaimToken
++      if (!claimToken) throw new Error("Thiếu dấu claim; cần điều tra thủ công")
++      // Optimistic match against an active worker finalization, within the same transaction.
++      const changed = await SmmDispatchAttempt.updateOne({
++        _id: attempt._id, phase: "PREPARED", workerState: "CLAIMED", workerClaimToken: claimToken,
++      }, { $set: { phase: "UNKNOWN", workerState: "REVIEW_REQUIRED",
++        resultRecordedAt: new Date(), workerFinalizedAt: new Date() } }, { session })
++      if (changed.modifiedCount !== 1) throw new Error("Worker đã thay đổi; không xử lý trùng")
++      order.status = "UNKNOWN_UPSTREAM"
++      order.pollPausedForReview = true
++      order.nextProviderPollAt = null
++      await order.save({ session })
++      return { orderId: String(orderId), status: "UNKNOWN_UPSTREAM" as const,
++        phase: "UNKNOWN" as const, requiresTwoAdminReview: true as const,
++        retried: false as const, providerCallMade: false as const }
++    }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } })
++    if (!result) throw new Error("Không có kết quả cách ly worker")
++    return result
++  } finally { await session.endSession() }
++}
+--- a/src/services/smm/mock-add-qa.service.ts
++++ b/src/services/smm/mock-add-qa.service.ts
+@@ -11,6 +11,7 @@
+   orderId: string
+   attemptToken: string
+   scenario: SmmMockAddScenario
++  workerClaimToken?: string
+ }) {
+   // Assert the isolated MongoDB/feature-flag boundary BEFORE interpreting a reply.
+   await assertDispatchQaGate()
+@@ -19,7 +20,7 @@
+   // ACCEPTED response must never masquerade as evidence of real delivery.
+   const result = await qaSimulateSmmDispatchResult({
+     userId: input.userId, orderId: input.orderId, attemptToken: input.attemptToken,
+-    outcome: parsed.outcome,
++    outcome: parsed.outcome, workerClaimToken: input.workerClaimToken,
+   })
+   return { ...result, simulated: true as const, providerCallMade: false as const,
+     classification: parsed.outcome, mayRetry: false as const }
+--- a/src/services/smm/unknown-review-qa.service.ts
++++ b/src/services/smm/unknown-review-qa.service.ts
+@@ -197,6 +197,8 @@
+     order.nextProviderPollAt = null
+     await order.save({ session })
+     attempt.phase = input.decision
++    attempt.workerState = "DONE"
++    attempt.workerFinalizedAt = new Date()
+     await attempt.save({ session })
+     review.state = "APPROVED"
+     review.approvedBy = adminId
+--- /dev/null
++++ b/tests/smm-p27-worker.test.mjs
+@@ -0,0 +1,125 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import {
++  smmQaWorkerAllowed, smmQaWorkerMayClaim, smmQaWorkerMayRecover, SMM_QA_WORKER_STALE_MS,
++} from "../src/lib/smm/dispatch-worker-qa.ts"
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++const staging = { nodeEnv:"development", smmMode:"mock", financeFlag:"STAGING_ONLY_I_ACCEPT",
++  checkoutFlag:"false", stagingDbName:"vnhost_smm_staging", connectedDbName:"vnhost_smm_staging",
++  dispatchFlag:"STAGING_ONLY_I_ACCEPT", workerFlag:"STAGING_ONLY_I_ACCEPT",
++  workerAck:"STAGING_P27_WRITES_ARE_OK" }
++const eligible = { qaSandbox:true, orderStatus:"SUBMITTING", attemptPhase:"PREPARED",
++  workerState:"PENDING", supplierRequestSent:false, hasUpstreamId:false, pollPausedForReview:true }
++test("P27: worker opt-in requires isolated staging finance/dispatch AND worker acknowledgment",()=>{
++  assert.equal(smmQaWorkerAllowed(staging),true)
++  assert.equal(smmQaWorkerAllowed({}),false)
++  for(const change of [{nodeEnv:"production"},{smmMode:"live"},{checkoutFlag:"true"},
++    {financeFlag:"false"},{dispatchFlag:"false"},{workerFlag:"false"},
++    {workerAck:"false"},{stagingDbName:"production"},{connectedDbName:"prod"}]){
++    assert.equal(smmQaWorkerAllowed({...staging,...change}),false)
++  }
++})
++test("P27: only unclaimed intact sandbox send-intent can be processed",()=>{
++  assert.equal(smmQaWorkerMayClaim(eligible),true)
++  for(const change of [{qaSandbox:false},{orderStatus:"RESERVED"}, {orderStatus:"UNKNOWN_UPSTREAM"},
++    {attemptPhase:"UNKNOWN"},{attemptPhase:"ACCEPTED"},{workerState:"CLAIMED"},
++    {workerState:"DONE"},{workerState:"REVIEW_REQUIRED"},{supplierRequestSent:true},
++    {hasUpstreamId:true},{pollPausedForReview:false}]){
++    assert.equal(smmQaWorkerMayClaim({...eligible,...change}),false)
++  }
++})
++test("P27: stale claim must remain waiting until ten minutes; time travel backwards is rejected",()=>{
++  const now=new Date("2026-11-22T12:00:00Z")
++  const base={workerState:"CLAIMED",attemptPhase:"PREPARED",orderStatus:"SUBMITTING",now}
++  assert.equal(smmQaWorkerMayRecover({...base,claimedAt:new Date(now.getTime()-SMM_QA_WORKER_STALE_MS)}),true)
++  assert.equal(smmQaWorkerMayRecover({...base,claimedAt:new Date(now.getTime()-SMM_QA_WORKER_STALE_MS+1)}),false)
++  assert.equal(smmQaWorkerMayRecover({...base,claimedAt:new Date(now.getTime()+1000)}),false)
++  for(const change of [{workerState:"PENDING"},{workerState:"REVIEW_REQUIRED"},
++    {workerState:"DONE"},{attemptPhase:"ACCEPTED"},{orderStatus:"UNKNOWN_UPSTREAM"},
++    {claimedAt:null}]){
++    assert.equal(smmQaWorkerMayRecover({...base,claimedAt:new Date(now.getTime()-1000000),...change}),false)
++  }
++})
++test("P27: claim fenced by atomic CAS and never reset to PENDING",()=>{
++  const src=read("src/services/smm/dispatch-worker-qa.service.ts")
++  assert.match(src,/SmmDispatchAttempt\.findOneAndUpdate\(\{/)
++  assert.match(src,/phase: "PREPARED", workerState: "PENDING", supplierRequestSent: false/)
++  assert.match(src,/workerState: "CLAIMED", workerClaimToken, workerClaimedAt: new Date\(\)/)
++  assert.doesNotMatch(src,/\$set: \{ workerState: "PENDING"/)
++  assert.match(src,/SmmWalletOperation\.exists/)
++  assert.match(src,/User\.exists/)
++})
++test("P27: no new network calls, no provider client and no public invocation",()=>{
++  const src=read("src/services/smm/dispatch-worker-qa.service.ts")
++  const smoke=read("scripts/smm-p27-worker-smoke.ts")
++  for(const source of [src,smoke]) assert.doesNotMatch(source,/(?:^|\n)\s*(?:import|const|await|return)\s+[^\n]*(?:callSmmProvider|provider-client|https\.request|http\.request|fetch\(|axios\.)/m)
++  for(const route of ["src/trpc/routers/smm.router.ts","src/trpc/routers/admin-smm.router.ts",
++    "src/app/api/v2/route.ts","src/services/smm/status-scheduler.service.ts"]){
++    assert.doesNotMatch(read(route),/qaRunOneSyntheticSmmDispatch|qaClaimOnePreparedSmmDispatch|dispatch-worker-qa\.service/)
++  }
++  assert.match(read("src/services/smm/provider-client.ts"),/action !== "services" && action !== "balance"/)
++})
++test("P27: worker claim token is checked within money settlement transaction",()=>{
++  const src=read("src/services/smm/dispatch-qa.service.ts")
++  assert.match(src,/if \(attempt\.workerState === "CLAIMED"\)/)
++  assert.match(src,/attempt\.workerClaimToken !== input\.workerClaimToken/)
++  assert.match(src,/attempt\.workerState === "REVIEW_REQUIRED"/)
++  assert.match(src,/attempt\.workerState = input\.outcome === "UNKNOWN" \? "REVIEW_REQUIRED" : "DONE"/)
++  assert.match(src,/await attempt\.save\(\{ session \}\)/)
++  assert.match(src,/session\.withTransaction/)
++})
++test("P27: quarantine is transactionally UNKNOWN, holds money, and needs manual review",()=>{
++  const src=read("src/services/smm/dispatch-worker-qa.service.ts")
++  assert.match(src,/session\.withTransaction/)
++  assert.match(src,/workerState: "CLAIMED", workerClaimToken: claimToken/)
++  assert.match(src,/phase: "UNKNOWN", workerState: "REVIEW_REQUIRED"/)
++  assert.match(src,/order\.status = "UNKNOWN_UPSTREAM"/)
++  assert.match(src,/requiresTwoAdminReview: true/)
++  assert.match(src,/SmmWalletOperation\.exists/)
++  assert.doesNotMatch(src,/LogBalance\.create|\$inc: \{ money|SmmWalletOperation\.create/)
++})
++test("P27: both worker and two-admin review close the same durable state safely",()=>{
++  const model=read("src/models/smm-dispatch-attempt.model.ts")
++  const review=read("src/services/smm/unknown-review-qa.service.ts")
++  assert.match(model,/workerClaimToken/)
++  assert.match(model,/workerState: \{ type: String/)
++  assert.match(review,/attempt\.workerState = "DONE"/)
++  assert.match(review,/attempt\.workerFinalizedAt = new Date\(\)/)
++})
++test("P27: staging smoke exercises competing workers, crash, aging and manual review",()=>{
++  const smoke=read("scripts/smm-p27-worker-smoke.ts")
++  assert.match(smoke,/Promise\.all\(\[/)
++  assert.match(smoke,/competing\.filter\(r => r\.claimed\)\.length === 1/)
++  assert.match(smoke,/qaCrashAfterClaim: true/)
++  assert.match(smoke,/qaQuarantineStaleSmmWorkerClaim/)
++  assert.match(smoke,/qaProposeUnknownSmmResolution/)
++  assert.match(smoke,/qaApproveUnknownSmmResolution/)
++  assert.match(smoke,/auditSmmQaLedger/)
++  assert.match(smoke,/SMM_P27_CRASH_PROBE_ACK/)
++})
++test("P27: smoke and release toggles default disabled",()=>{
++  const pkg=JSON.parse(read("package.json"))
++  assert.equal(pkg.scripts["smm:smoke:worker:staging"],"tsx scripts/smm-p27-worker-smoke.ts")
++  const env=read(".env.example")
++  assert.match(env,/SMM_DISPATCH_WORKER_QA_ENABLED=false/)
++  assert.match(env,/SMM_P27_WORKER_ACK=false/)
++  assert.match(env,/SMM_P27_CRASH_PROBE_ACK=false/)
++  assert.match(env,/SMM_CHECKOUT_ENABLED=false/)
++})
++
++test("P27: audit catches malformed worker claim and mismatched finalization",async()=>{
++  const { auditSmmQaLedger }=await import("../src/lib/smm/staging-ledger-audit.ts")
++  const order={qaSandbox:true,status:"SUBMITTING",reservedVnd:500,chargedVnd:0,refundedVnd:0}
++  const ops=[{kind:"RESERVE",amountVnd:500,status:"APPLIED"}]
++  const reservation={amount:500,status:"reserved"}
++  const base={phase:"PREPARED",supplierRequestSent:false}
++  assert.deepEqual(auditSmmQaLedger(order,ops,reservation,{...base,workerState:"PENDING"}),[])
++  assert.deepEqual(auditSmmQaLedger(order,ops,reservation,{...base,workerState:"CLAIMED",
++    workerClaimToken:"claim-1",workerClaimedAt:new Date()}),[])
++  assert.ok(auditSmmQaLedger(order,ops,reservation,{...base,workerState:"CLAIMED"}).includes("WORKER_CLAIM_MISMATCH"))
++  assert.ok(auditSmmQaLedger(order,ops,reservation,{...base,workerState:"DONE"}).includes("WORKER_DONE_MISMATCH"))
++  assert.ok(auditSmmQaLedger(order,ops,reservation,{...base,workerState:"REVIEW_REQUIRED"}).includes("WORKER_REVIEW_MISMATCH"))
++  assert.deepEqual(auditSmmQaLedger({...order,status:"UNKNOWN_UPSTREAM"},ops,reservation,
++    {...base,phase:"UNKNOWN",workerState:"REVIEW_REQUIRED"}),[])
++})

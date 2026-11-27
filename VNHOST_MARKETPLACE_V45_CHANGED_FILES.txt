@@ -1,0 +1,24 @@
+VNHOST MARKETPLACE V4.5 — DANH SACH DOI TU V4.4
+
+MODIFIED (12):
+README.md
+src/components/marketplace/order-chat.tsx
+src/components/marketplace/trust-evidence-panel.tsx
+src/features/marketplace/trust-safety.ts
+src/trpc/routers/marketplace-extensions.router.ts
+src/trpc/routers/marketplace-safety.router.ts
+tests/marketplace-completion.test.mjs
+tests/marketplace-manual-withdraw-image-drive-recovery.test.mjs
+tests/marketplace-marketing-production.test.mjs
+tests/marketplace-next-features.test.mjs
+tests/marketplace-risk-completion.test.mjs
+tests/marketplace-seo.test.mjs
+
+NEW (2):
+docs/VNHOST_MARKETPLACE_V45_IMAGE_ONLY.md
+tests/marketplace-images-only-v45.test.mjs
+
+REMOVED (1):
+src/features/marketplace/drive-video-policy.mjs
+
+Excluded: .env, node_modules, .next, .git, logs, tsconfig.tsbuildinfo. The .env.example file is retained.

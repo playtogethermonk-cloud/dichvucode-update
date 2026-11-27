@@ -1,0 +1,377 @@
+--- /dev/null
++++ b/SMM_P25_RELEASE_NOTES.md
+@@ -0,0 +1,9 @@
++# VNHOST V4.5.4 + SMMPANEL2 P25 (development-only)
++
++- Source baseline: P24.
++- New `smm:smoke:unknown:staging`: opt-in MongoDB replica-set QA script for two-admin UNKNOWN_UPSTREAM reconciliation, idempotent reserve/approval and wallet audit. No supplier HTTP request.
++- New six offline regressions about dual-admin evidence, ledger, isolation and guards.
++- SMM offline 166/166, Marketplace 175/175, source syntax scan 1,116 files, all passing.
++- NO MongoDB staging test executed; NO successful full project typecheck or Next.js build. No production checkout.
++- Status: 29/29 feature areas have partial code, 0/29 fully accepted; 29 require completion/acceptance.
++- All real `.env`, secret/key files, SQL fixture data, build caches, node_modules excluded from release.
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE25_PROGRESS.md
+@@ -0,0 +1,55 @@
++# P25 – Kiểm thử đối soát UNKNOWN 2 quản trị viên trên MongoDB staging
++
++**Nguồn nền:** VNHOST V4.5.4 + SMM P24. **Ngày:** 2026-11-22. **Mục tiêu:** tăng khả năng nghiệm thu C05/C06 bằng một smoke test tích hợp có thể thực thi khi có staging độc lập. **Không có chức năng NCC live mới.**
++
++## Thay đổi đã lập trình
++
++| File | Chức năng |
++|---|---|
++| `scripts/smm-p25-unknown-review-smoke.ts` | Kịch bản tích hợp thật với MongoDB replica set staging: reserve, chuẩn bị 1 send-intent, timeout giả lập, đề xuất bởi Admin A, duyệt bởi Admin B, quyết toán 1 lần, audit ledger |
++| `tests/smm-p25-unknown-review-smoke.test.mjs` | 6 bài test mới cho ranh giới khóa chức năng, quyền hai admin, bằng chứng sai, nhật ký vốn, lần duyệt trùng và ngăn nhập module QA từ public routes |
++| `package.json` | Lệnh mới `npm run smm:smoke:unknown:staging` |
++
++### Kịch bản tích hợp khi có staging
++
++Cần **4 MongoDB ID thật của staging**: tài khoản khách QA, dịch vụ Default đang khả dụng có NCC mock, quản trị viên A, quản trị viên B. Hai admin phải khác nhau, `admin: 1`, không bị khóa. Tài khoản khách phải có đủ số dư thử nghiệm; phải tạo sẵn unique index trên order, wallet ops, attempt và review. `MONGODB_URI` phải trỏ tới **replica set staging riêng**; thông tin kết nối không đưa vào mã nguồn/ZIP.
++
++```bash
++export NODE_ENV=development SMM_MODE=mock SMM_CHECKOUT_ENABLED=false
++export SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT
++export SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging
++export SMM_P25_UNKNOWN_ACK=STAGING_DUAL_REVIEW_MUTATIONS_ARE_OK
++# Đặt MONGODB_URI trong env ngoài dự án, KHÔNG commit
++npm run smm:smoke:unknown:staging -- --execute USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID accepted
++npm run smm:smoke:unknown:staging -- --execute USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID rejected
++```
++
++**Lưu ý quan trọng:** Đây là bài test **GHI dữ liệu và số dư QA staging**. Không chạy trên production; không tự dọn dữ liệu để giữ nguyên bằng chứng kế toán. Không cần có API NCC, không có request `add`, `cancel`, `refill` thực. Trước và sau test kiểm tra database bằng công cụ kiểm toán chỉ đọc của P23.
++
++Các điều kiện bảo vệ:
++- Bắt buộc `--execute`, ACK chính xác và đủ cờ staging trước khi kết nối.
++- Hai tài khoản admin phải khác nhau; chỉ admin thực của VNHOST được duyệt.
++- Bằng chứng sinh mã `QA-*` tổng hợp, không dùng dữ liệu NCC/khách hàng.
++- Từ chối duyệt chính mình, bằng chứng không trùng hoặc đổi quyết định.
++- Duyệt lặp và dự kiến gửi NCC lặp không được tạo thêm CAPTURE/RELEASE.
++- `UNKNOWN_UPSTREAM` phải giữ khoản tiền chờ tới khi có hai người xác nhận; không tự retry NCC.
++- Có kiểm toán sổ tiền, lần gửi, hồ sơ phê duyệt sau khi quyết toán.
++
++## Kiểm tra đã thực thi trong phiên này
++
++- **166/166** kiểm thử SMM (bao gồm 6/6 test P25 mới), đạt.
++- **175/175** kiểm thử Marketplace, đạt.
++- Marketplace static smoke, đạt.
++- Quét cú pháp **1.116 TypeScript/TSX**, không phát hiện lỗi parse.
++- **Chưa chạy bài smoke MongoDB P25** vì không có kết nối replica set staging và dependencies tại máy chạy.
++- **Chưa chạy thành công `typecheck`/`next build` toàn hệ thống** do môi trường thiếu dependencies. Không nhầm kiểm tra cú pháp với typecheck.
++
++## Giới hạn và tiến độ nghiệm thu
++
++- P25 chỉ thêm khả năng kiểm tra end-to-end cho **luồng QA tổng hợp**; không triển khai worker gửi NCC thật, không chạy hoàn tiền production, không nối REST `add/cancel/refill` live.
++- **29/29 chức năng có mã một phần; 0/29 đã nghiệm thu hoàn chỉnh; 29/29 còn cần hoàn thiện hoặc nghiệm thu.** Các trạng thái không thay đổi so với P24.
++- Điều kiện để nghiệm thu C05/C06: môi trường staging replica set, unique index, chạy thành công các kịch bản chấp nhận, từ chối, timeout, đối soát hai người, race/rollback, sau đó tích hợp NCC giả lập qua HTTP trên staging; review bảo mật và `npm run typecheck && npm run build` đầy đủ.
++
++**Bản ZIP P25 là mã phát triển, tuyệt đối không bật SMM checkout live hoặc triển khai thẳng production.**
+--- /dev/null
++++ b/docs/SMM_P25_STATUS_29.md
+@@ -0,0 +1,80 @@
++# Bảng kiểm 29 chức năng SMMPANEL2 → VNHOST V4.5.4 (P25 · smoke kiểm thử đối soát hai quản trị viên trên staging)
++
++**Ngày:** 2026-11-22. Chỉ đánh dấu “hoàn thành” khi nghiệp vụ chạy đủ và đã nghiệm thu kiểm thử tích hợp, không chỉ khi file mã nguồn xuất hiện.
++
++| Phân loại | Số mục | Ý nghĩa |
++|---|---:|---|
++| **Đã có mã nền / triển khai một phần** | **29/29** | Toàn bộ 29 mục có dấu vết triển khai trong mã; không có nghĩa là đã chạy production |
++| **Chưa bắt đầu lập trình** | **0/29** | Toàn bộ 29 mục có mã nền từ P21 |
++| **Đã nghiệm thu đầy đủ** | **0/29** | Thiếu typecheck/build toàn dự án, kiểm thử MongoDB/NCC và nghiệm thu bảo mật |
++| **Còn phải hoàn thiện/nghiệm thu** | **29/29** | Chức năng một phần vẫn cần kiểm thử và hoàn thiện nghiệp vụ |
++
++## Bổ sung P25 (không thay đổi số mục nghiệm thu)
++
++**C05/C06**: Thêm smoke test tích hợp có thể chạy trên replica set staging thật: giữ tiền → `UNKNOWN_UPSTREAM` tổng hợp → Admin A đề xuất → Admin B duyệt chính xác bằng chứng → quyết toán nguyên tử → kiểm toán sổ. Bài test chặn tự duyệt, đổi quyết định và lặp phê duyệt. **Chưa thực thi được trên MongoDB staging**; không có lời gọi NCC thật; `checkout` production vẫn tắt.
++
++**Đếm toàn bộ tại P25:** 29/29 có mã một phần, **0/29 nghiệm thu đầy đủ**, 29/29 còn cần hoàn thiện/nghiệm thu.
++
++**Bốn đợt 11 mục đã bắt đầu đủ:** P18 (C10, A09, X03), P19 (X04, A12, A10), P20 (X05, X06, X07), P21 (A11, X08).
++
++## Thay đổi P24 (không thay đổi số mục đã nghiệm thu)
++
++**C05/C06:** Thêm bộ phân loại kết quả `add` của SMMv2: chỉ phản hồi có `order` hợp lệ, không có `error` mới được hiểu là `ACCEPTED`; mọi timeout, lỗi mạng, phản hồi không rõ hoặc `{error}` đều thành `UNKNOWN` và **không bao giờ tự retry**.
++
++Thêm service QA nối phản hồi **giả lập** tới sổ dispatch một lần và lệnh smoke staging `smm:smoke:staging` (bật đặc biệt, yêu cầu MongoDB replica set và test user/service riêng). Smoke kiểm tra idempotency, giữ/ghi nợ/hoàn tiền giả lập và ledger, không kết nối NCC thật. **Chưa chạy được staging smoke** do chưa có database/dependencies.
++
++**Đếm toàn bộ:** 29/29 có mã một phần; 0/29 đã nghiệm thu tích hợp; 29/29 còn cần hoàn thiện/nghiệm thu.
++
++## Thay đổi P23
++
++**C05/C06:** Bổ sung kiểm toán QA cho `SUBMITTING`, `UNKNOWN_UPSTREAM`, `REJECTED`, `PARTIAL`, kết quả duyệt 2 admin, tiền giữ và sổ giao dịch; có lệnh audit chỉ đọc trên MongoDB staging. **Chưa chạy staging và chưa đủ điều kiện nghiệm thu production**.
++
++## Tổng kết thay đổi P22 (giữ nguyên)
++
++**C02:** Quản trị có nút "Xem trước đồng bộ" và "Xác nhận đồng bộ". Nếu nhà cung cấp trả danh mục thiếu hơn 10% so với dịch vụ hiện tại, server từ chối đồng bộ; không áp dụng trạng thái ngừng cung cấp hàng loạt từ phản hồi nghi vấn. Có thêm fencing lease token và bộ test offline. Chưa hỗ trợ phê duyệt thay đổi danh mục lớn theo quy trình đặc biệt; chưa chạy thử với NCC/MongoDB thật.
++
++**Tổng trạng thái tại P24:** 29/29 có mã nền, 0/29 được nghiệm thu đầy đủ, 29/29 còn phải hoàn thiện và nghiệm thu.
++
++## Trạng thái 29 chức năng sau P23
++
++| Mã | Nội dung | Trạng thái | Dấu vết / phần chưa hoàn thiện |
++|---|---|---|---|
++| C01 | NCC SMMv2 | Một phần | `src/services/smm/provider-client.ts`; `src/models/smm-provider.model.ts` | Staging NCC, quản lý secret/khóa trong triển khai thực |
++| C02 | Đồng bộ danh mục và dịch vụ | Một phần | `src/services/smm/catalog.service.ts`; `src/lib/smm/catalog-snapshot.ts` | P22: preview chênh lệch và chặn rơi >10%, lease token chống race; vẫn cần nghiệm thu MongoDB và xử lý đồng bộ lỗi một phần |
++| C03 | Giá và lợi nhuận | Một phần | `src/services/smm/pricing.service.ts`; `src/lib/smm/core.ts` | Snapshot ở giao dịch mua thật, đối chiếu chi phí |
++| C04 | Giao diện đặt đơn SMM | Một phần | `src/app/smm/page.tsx` | Mẫu đơn động và checkout thật chưa mở |
++| C05 | Thanh toán ví VNHOST | Một phần | `src/services/smm/staging-finance.service.ts`; `smm-wallet-operation.model.ts` | Chỉ QA; thiếu checkout production và DB transaction staging |
++| C06 | Trạng thái và hoàn tiền | Một phần | `src/services/smm/reconciliation.service.ts`; `status-scheduler.service.ts` | Chưa hoàn tiền tự động production, chưa tích hợp NCC đầu-cuối |
++| C07 | Hủy đơn và Refill | Một phần | `src/services/smm/aftercare.service.ts` | Mới yêu cầu nội bộ, chưa gọi cancel/refill NCC |
++| C08 | Quản trị đơn SMM | Một phần | `src/trpc/routers/admin-smm.router.ts`; `src/app/adminPanel/smm/` | Thiếu workflow admin đầy đủ và RBAC riêng |
++| C09 | API SMMv2 khách/đại lý | Một phần | `src/app/api/v2/route.ts`; `src/services/smm/api-key.service.ts` | Chỉ đọc; chưa có `add/cancel/refill` thực |
++| C10 | Báo cáo lợi nhuận, doanh thu | Một phần | `src/lib/smm/report.ts`; `src/services/smm/report.service.ts`; `/adminPanel/smm/reports` | Có báo cáo QA/production riêng, doanh thu sổ ví, giá vốn ước tính; chưa có chi phí NCC thực và chưa kiểm thử database |
++| A01 | Đặt lịch chạy đơn | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, chưa có scheduler chạy thật |
++| A02 | Dripfeed | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, thiếu batch worker/settlement |
++| A03 | Nhiều link / bulk | Một phần | `/smm/plan` | Chưa tạo nhiều đơn hoặc giữ ngân sách production |
++| A04 | AI hỗ trợ tạo bình luận | Một phần | `src/services/smm/assistant.service.ts`; `/smm/assistant` | Đã có bản nháp 1–5 câu; chưa kiểm thử provider AI staging / kiểm duyệt thực |
++| A05 | Giá VIP/CTV/đại lý | Một phần | `src/models/smm-customer-tier.model.ts`; `pricing.service.ts` | Chưa kiểm chứng checkout, chống biến đổi snapshot |
++| A06 | AI Chat tư vấn SMM | Một phần | `src/lib/smm/ai-assistant.ts`; `/smm/assistant` | Đọc catalog công khai, chưa test AI provider thực / chính xác dữ liệu |
++| A07 | Email/Telegram đơn SMM | Một phần | `src/services/smm/notification.service.ts` | Chưa nối sự kiện production/runner gửi thật |
++| A08 | Coupon, affiliate, khuyến mãi | Một phần | `src/services/smm/catalog.service.ts` (preview coupon) | Thiếu consume/refund coupon và affiliate khi đơn thật |
++| A09 | Ticket quick replies/note/translate | Một phần | `src/models/ticket-admin-tool.model.ts`; `src/components/tickets/AdminTicketHelpers.tsx`; `adminTicket` router | Mẫu, ghi chú nội bộ và dịch bản nháp (opt-in); chưa nghiệm thu MongoDB/AI hoặc RBAC chi tiết |
++| A10 | Import SMMPANEL2 chọn lọc | Một phần | `scripts/smm-legacy-sanitize.py`; `scripts/smm-legacy-import-staging.ts`; `smm-legacy-staged-row.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| A11 | Child Panel | Một phần | `src/models/smm-tenant.model.ts`; `src/services/smm/child-panel.service.ts`; `/smm/child`, `/adminPanel/smm/child` | Mới lưu tenant + nhận diện domain DNS TXT; chưa cấp SSL, định tuyến domain, tenant checkout, phân quyền tenant và xử lý tiền |
++| A12 | API quản trị xử lý đơn thủ công | Một phần | `src/app/api/internal/smm/manual-orders/route.ts`; `smm-manual-review-event.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X02 | Đa tiền tệ | Một phần | `src/services/smm/currency.service.ts`; `smm-display-rate.model.ts` | Chỉ tỷ giá hiển thị SMM, chưa hỗ trợ toàn site |
++| X03 | Đa ngôn ngữ | Một phần | `src/lib/smm/i18n.ts`; `src/components/smm/SmmLocaleProvider.tsx`; `src/app/smm/layout.tsx` | Việt/Anh cho danh mục, batch, AI SMM; chưa phủ toàn bộ VNHOST/admin, SEO/route locale |
++| X04 | Phân quyền admin chi tiết | Một phần | `src/services/smm/admin-rbac.service.ts`; `src/app/adminPanel/smm/access` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X05 | Quản lý phiên nâng cao | Một phần | `src/models/auth-browser-session.model.ts`, `src/services/smm/session-control.service.ts`, `/smm/sessions` | Registry opt-in, cấp/thu hồi token theo thiết bị; chưa chạy DB, chưa ngắt Socket.IO đã kết nối, thiếu step-up và rollout production |
++| X06 | Menu/theme động | Một phần | `src/lib/smm/menu.ts`, `src/services/smm/menu.service.ts`, `/adminPanel/smm/menu`, `SmmNavigation` | Chỉ SMM menu + màu nhấn; chưa cấu hình toàn VNHOST; chưa nghiệm thu DB |
++| X07 | Dọn log/UTM | Một phần | `src/models/smm-utm-daily.model.ts`, `src/services/smm/utm.service.ts`, `/adminPanel/smm/attribution` | Chỉ thống kê UTM sau consent và TTL 90 ngày; chưa triển khai quy tắc dọn log tạm tổng quát |
++| X08 | Admin hỗ trợ phiên khách | Một phần | `src/models/smm-support-grant.model.ts`; `src/services/smm/support-access.service.ts`; `/smm/support`, `/adminPanel/smm/support` | Yêu cầu khách duyệt trước, admin chỉ xem snapshot SMM đã lọc 15 phút; chưa nghiệm thu MongoDB/RBAC staging; không có đăng nhập hộ vào tài khoản khách |
++
++## Cụ thể P21
++
++**A11 Child Panel**: một tenant/owner, `slug` và domain unique, tạo DNS TXT chứng minh quyền kiểm soát, trạng thái `PENDING_DOMAIN` → `VERIFIED`, admin có thể tạm dừng. Chỉ là đăng ký cấu hình và xác minh DNS, không chạy bộ máy cung cấp website, không định tuyến hostname hoặc bán hàng/thu tiền qua child domain. Flag `SMM_CHILD_PANEL_ENABLED=false`.
++
++**X08 Hỗ trợ có ủy quyền**: admin VNHOST có quyền SMM `support.view` gửi yêu cầu ghi rõ lý do; khách chỉ duyệt yêu cầu của chính mình, có quyền từ chối/thu hồi; quyền chỉ xem tồn tại 15 phút. Server chỉ trả `username`, tổng số đơn SMM, ID/trạng thái/thời gian 5 đơn gần nhất. Không có cookie/JWT, email, số dư, link đơn, mật khẩu, quyền đổi tài khoản hay hành động tài chính. Nhật ký yêu cầu/đồng ý nằm trong hồ sơ; mỗi lượt xem ghi riêng, khách thấy 30 lượt xem gần nhất. Flag `SMM_SUPPORT_ACCESS_ENABLED=false`.
++
++**Tương thích P20**: menu lưu từ P20 có 7 mục được nâng cấp thêm `child`/`support` mà không mất thứ tự/trạng thái cũ; 2 mục mới mặc định ẩn. Không sửa module thanh toán và order của VNHOST.
++
++**Kiểm thử còn thiếu**: cần chạy MongoDB replica set staging, kiểm tra unique/TTL index P21, kiểm thử đồng thời approve/revoke/view, DNS TXT thật, typecheck/Next.js build với đủ dependencies và kiểm tra an ninh. A11 đặc biệt vẫn thiếu provisioning DNS/SSL/domain routing, tenant checkout và cách ly giao dịch từng tenant.
+--- /dev/null
++++ b/docs/SMM_PHASE25_CHANGED_FILES.md
+@@ -0,0 +1,10 @@
++# P25 files added or changed compared with P24
++
++Count: **6** paths.
++
++- `SMM_P25_RELEASE_NOTES.md` — new
++- `docs/SMM_IMPLEMENTATION_PHASE25_PROGRESS.md` — new
++- `docs/SMM_P25_STATUS_29.md` — new
++- `package.json` — modified
++- `scripts/smm-p25-unknown-review-smoke.ts` — new
++- `tests/smm-p25-unknown-review-smoke.test.mjs` — new
+--- a/package.json
++++ b/package.json
+@@ -24,7 +24,8 @@
+     "lint:strict": "eslint --rule \"@typescript-eslint/no-explicit-any:error\" --rule \"react-hooks/set-state-in-effect:error\" --rule \"@typescript-eslint/no-require-imports:error\"",
+     "test:smm:offline": "node --experimental-strip-types --import ./scripts/smm-test-register.mjs --test tests/smm-*.test.mjs",
+     "smm:audit:staging": "tsx scripts/smm-p23-staging-ledger-preflight.ts",
+-    "smm:smoke:staging": "tsx scripts/smm-p24-staging-smoke.ts"
++    "smm:smoke:staging": "tsx scripts/smm-p24-staging-smoke.ts",
++    "smm:smoke:unknown:staging": "tsx scripts/smm-p25-unknown-review-smoke.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+--- /dev/null
++++ b/scripts/smm-p25-unknown-review-smoke.ts
+@@ -0,0 +1,127 @@
++/**
++ * P25 opt-in REAL MongoDB replica-set smoke for synthetic UNKNOWN review.
++ * Never invokes NCC HTTP, public tRPC, live checkout or live users.
++ * Writes ONLY into an explicitly acknowledged, isolated QA database.
++ *
++ * Example:
++ * NODE_ENV=development SMM_MODE=mock SMM_CHECKOUT_ENABLED=false \
++ * SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging \
++ * SMM_P25_UNKNOWN_ACK=STAGING_DUAL_REVIEW_MUTATIONS_ARE_OK MONGODB_URI=... \
++ * npm run smm:smoke:unknown:staging -- --execute USER_ID SERVICE_ID FIRST_ADMIN_ID SECOND_ADMIN_ID accepted
++ *
++ * Accepted | rejected. Requires valid isolated staging fixture users, service,
++ * provider, sufficient mock balance and required unique indexes.
++ * Does NOT clean up the ledger: immutable artifacts are retained for audit.
++ */
++import { randomUUID } from "node:crypto"
++import mongoose from "mongoose"
++import { qaReserveSmmOrder, qaFinishSmmOrder } from "../src/services/smm/staging-finance.service"
++import { assertDispatchQaGate, qaPrepareSmmDispatch } from "../src/services/smm/dispatch-qa.service"
++import { qaApplySyntheticSmmAddReply } from "../src/services/smm/mock-add-qa.service"
++import {
++  qaProposeUnknownSmmResolution, qaApproveUnknownSmmResolution,
++} from "../src/services/smm/unknown-review-qa.service"
++import { SmmOrder } from "../src/models/smm-order.model"
++import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
++import { SmmDispatchAttempt } from "../src/models/smm-dispatch-attempt.model"
++import { SmmDispatchReview } from "../src/models/smm-dispatch-review.model"
++import { User } from "../src/models/user.model"
++import { auditSmmQaLedger } from "../src/lib/smm/staging-ledger-audit"
++
++function assert(condition: unknown, message: string): asserts condition {
++  if (!condition) throw new Error(message)
++}
++async function expectRejection(action: () => Promise<unknown>, label: string) {
++  try { await action() } catch { return }
++  throw new Error(`Unexpected approval accepted: ${label}`)
++}
++async function main() {
++  // Check acknowledgment AND all static staging flags BEFORE opening a DB connection.
++  if (process.argv[2] !== "--execute" ||
++      process.env.SMM_P25_UNKNOWN_ACK !== "STAGING_DUAL_REVIEW_MUTATIONS_ARE_OK") {
++    console.log("P25 requires --execute and SMM_P25_UNKNOWN_ACK; no database connection made.")
++    return
++  }
++  if (process.env.NODE_ENV !== "development" || process.env.SMM_MODE !== "mock" ||
++      process.env.SMM_CHECKOUT_ENABLED !== "false" ||
++      process.env.SMM_FINANCE_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      process.env.SMM_DISPATCH_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      process.env.SMM_UNKNOWN_REVIEW_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT") {
++    throw new Error("P25 staging flags are not safe")
++  }
++  const [userId, serviceId, proposerId, approverId, mode, ...extras] = process.argv.slice(3)
++  assert(extras.length === 0 && [userId, serviceId, proposerId, approverId]
++    .every(x => /^[a-f\d]{24}$/i.test(x ?? "")), "Four MongoDB IDs are required")
++  assert(proposerId.toLowerCase() !== approverId.toLowerCase(), "Two distinct admin IDs required")
++  assert(mode === "accepted" || mode === "rejected", "Mode must be accepted or rejected")
++  await assertDispatchQaGate()
++  // Synthetic fixtures only; no HTTP transport to a provider.
++  const unique = randomUUID().replaceAll("-", "").toUpperCase()
++  const evidenceRef = `QA-P25_${unique}`
++  const reservation = await qaReserveSmmOrder({
++    userId, serviceId, targetLink: "https://example.com/smm-staging-fixture",
++    quantity: 100, clientIdempotencyKey: `p25-${unique.toLowerCase()}`,
++  })
++  const prepared = await qaPrepareSmmDispatch(userId, reservation.orderId)
++  const timeout = await qaApplySyntheticSmmAddReply({
++    userId, orderId: reservation.orderId,
++    attemptToken: prepared.attemptToken, scenario: "TIMEOUT",
++  })
++  assert(timeout.classification === "UNKNOWN" && !timeout.providerCallMade,
++    "Synthetic timeout must remain UNKNOWN with no NCC request")
++  const decision = mode === "accepted" ? "ACCEPTED" as const : "REJECTED" as const
++  const proposal = { adminId: proposerId, orderId: reservation.orderId, decision, evidenceRef }
++  const proposed = await qaProposeUnknownSmmResolution(proposal)
++  assert(proposed.state === "PENDING" && !proposed.idempotent, "First proposal must be pending")
++  const repeatedProposal = await qaProposeUnknownSmmResolution(proposal)
++  assert(repeatedProposal.idempotent, "Repeated identical proposal must not create another record")
++  await expectRejection(() => qaApproveUnknownSmmResolution(proposal), "self approval")
++  await expectRejection(() => qaApproveUnknownSmmResolution({
++    ...proposal, adminId: approverId, evidenceRef: `QA-WRONG_${unique}`,
++  }), "mismatched evidence")
++  await expectRejection(() => qaApproveUnknownSmmResolution({
++    ...proposal, adminId: approverId, decision: decision === "ACCEPTED" ? "REJECTED" : "ACCEPTED",
++  }), "mismatched decision")
++  const approval = { ...proposal, adminId: approverId }
++  const approved = await qaApproveUnknownSmmResolution(approval)
++  assert(approved.state === "APPROVED" && !approved.idempotent && !approved.supplierRequestSent,
++    "Independent administrator must approve with no supplier request")
++  const repeatedApproval = await qaApproveUnknownSmmResolution(approval)
++  assert(repeatedApproval.idempotent, "Repeated approval must not settle the wallet twice")
++  if (mode === "accepted") {
++    const finished = await qaFinishSmmOrder(userId, reservation.orderId, "COMPLETED", 0)
++    assert(finished.status === "COMPLETED", "Accepted QA order failed to complete")
++    const afterFinish = await qaApproveUnknownSmmResolution(approval)
++    assert(afterFinish.idempotent, "Approved QA evidence must remain idempotent after completion")
++  }
++  const order = await SmmOrder.findById(reservation.orderId).lean()
++  const ops = await SmmWalletOperation.find({ orderId: reservation.orderId }).lean()
++  const attempt = await SmmDispatchAttempt.findOne({ orderId: reservation.orderId }).lean()
++  const review = await SmmDispatchReview.findOne({ orderId: reservation.orderId }).lean()
++  const wallet = await User.collection.findOne({ _id: order?.userId }, {
++    projection: { money: 1, reservedMoney: 1,
++      [`balanceReservations.${reservation.orderId}`]: 1 },
++  })
++  assert(order && attempt && review && wallet && review.approvedBy &&
++    String(review.proposedBy) !== String(review.approvedBy) &&
++    attempt.supplierRequestSent === false, "Missing or unsafe QA evidence")
++  const held = (wallet.balanceReservations as Record<string, {amount: number; status: string}> | undefined)
++    ?.[reservation.orderId] ?? null
++  const errors = auditSmmQaLedger(order, ops, held, attempt, review)
++  assert(errors.length === 0, `QA ledger disagreement: ${errors.join(",")}`)
++  assert(review.state === "APPROVED" && review.decision === decision,
++    "Two-admin approval journal is inconsistent")
++  assert(order.status === (mode === "accepted" ? "COMPLETED" : "REJECTED"),
++    "Unexpected terminal QA order status")
++  console.log(JSON.stringify({ scenario: mode, orderId: reservation.orderId,
++    status: order.status, independentApprovers: true, selfApprovalDenied: true,
++    wrongEvidenceDenied: true, duplicateApprovalSafe: true, ledgerVerified: true,
++    externalSupplierCalls: 0, productionWrites: false }, null, 2))
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : "P25 unknown review smoke failed")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+--- /dev/null
++++ b/tests/smm-p25-unknown-review-smoke.test.mjs
+@@ -0,0 +1,66 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { auditSmmQaLedger } from "../src/lib/smm/staging-ledger-audit.ts"
++import { smmCanApproveUnknownReview, smmCanReviewUnknown } from "../src/lib/smm/unknown-review-qa.ts"
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++const reserve = {kind:"RESERVE", amountVnd:2400,status:"APPLIED"}
++const capture = {kind:"CAPTURE", amountVnd:2400,status:"APPLIED"}
++const release = {kind:"RELEASE", amountVnd:2400,status:"APPLIED"}
++const order = {qaSandbox:true,status:"UNKNOWN_UPSTREAM",reservedVnd:2400,chargedVnd:0,refundedVnd:0}
++const hold = {amount:2400,status:"reserved"}
++const consumed = {amount:2400,status:"consumed"}
++const released = {amount:2400,status:"released"}
++const attempt = phase => ({phase,supplierRequestSent:false})
++const first = "aaaaaaaaaaaaaaaaaaaaaaaa", second = "bbbbbbbbbbbbbbbbbbbbbbbb"
++const review = (decision, state="APPROVED") => ({decision,state})
++test("P25: synthetic timeout holds money until two-person review", () => {
++  assert.deepEqual(auditSmmQaLedger(order, [reserve], hold, attempt("UNKNOWN"), review("ACCEPTED","PENDING")), [])
++  assert.equal(smmCanReviewUnknown({status:order.status,qaSandbox:true,attemptPhase:"UNKNOWN",
++    supplierRequestSent:false,reservedVnd:2400,chargedVnd:0,refundedVnd:0,hasUpstreamId:false}),true)
++  assert.ok(auditSmmQaLedger(order,[reserve,capture],hold,attempt("UNKNOWN"),review("ACCEPTED","PENDING")).includes("JOURNAL_CAPTURE"))
++})
++test("P25: exactly one capture or release after independent approval", () => {
++  assert.deepEqual(auditSmmQaLedger({...order,status:"COMPLETED",chargedVnd:2400},[reserve,capture],consumed,attempt("ACCEPTED"),review("ACCEPTED")),[])
++  assert.deepEqual(auditSmmQaLedger({...order,status:"REJECTED"},[reserve,release],released,attempt("REJECTED"),review("REJECTED")),[])
++  const doubleCapture = auditSmmQaLedger({...order,status:"COMPLETED",chargedVnd:2400},[reserve,capture,capture],consumed,attempt("ACCEPTED"),review("ACCEPTED"))
++  assert.ok(doubleCapture.includes("JOURNAL_CAPTURE"))
++  const wrongDecision = auditSmmQaLedger({...order,status:"COMPLETED",chargedVnd:2400},[reserve,capture],consumed,attempt("ACCEPTED"),review("REJECTED"))
++  assert.ok(wrongDecision.includes("REVIEW_APPROVED_MISMATCH"))
++})
++test("P25: rejects the proposing admin and evidence/decision drift", () => {
++  const base = {proposerId:first,approverId:second,state:"PENDING",savedDecision:"ACCEPTED",
++    confirmedDecision:"ACCEPTED",savedEvidenceRef:"QA-FAKESTAGING_2026",confirmedEvidenceRef:"QA-FAKESTAGING_2026"}
++  assert.equal(smmCanApproveUnknownReview(base),true)
++  for(const changes of [{approverId:first},{confirmedDecision:"REJECTED"},{confirmedEvidenceRef:"QA-OTHER_2026"},{state:"APPROVED"}]) {
++    assert.equal(smmCanApproveUnknownReview({...base,...changes}),false)
++  }
++})
++test("P25: DB smoke requires an explicit acknowledgement before any connect", () => {
++  const source=read("scripts/smm-p25-unknown-review-smoke.ts")
++  assert.match(source,/SMM_P25_UNKNOWN_ACK/)
++  assert.match(source,/STAGING_DUAL_REVIEW_MUTATIONS_ARE_OK/)
++  assert.ok(source.indexOf("SMM_P25_UNKNOWN_ACK")<source.indexOf("await assertDispatchQaGate()"))
++  assert.match(source,/qaReserveSmmOrder/)
++  assert.match(source,/qaPrepareSmmDispatch/)
++  assert.match(source,/scenario: "TIMEOUT"/)
++  assert.match(source,/qaProposeUnknownSmmResolution/)
++  assert.match(source,/qaApproveUnknownSmmResolution/)
++  assert.match(source,/auditSmmQaLedger/)
++  assert.doesNotMatch(source,/callSmmProvider|https\.request|fetch\(|axios\.|\.post\(/)
++})
++test("P25: public API/router/cron and source provider adapter cannot invoke review QA", () => {
++  for (const path of ["src/trpc/routers/smm.router.ts", "src/trpc/routers/admin-smm.router.ts",
++    "src/app/api/v2/route.ts", "src/services/smm/status-scheduler.service.ts"]) {
++    assert.doesNotMatch(read(path), /qaApproveUnknownSmmResolution|smm-p25-unknown-review-smoke/)
++  }
++  const provider=read("src/services/smm/provider-client.ts")
++  assert.match(provider,/action !== "services" && action !== "balance"/)
++})
++test("P25: explicit script command is present without changing default flags", () => {
++  const pkg=JSON.parse(read("package.json"))
++  assert.equal(pkg.scripts["smm:smoke:unknown:staging"],"tsx scripts/smm-p25-unknown-review-smoke.ts")
++  const env=read(".env.example")
++  assert.match(env,/SMM_CHECKOUT_ENABLED=false/)
++  assert.match(env,/SMM_UNKNOWN_REVIEW_QA_ENABLED=false/)
++})

@@ -1,0 +1,492 @@
+diff --git a/.env.example b/.env.example
+index 3868a99..d603640 100644
+--- a/.env.example
++++ b/.env.example
+@@ -118,3 +118,6 @@ SMM_P28_AFTERCARE_ACK=false
+ # P30 C02 synthetic catalog rollback smoke; staging replica set ONLY (off by default).
+ SMM_P30_CATALOG_ACK=false
+ SMM_P30_CATALOG_SMOKE_ACK=false
++
++# P33 isolated staging ONLY: no supplier HTTP, no production checkout
++SMM_P33_EVIDENCE_SMOKE_ACK=false
+diff --git a/package.json b/package.json
+index a12ee44..d4935af 100644
+--- a/package.json
++++ b/package.json
+@@ -30,7 +30,8 @@
+     "smm:smoke:worker:staging": "tsx scripts/smm-p27-worker-smoke.ts",
+     "smm:smoke:aftercare:staging": "tsx scripts/smm-p28-aftercare-smoke.ts",
+     "smm:audit:aftercare:staging": "tsx scripts/smm-p29-aftercare-audit.ts",
+-    "smm:smoke:catalog:staging": "tsx scripts/smm-p30-catalog-atomic-smoke.ts"
++    "smm:smoke:catalog:staging": "tsx scripts/smm-p30-catalog-atomic-smoke.ts",
++    "smm:smoke:dispatch-evidence:staging": "tsx scripts/smm-p33-dispatch-evidence-smoke.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+diff --git a/scripts/smm-p33-dispatch-evidence-smoke.ts b/scripts/smm-p33-dispatch-evidence-smoke.ts
+new file mode 100644
+index 0000000..812490d
+--- /dev/null
++++ b/scripts/smm-p33-dispatch-evidence-smoke.ts
+@@ -0,0 +1,107 @@
++/**
++ * P33 opt-in integration smoke for the actual MongoDB QA transaction fence.
++ * Never imports the NCC transport or creates production orders.
++ *
++ * NODE_ENV=development SMM_MODE=mock SMM_CHECKOUT_ENABLED=false \
++ * SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging MONGODB_URI=... \
++ * SMM_P33_EVIDENCE_SMOKE_ACK=STAGING_P33_EVIDENCE_OK \
++ * npm run smm:smoke:dispatch-evidence:staging -- --execute USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID
++ */
++import { randomUUID } from "node:crypto"
++import mongoose from "mongoose"
++import { assertDispatchQaGate, qaPrepareSmmDispatch, qaSimulateSmmDispatchResult } from "../src/services/smm/dispatch-qa.service"
++import { qaReserveSmmOrder, qaFinishSmmOrder } from "../src/services/smm/staging-finance.service"
++import { qaProposeUnknownSmmResolution, qaApproveUnknownSmmResolution } from "../src/services/smm/unknown-review-qa.service"
++import { SmmOrder } from "../src/models/smm-order.model"
++import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
++import { SmmDispatchAttempt } from "../src/models/smm-dispatch-attempt.model"
++import { SmmDispatchReview } from "../src/models/smm-dispatch-review.model"
++import { User } from "../src/models/user.model"
++import { auditSmmQaLedger } from "../src/lib/smm/staging-ledger-audit"
++import type { SmmQaDispatchOutcome } from "../src/lib/smm/dispatch-qa"
++
++function check(value: unknown, message: string): asserts value {
++  if (!value) throw new Error(message)
++}
++async function audit(orderId: string) {
++  const order = await SmmOrder.findById(orderId).lean()
++  check(order && order.qaSandbox, "Không tìm thấy đơn QA")
++  const operations = await SmmWalletOperation.find({ orderId: order._id }).lean()
++  const attempt = await SmmDispatchAttempt.findOne({ orderId: order._id }).lean()
++  const review = await SmmDispatchReview.findOne({ orderId: order._id }).lean()
++  const user = await User.collection.findOne({ _id: order.userId }, {
++    projection: { [`balanceReservations.${orderId}`]: 1 },
++  })
++  const reservation = (user?.balanceReservations as Record<string, { status: string; amount: number }> | undefined)?.[orderId] ?? null
++  const errors = auditSmmQaLedger(order, operations.map(op => ({
++    kind: op.kind, amountVnd: op.amountVnd, status: op.status,
++    orderId: String(op.orderId), userId: String(op.userId), businessKey: op.businessKey,
++  })), reservation, attempt ? {
++    phase: attempt.phase, supplierRequestSent: attempt.supplierRequestSent,
++    workerState: attempt.workerState, workerClaimToken: attempt.workerClaimToken,
++    workerClaimedAt: attempt.workerClaimedAt, attemptToken: attempt.attemptToken,
++    orderId: String(attempt.orderId), userId: String(attempt.userId), providerId: String(attempt.providerId),
++  } : null, review ? {
++    state: review.state, decision: review.decision, attemptToken: review.attemptToken,
++    orderId: String(review.orderId), proposedBy: String(review.proposedBy),
++    approvedBy: review.approvedBy ? String(review.approvedBy) : null,
++  } : null, { orderId, userId: String(order.userId), providerId: String(order.providerId) })
++  check(errors.length === 0, `Kiểm toán QA không khớp: ${errors.join(", ")}`)
++  check(attempt?.supplierRequestSent === false, "Script không được gọi NCC")
++  return operations
++}
++async function runScenario(userId: string, serviceId: string, a: string, b: string, outcome: SmmQaDispatchOutcome) {
++  const reserved = await qaReserveSmmOrder({
++    userId, serviceId, quantity: 100,
++    targetLink: "https://example.com/smm-p33-dispatch-evidence-only",
++    clientIdempotencyKey: `p33-evidence-${randomUUID().replaceAll("-", "")}`,
++  })
++  const prepared = await qaPrepareSmmDispatch(userId, reserved.orderId)
++  const request = { userId, orderId: reserved.orderId, attemptToken: prepared.attemptToken, outcome }
++  const first = await qaSimulateSmmDispatchResult(request)
++  check(!first.idempotent, "Kết quả đầu không được là xử lý lặp")
++  const repeated = await qaSimulateSmmDispatchResult(request)
++  check(repeated.idempotent, "P33 phải trả kết quả đọc lại có bằng chứng ví đầy đủ")
++  await audit(reserved.orderId)
++  if (outcome === "ACCEPTED") {
++    await qaFinishSmmOrder(userId, reserved.orderId, "COMPLETED", 0)
++    const afterCompletion = await qaSimulateSmmDispatchResult(request)
++    check(afterCompletion.idempotent && afterCompletion.status === "COMPLETED",
++      "Không xác minh được CAPTURE sau khi đơn hoàn tất")
++  }
++  if (outcome === "UNKNOWN") {
++    const evidenceRef = `QA-P33_${randomUUID().replaceAll("-", "")}`
++    await qaProposeUnknownSmmResolution({ orderId: reserved.orderId, adminId: a, decision: "REJECTED", evidenceRef })
++    const reviewed = await qaApproveUnknownSmmResolution({ orderId: reserved.orderId, adminId: b,
++      decision: "REJECTED", evidenceRef })
++    check(reviewed.state === "APPROVED", "UNKNOWN phải do admin thứ hai quyết toán")
++  }
++  const finalRows = await audit(reserved.orderId)
++  check(finalRows.filter(r => r.kind === "CAPTURE" || r.kind === "RELEASE").length === 1,
++    "Không có đúng một quyết toán CAPTURE/RELEASE")
++  return { scenario: outcome, orderId: reserved.orderId, providerCallsMade: 0 }
++}
++async function main() {
++  if (process.argv[2] !== "--execute" ||
++      process.env.SMM_P33_EVIDENCE_SMOKE_ACK !== "STAGING_P33_EVIDENCE_OK") {
++    console.log("P33 smoke locked. No database opened. Requires explicit staging ACK and --execute.")
++    return
++  }
++  const [userId, serviceId, adminA, adminB, ...extra] = process.argv.slice(3)
++  check(extra.length === 0 && [userId, serviceId, adminA, adminB].every(x => /^[a-f\d]{24}$/i.test(x ?? "")),
++    "Cần USER_ID SERVICE_ID ADMIN_A_ID ADMIN_B_ID")
++  check(adminA.toLowerCase() !== adminB.toLowerCase(), "Đối soát UNKNOWN cần hai admin khác nhau")
++  await assertDispatchQaGate() // replica set + unique indexes + strict isolated staging flags
++  const results=[]
++  for (const outcome of ["ACCEPTED", "REJECTED", "UNKNOWN"] as const) {
++    results.push(await runScenario(userId,serviceId,adminA,adminB,outcome))
++  }
++  console.log(JSON.stringify({ stagingOnly:true, passed:true, results }, null, 2))
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : "P33 staging smoke failed")
++  process.exitCode=1
++}).finally(async () => { await mongoose.disconnect() })
+diff --git a/src/lib/smm/dispatch-settlement-fence.ts b/src/lib/smm/dispatch-settlement-fence.ts
+new file mode 100644
+index 0000000..80bb350
+--- /dev/null
++++ b/src/lib/smm/dispatch-settlement-fence.ts
+@@ -0,0 +1,113 @@
++/**
++ * P33: Immutable QA send-intent and wallet evidence fence.
++ * Pure validation, used INSIDE the staging settlement transaction before any
++ * wallet/order write and again for an idempotent read of an earlier result.
++ * This module has no database, network, production checkout, or NCC side effect.
++ */
++import type { SmmQaDispatchOutcome } from "./dispatch-qa"
++
++export type SmmQaSettlementRow = {
++  orderId: string; userId: string; businessKey: string
++  kind: string; status: string; amountVnd: number
++}
++export type SmmQaDispatchEvidence = {
++  orderId: string; userId: string; providerId: string
++  attemptOrderId: string; attemptUserId: string; attemptProviderId: string
++  attemptToken: string; attemptPhase: string; workerState: string
++  workerClaimToken?: string | null; workerClaimedAt?: Date | null
++  providedWorkerClaimToken?: string
++  workerFinalizedAt?: Date | null; resultRecordedAt?: Date | null
++  supplierRequestSent: boolean
++  orderStatus: string; reservedVnd: number; chargedVnd: number; refundedVnd: number
++  qaSandbox: boolean; hasUpstreamId: boolean
++  pollPausedForReview: boolean; nextProviderPollAt?: Date | null
++  /** Verified using User.exists() in the SAME MongoDB snapshot transaction. */
++  walletReservationMatches: boolean
++  reserveRows: readonly SmmQaSettlementRow[]
++  settlementRows: readonly SmmQaSettlementRow[]
++  outcome: SmmQaDispatchOutcome
++}
++
++const oid = (v: string) => /^[0-9a-f]{24}$/i.test(v)
++const uuid = (v: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v)
++const date = (d: Date | null | undefined): d is Date =>
++  d instanceof Date && Number.isFinite(d.getTime())
++
++/** Any unexpected extra row, foreign owner, uncommitted journal, or wrong business key DENIES. */
++function moneyRowsIntact(input: SmmQaDispatchEvidence): boolean {
++  if (input.reserveRows.length !== 1) return false
++  const all = [...input.reserveRows, ...input.settlementRows]
++  return all.every(r => {
++    const suffix = r.kind === "REFUND" ? "REFUND:terminal" : r.kind
++    return ["RESERVE", "CAPTURE", "RELEASE", "REFUND"].includes(r.kind) &&
++      r.orderId === input.orderId && r.userId === input.userId &&
++      r.businessKey === `smm:${input.orderId}:${suffix}` &&
++      r.status === "APPLIED" && Number.isSafeInteger(r.amountVnd) && r.amountVnd > 0
++  }) && input.reserveRows[0].kind === "RESERVE" &&
++    input.reserveRows[0].amountVnd === input.reservedVnd
++}
++
++/** A successful re-read MUST prove the original financial outcome, not just matching status text. */
++export function smmQaDispatchSettlementEvidenceIntact(i: SmmQaDispatchEvidence): boolean {
++  if (!oid(i.orderId) || !oid(i.userId) || !oid(i.providerId) ||
++      i.attemptOrderId !== i.orderId || i.attemptUserId !== i.userId ||
++      i.attemptProviderId !== i.providerId || !uuid(i.attemptToken) ||
++      i.supplierRequestSent !== false || i.qaSandbox !== true ||
++      i.hasUpstreamId || i.pollPausedForReview !== true || i.nextProviderPollAt != null ||
++      !i.walletReservationMatches || !Number.isSafeInteger(i.reservedVnd) || i.reservedVnd <= 0 ||
++      !Number.isSafeInteger(i.chargedVnd) || !Number.isSafeInteger(i.refundedVnd) ||
++      i.chargedVnd < 0 || i.refundedVnd < 0 || i.refundedVnd > i.chargedVnd ||
++      !moneyRowsIntact(i)) return false
++
++  const claimed = i.workerClaimToken != null
++  if (claimed) {
++    if (!uuid(i.workerClaimToken!) || !date(i.workerClaimedAt)) return false
++  } else if (i.workerClaimedAt != null) return false
++
++  if (i.attemptPhase === "PREPARED") {
++    // Fresh settlement: the held amount and one immutable RESERVE are untouched.
++    if (i.orderStatus !== "SUBMITTING" || i.chargedVnd !== 0 || i.refundedVnd !== 0 ||
++        i.settlementRows.length !== 0 || i.workerFinalizedAt != null ||
++        i.resultRecordedAt != null) return false
++    if (i.workerState === "PENDING") {
++      return !claimed && i.providedWorkerClaimToken == null
++    }
++    return i.workerState === "CLAIMED" && claimed &&
++      i.providedWorkerClaimToken === i.workerClaimToken
++  }
++
++  // Terminal state must have durable completion evidence before idempotent return.
++  if (i.attemptPhase !== i.outcome || !date(i.resultRecordedAt) ||
++      !date(i.workerFinalizedAt) ||
++      // Finalized and recorded fields are written by consecutive Date() calls;
++      // neither has a contractual ordering, but a large skew is corrupt evidence.
++      Math.abs(i.resultRecordedAt.getTime() - i.workerFinalizedAt.getTime()) > 30_000 ||
++      (claimed && (i.workerClaimedAt!.getTime() > i.resultRecordedAt.getTime() ||
++                   i.workerClaimedAt!.getTime() > i.workerFinalizedAt.getTime())) ||
++      i.providedWorkerClaimToken != null) return false
++  if (i.outcome === "UNKNOWN") {
++    return i.workerState === "REVIEW_REQUIRED" && i.orderStatus === "UNKNOWN_UPSTREAM" &&
++      i.chargedVnd === 0 && i.refundedVnd === 0 && i.settlementRows.length === 0
++  }
++  if (i.workerState !== "DONE") return false
++  if (i.outcome === "REJECTED") {
++    return i.orderStatus === "REJECTED" && i.chargedVnd === 0 && i.refundedVnd === 0 &&
++      i.settlementRows.length === 1 && i.settlementRows[0].kind === "RELEASE" &&
++      i.settlementRows[0].amountVnd === i.reservedVnd
++  }
++  if (!["PROCESSING", "COMPLETED", "PARTIAL", "CANCELED"].includes(i.orderStatus) ||
++      i.chargedVnd !== i.reservedVnd) return false
++  const capture = i.settlementRows.filter(row => row.kind === "CAPTURE")
++  const refunds = i.settlementRows.filter(row => row.kind === "REFUND")
++  if (capture.length !== 1 || capture[0].amountVnd !== i.reservedVnd ||
++      i.settlementRows.length !== 1 + refunds.length || refunds.length > 1) return false
++  if (i.orderStatus === "PROCESSING" || i.orderStatus === "COMPLETED") {
++    return i.refundedVnd === 0 && refunds.length === 0
++  }
++  if (i.orderStatus === "PARTIAL") {
++    return i.refundedVnd > 0 && i.refundedVnd < i.chargedVnd &&
++      refunds.length === 1 && refunds[0].amountVnd === i.refundedVnd
++  }
++  return i.refundedVnd === i.chargedVnd && refunds.length === 1 &&
++    refunds[0].amountVnd === i.refundedVnd
++}
+diff --git a/src/services/smm/dispatch-qa.service.ts b/src/services/smm/dispatch-qa.service.ts
+index 1281f8a..d22715a 100644
+--- a/src/services/smm/dispatch-qa.service.ts
++++ b/src/services/smm/dispatch-qa.service.ts
+@@ -10,6 +10,7 @@ import { SmmOrder } from "@/models/smm-order.model"
+ import { SmmWalletOperation } from "@/models/smm-wallet-operation.model"
+ import { User } from "@/models/user.model"
+ import { LogBalance } from "@/models/log.model"
++import { smmQaDispatchSettlementEvidenceIntact } from "@/lib/smm/dispatch-settlement-fence"
+ import { assertStagingGate } from "./staging-finance.service"
+ import {
+   smmDispatchQaAllowed, smmQaCanPrepareDispatch, smmQaDispatchResult,
+@@ -144,18 +145,47 @@ export async function qaSimulateSmmDispatchResult(input: {
+       if (!input.workerClaimToken || attempt.workerClaimToken !== input.workerClaimToken) {
+         throw new Error("Send-intent đã được worker nhận; không cho quyết toán bên ngoài")
+       }
+-    } else if (input.workerClaimToken || attempt.workerState === "REVIEW_REQUIRED") {
++    } else if (input.workerClaimToken ||
++               (attempt.workerState === "REVIEW_REQUIRED" && attempt.phase !== "UNKNOWN")) {
+       throw new Error("Claim worker không hợp lệ hoặc cần đối soát hai admin")
+     }
+     const decision = smmQaDispatchResult(attempt.phase, input.outcome)
++    // P33: audit FINANCIAL and send-intent evidence in the same snapshot as
++    // the proposed wallet write OR idempotent terminal return. No NCC I/O.
++    // Use bounded journal reads; >4 terminal rows are categorically unsafe.
++    const reserveRows = await SmmWalletOperation.find({ orderId, kind: "RESERVE" })
++      .session(session).limit(3).lean()
++    const settlementRows = await SmmWalletOperation.find({
++      orderId, kind: { $in: ["CAPTURE", "RELEASE", "REFUND"] },
++    }).session(session).limit(5).lean()
++    const path = reservationPath(orderId)
++    const reservationStatus = attempt.phase === "PREPARED" || attempt.phase === "UNKNOWN"
++      ? "reserved" : attempt.phase === "ACCEPTED" ? "consumed" : "released"
++    const walletReservationMatches = Boolean(await User.exists({
++      _id: userId, [`${path}.status`]: reservationStatus, [`${path}.amount`]: order.reservedVnd,
++      ...(reservationStatus === "reserved" ? { reservedMoney: { $gte: order.reservedVnd } } : {}),
++    }).session(session))
++    if (!smmQaDispatchSettlementEvidenceIntact({
++      orderId: String(orderId), userId: String(userId), providerId: String(order.providerId),
++      attemptOrderId: String(attempt.orderId), attemptUserId: String(attempt.userId),
++      attemptProviderId: String(attempt.providerId), attemptToken: attempt.attemptToken,
++      attemptPhase: attempt.phase, workerState: attempt.workerState,
++      workerClaimToken: attempt.workerClaimToken, workerClaimedAt: attempt.workerClaimedAt,
++      providedWorkerClaimToken: input.workerClaimToken,
++      workerFinalizedAt: attempt.workerFinalizedAt, resultRecordedAt: attempt.resultRecordedAt,
++      supplierRequestSent: attempt.supplierRequestSent, orderStatus: order.status,
++      qaSandbox: order.qaSandbox, hasUpstreamId: Boolean(order.upstreamOrderId),
++      pollPausedForReview: Boolean(order.pollPausedForReview),
++      nextProviderPollAt: order.nextProviderPollAt,
++      reservedVnd: order.reservedVnd, chargedVnd: order.chargedVnd,
++      refundedVnd: order.refundedVnd, walletReservationMatches,
++      reserveRows: reserveRows.map(r => ({ orderId: String(r.orderId), userId: String(r.userId),
++        businessKey: r.businessKey, kind: r.kind, status: r.status, amountVnd: r.amountVnd })),
++      settlementRows: settlementRows.map(r => ({ orderId: String(r.orderId), userId: String(r.userId),
++        businessKey: r.businessKey, kind: r.kind, status: r.status, amountVnd: r.amountVnd })),
++      outcome: input.outcome,
++    })) throw new Error("P33: send-intent, khoản giữ ví hoặc bút toán quyết toán QA sai lệch")
+     if (decision.idempotent) {
+-      // A previous ACCEPTED outcome may already have progressed to terminal QA settlement.
+-      const settledAfterAcceptance = attempt.phase === "ACCEPTED" &&
+-        ["COMPLETED", "PARTIAL", "CANCELED"].includes(order.status) &&
+-        order.chargedVnd === order.reservedVnd
+-      if (order.status !== decision.orderStatus && !settledAfterAcceptance) {
+-        throw new Error("Đơn và send-intent mâu thuẫn; cần đối soát")
+-      }
+       return { orderId: String(orderId), status: order.status, phase: attempt.phase, idempotent: true }
+     }
+     if (order.status !== "SUBMITTING" || !order.pollPausedForReview || order.upstreamOrderId) {
+diff --git a/tests/smm-p33-dispatch-settlement-fence.test.mjs b/tests/smm-p33-dispatch-settlement-fence.test.mjs
+new file mode 100644
+index 0000000..bb630ce
+--- /dev/null
++++ b/tests/smm-p33-dispatch-settlement-fence.test.mjs
+@@ -0,0 +1,161 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { smmQaDispatchSettlementEvidenceIntact } from '../src/lib/smm/dispatch-settlement-fence.ts'
++
++const orderId='a'.repeat(24), userId='b'.repeat(24), providerId='c'.repeat(24)
++const token='59c1639e-614d-4acb-9ab7-26c20a4b9494'
++const claimedAt=new Date('2026-11-22T01:00:00.000Z')
++const endedAt=new Date('2026-11-22T01:01:00.000Z')
++const row=(kind,amountVnd=2000)=>({orderId,userId,
++  businessKey:`smm:${orderId}:${kind==='REFUND'?'REFUND:terminal':kind}`,
++  kind,amountVnd,status:'APPLIED'})
++const fresh={
++  orderId,userId,providerId,attemptOrderId:orderId,attemptUserId:userId,
++  attemptProviderId:providerId,attemptToken:token,attemptPhase:'PREPARED',
++  workerState:'PENDING',workerClaimToken:null,workerClaimedAt:null,
++  workerFinalizedAt:null,resultRecordedAt:null,supplierRequestSent:false,
++  orderStatus:'SUBMITTING',reservedVnd:2000,chargedVnd:0,refundedVnd:0,
++  qaSandbox:true,hasUpstreamId:false,pollPausedForReview:true,nextProviderPollAt:null,
++  walletReservationMatches:true,reserveRows:[row('RESERVE')],settlementRows:[],outcome:'ACCEPTED',
++}
++const settled={...fresh,attemptPhase:'ACCEPTED',workerState:'DONE',
++  resultRecordedAt:endedAt,workerFinalizedAt:endedAt,
++  orderStatus:'PROCESSING',chargedVnd:2000,settlementRows:[row('CAPTURE')]}
++const read=(path)=>readFileSync(new URL(`../${path}`,import.meta.url),'utf8')
++
++test('P33 intact fresh held QA order is eligible for a single settlement',()=>{
++  assert.equal(smmQaDispatchSettlementEvidenceIntact(fresh),true)
++  assert.equal(smmQaDispatchSettlementEvidenceIntact({...fresh,outcome:'REJECTED'}),true)
++  assert.equal(smmQaDispatchSettlementEvidenceIntact({...fresh,outcome:'UNKNOWN'}),true)
++})
++test('P33 claimed worker must pass its immutable claim token',()=>{
++  const claimed={...fresh,workerState:'CLAIMED',workerClaimToken:token,
++    workerClaimedAt:claimedAt,providedWorkerClaimToken:token}
++  assert.equal(smmQaDispatchSettlementEvidenceIntact(claimed),true)
++  for(const change of [
++    {providedWorkerClaimToken:'wrong'}, {providedWorkerClaimToken:undefined},
++    {workerClaimToken:null}, {workerClaimedAt:null},
++    {workerClaimToken:'not-a-uuid'}, {workerState:'REVIEW_REQUIRED'},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...claimed,...change}),false)
++})
++test('P33 rejects foreign owner/provider/order and bogus send intent identity',()=>{
++  for(const change of [
++    {attemptOrderId:userId},{attemptUserId:orderId},{attemptProviderId:userId},
++    {attemptToken:'fake'}, {orderId:'bad'}, {qaSandbox:false},
++    {supplierRequestSent:true},{hasUpstreamId:true},
++    {pollPausedForReview:false},{nextProviderPollAt:new Date()},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...fresh,...change}),false)
++})
++test('P33 rejects missing/duplicated/foreign RESERVE ledger and wrong status/amount',()=>{
++  for(const change of [
++    {reserveRows:[]},{reserveRows:[row('RESERVE'),row('RESERVE')]},
++    {reserveRows:[{...row('RESERVE'),userId:providerId}]},
++    {reserveRows:[{...row('RESERVE'),orderId:providerId}]},
++    {reserveRows:[{...row('RESERVE'),businessKey:'other'}]},
++    {reserveRows:[{...row('RESERVE'),amountVnd:2001}]},
++    {reserveRows:[{...row('RESERVE'),status:'PENDING'}]},
++    {walletReservationMatches:false},{reservedVnd:-1},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...fresh,...change}),false)
++})
++test('P33 prevents fresh settlement when a terminal money row already exists',()=>{
++  for(const change of [
++    {settlementRows:[row('CAPTURE')]},{settlementRows:[row('RELEASE')]},
++    {settlementRows:[row('REFUND',500)]},{chargedVnd:2000},
++    {refundedVnd:1},{workerFinalizedAt:endedAt},{resultRecordedAt:endedAt},
++    {orderStatus:'PROCESSING'},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...fresh,...change}),false)
++})
++test('P33 accepted result idempotency must prove exactly one valid CAPTURE',()=>{
++  assert.equal(smmQaDispatchSettlementEvidenceIntact(settled),true)
++  for(const change of [
++    {settlementRows:[]},{settlementRows:[row('CAPTURE'),row('CAPTURE')]},
++    {settlementRows:[row('CAPTURE',1999)]},
++    {settlementRows:[{...row('CAPTURE'),userId:providerId}]},
++    {settlementRows:[{...row('CAPTURE'),businessKey:'foreign'}]},
++    {settlementRows:[row('RELEASE')]}, {workerState:'CLAIMED'},
++    {workerFinalizedAt:null},{resultRecordedAt:null}, {chargedVnd:0},
++    {walletReservationMatches:false},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...settled,...change}),false)
++})
++test('P33 rejected result must prove RELEASE but never CAPTURE or REFUND',()=>{
++  const rejected={...settled,attemptPhase:'REJECTED',outcome:'REJECTED',
++    orderStatus:'REJECTED',chargedVnd:0,settlementRows:[row('RELEASE')]}
++  assert.equal(smmQaDispatchSettlementEvidenceIntact(rejected),true)
++  for(const change of [
++    {settlementRows:[]},{settlementRows:[row('CAPTURE')]},
++    {settlementRows:[row('RELEASE'),row('REFUND',100)]},
++    {settlementRows:[row('RELEASE',100)]}, {orderStatus:'CANCELED'},
++    {chargedVnd:2000},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...rejected,...change}),false)
++})
++test('P33 unknown remains held, retry is read-only, cannot carry prior settlement',()=>{
++  const unknown={...settled,attemptPhase:'UNKNOWN',outcome:'UNKNOWN',
++    workerState:'REVIEW_REQUIRED',orderStatus:'UNKNOWN_UPSTREAM',
++    chargedVnd:0,settlementRows:[]}
++  assert.equal(smmQaDispatchSettlementEvidenceIntact(unknown),true)
++  for(const change of [
++    {workerState:'PENDING'},{settlementRows:[row('CAPTURE')]},
++    {settlementRows:[row('RELEASE')]},{chargedVnd:2000},
++    {orderStatus:'SUBMITTING'},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...unknown,...change}),false)
++})
++test('P33 accepted terminal PARTIAL/CANCELED must include exact refund and original CAPTURE',()=>{
++  const partial={...settled,orderStatus:'PARTIAL',refundedVnd:500,
++    settlementRows:[row('CAPTURE'),row('REFUND',500)]}
++  const canceled={...settled,orderStatus:'CANCELED',refundedVnd:2000,
++    settlementRows:[row('CAPTURE'),row('REFUND',2000)]}
++  assert.equal(smmQaDispatchSettlementEvidenceIntact(partial),true)
++  assert.equal(smmQaDispatchSettlementEvidenceIntact(canceled),true)
++  assert.equal(smmQaDispatchSettlementEvidenceIntact({...settled,orderStatus:'COMPLETED'}),true)
++  for(const change of [
++    {settlementRows:[row('CAPTURE')]},{settlementRows:[row('CAPTURE'),row('REFUND',499)]},
++    {settlementRows:[row('CAPTURE'),row('REFUND',500),row('REFUND',500)]},
++    {settlementRows:[row('CAPTURE'),row('RELEASE'),row('REFUND',500)]},
++    {refundedVnd:2000},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...partial,...change}),false)
++  assert.equal(smmQaDispatchSettlementEvidenceIntact({...canceled,refundedVnd:500}),false)
++})
++test('P33 completed worker history requires coherent claim and result timestamps',()=>{
++  const result={...settled,workerClaimToken:token,workerClaimedAt:claimedAt}
++  assert.equal(smmQaDispatchSettlementEvidenceIntact(result),true)
++  for(const change of [
++    {workerClaimedAt:new Date('2026-11-22T01:02:00Z')},
++    {resultRecordedAt:new Date('2026-11-22T01:02:00Z')},
++    {workerClaimToken:'invalid'}, {workerClaimedAt:null},
++    {providedWorkerClaimToken:token},
++  ]) assert.equal(smmQaDispatchSettlementEvidenceIntact({...result,...change}),false)
++})
++test('P33 fence runs within sandbox settlement transaction and never opens public route or provider HTTP',()=>{
++  const service=read('src/services/smm/dispatch-qa.service.ts')
++  assert.match(service,/const decision = smmQaDispatchResult/)
++  assert.match(service,/SmmWalletOperation\.find\(\{ orderId, kind: "RESERVE" \}\)/)
++  assert.match(service,/SmmWalletOperation\.find\(\{\s*orderId, kind: \{ \$in: \["CAPTURE", "RELEASE", "REFUND"\]/)
++  assert.match(service,/smmQaDispatchSettlementEvidenceIntact\(\{/)
++  assert.match(service,/\.session\(session\)/)
++  assert.match(service,/if \(decision\.idempotent\)/)
++  assert.ok(service.indexOf('smmQaDispatchSettlementEvidenceIntact({') < service.indexOf('if (decision.idempotent)'))
++  for(const route of ['src/trpc/routers/smm.router.ts','src/trpc/routers/admin-smm.router.ts',
++    'src/app/api/v2/route.ts','src/services/smm/status-scheduler.service.ts']){
++    assert.doesNotMatch(read(route),/qaSimulateSmmDispatchResult|smmQaDispatchSettlementEvidenceIntact/)
++  }
++  assert.match(read('.env.example'),/SMM_DISPATCH_QA_ENABLED=false/)
++  assert.match(read('.env.example'),/SMM_CHECKOUT_ENABLED=false/)
++  assert.match(read('src/services/smm/provider-client.ts'),/action !== "services" && action !== "balance"/)
++})
++
++test('P33 staging integration smoke requires opt-in, records no provider traffic and checks idempotency',()=>{
++  const pkg=JSON.parse(read('package.json'))
++  assert.equal(pkg.scripts['smm:smoke:dispatch-evidence:staging'],
++    'tsx scripts/smm-p33-dispatch-evidence-smoke.ts')
++  assert.match(read('.env.example'),/SMM_P33_EVIDENCE_SMOKE_ACK=false/)
++  const script=read('scripts/smm-p33-dispatch-evidence-smoke.ts')
++  assert.match(script,/STAGING_P33_EVIDENCE_OK/)
++  assert.match(script,/process\.argv\[2\] !== "--execute"/)
++  assert.match(script,/assertDispatchQaGate\(\)/)
++  assert.match(script,/qaSimulateSmmDispatchResult\(request\)/)
++  assert.match(script,/afterCompletion\.idempotent/)
++  assert.match(script,/auditSmmQaLedger\(/)
++  assert.match(script,/qaApproveUnknownSmmResolution\(/)
++  assert.doesNotMatch(script,/(?:^|\n)\s*(?:import|const|await|return)\s+[^\n]*(?:provider-client|callSmmProvider|https\.request|http\.request|fetch\(|axios\.)/m)
++})

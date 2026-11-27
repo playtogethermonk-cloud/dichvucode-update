@@ -1,0 +1,12 @@
+ADDED VNHOST_MARKETPLACE_V451_SECURITY_FIX.md
+MODIFIED server.ts
+MODIFIED src/app/api/agency/hosting/orders/[id]/[action]/route.ts
+MODIFIED src/app/api/agency/vps/orders/[id]/[action]/route.ts
+MODIFIED src/app/customer/history/proxy/ProxyHistoryClient.tsx
+MODIFIED src/lib/api-jwt.ts
+ADDED src/lib/jwt-secret.ts
+MODIFIED src/services/auth.service.ts
+MODIFIED src/services/passkey.service.ts
+MODIFIED src/socket/io.ts
+MODIFIED tests/marketplace-build-v451.test.mjs
+ADDED tests/marketplace-jwt-secret-security.test.mjs

@@ -1,0 +1,24 @@
+Giai đoạn 5 - file mới (4):
+src/lib/smm/batch-checkout-rules.ts
+src/models/smm-batch.model.ts
+src/services/smm/batch-checkout.service.ts
+tests/smm-batch-checkout.test.mjs
+
+Giai đoạn 5 - file sửa (11):
+.env.example
+scripts/smm-db-preflight.ts
+src/models/smm-order.model.ts
+src/models/smm-job.model.ts
+src/services/smm/checkout.service.ts
+src/services/smm/settlement.service.ts
+src/services/smm/pricing.service.ts
+src/trpc/routers/smm.router.ts
+src/trpc/routers/admin-smm.router.ts
+src/app/smm/plan/page.tsx
+src/app/adminPanel/smm/page.tsx
+
+Tài liệu mới (2):
+docs/SMM_IMPLEMENTATION_PHASE5_PROGRESS.md
+docs/SMM_PHASE5_CHANGED_FILES.txt
+
+Không thay đổi mã Hosting/VPS/Marketplace/agency legacy. Không ZIP mới.

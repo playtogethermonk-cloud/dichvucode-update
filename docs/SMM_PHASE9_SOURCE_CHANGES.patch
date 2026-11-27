@@ -1,0 +1,783 @@
+diff --git a/.env.example b/.env.example
+new file mode 100644
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,35 @@
++# REDACTED SAMPLE - NO CREDENTIALS FROM THE ORIGINAL ZIP ARE INCLUDED
++# Populate credentials locally via a secrets manager, never commit a real .env.
++NODE_ENV=
++NEXT_PUBLIC_APP_URL=
++NEXT_PUBLIC_APP_NAME=
++MONGODB_URI=
++JWT_SECRET=
++JWT_EXPIRES_IN=
++CRON_ENGINE=
++SERVICE_COMMERCE_ENABLED=
++SERVICE_PROVISION_MODE=
++ALLOW_PRODUCTION_SERVICE_PROVISIONING=
++SERVICE_LIFECYCLE_WORKER=
++HOSTING_PROVISION_WORKER=
++HOSTING_PROVISION_CONCURRENCY=
++WHM_API_TIMEOUT_MS=
++SERVICE_HOSTING_COMMERCE_ENABLED=
++SERVICE_VPS_COMMERCE_ENABLED=
++VPS_PROVISION_WORKER=
++VPS_PROVISION_CONCURRENCY=
++VPS_API_TIMEOUT_MS=
++PROXY_API_TIMEOUT_MS=
++ENCRYPTION_KEY=
++MARKETPLACE_STOCK_HASH_SECRET=
++MARKETPLACE_WORKER_TOKEN=
++MARKETPLACE_ENABLE_LIVE_API_PURCHASES=false
++MARKETPLACE_WORKER_AUTO_START=
++MARKETPLACE_CLAMAV_HOST=
++MARKETPLACE_CLAMAV_PORT=
++VNHOST_MULTI_NODE=
++VNHOST_WORKER_NODE=
++VNHOST_SOCKET_REDIS_KEY=
++SMM_MODE=disabled
++SMM_PROVIDER_HOST_ALLOWLIST=
++SMM_CHECKOUT_ENABLED=false
+diff --git a/src/lib/smm/coupon-scope.ts b/src/lib/smm/coupon-scope.ts
+new file mode 100644
+--- /dev/null
++++ b/src/lib/smm/coupon-scope.ts
+@@ -0,0 +1,10 @@
++/**
++ * Check whether a VNHOST coupon may be used for a purchase scope.
++ * SMM deliberately opts out of legacy `all` coupons so that older promotions
++ * cannot silently grant discounts on a newly added business line.
++ * Keep legacy behavior for every other scope (including old null scopes).
++ */
++export function couponScopeAllowsPurchase(couponScope: string | null | undefined, requestedScope: string): boolean {
++  if (requestedScope === "smm") return couponScope === "smm"
++  return !couponScope || couponScope === "all" || couponScope === requestedScope
++}
+diff --git a/src/lib/smm/pricing.ts b/src/lib/smm/pricing.ts
+new file mode 100644
+--- /dev/null
++++ b/src/lib/smm/pricing.ts
+@@ -0,0 +1,28 @@
++/** Pricing tiers only reduce provider markup; they never lower price below supplier cost. */
++export const SMM_CUSTOMER_TIERS = ["STANDARD", "VIP", "CTV", "AGENCY"] as const
++export type SmmCustomerTier = typeof SMM_CUSTOMER_TIERS[number]
++export interface SmmTierDiscounts {
++  vipDiscountBps?: number
++  ctvDiscountBps?: number
++  agencyDiscountBps?: number
++}
++export function assertTierDiscounts(discounts: Required<SmmTierDiscounts>): void {
++  const { vipDiscountBps, ctvDiscountBps, agencyDiscountBps } = discounts
++  const valid = [vipDiscountBps, ctvDiscountBps, agencyDiscountBps].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 1_000_000)
++  if (!valid || vipDiscountBps > ctvDiscountBps || ctvDiscountBps > agencyDiscountBps) {
++    throw new Error("Chiết khấu markup phải tăng dần: VIP ≤ CTV ≤ AGENCY")
++  }
++}
++export function effectiveMarkupBps(markupBps: number, tier: SmmCustomerTier, discounts: SmmTierDiscounts): number {
++  if (!Number.isSafeInteger(markupBps) || markupBps < 0 || markupBps > 1_000_000) throw new Error("Markup không hợp lệ")
++  const normalized = {
++    vipDiscountBps: discounts.vipDiscountBps ?? 0,
++    ctvDiscountBps: discounts.ctvDiscountBps ?? 0,
++    agencyDiscountBps: discounts.agencyDiscountBps ?? 0,
++  }
++  assertTierDiscounts(normalized)
++  const discount = tier === "VIP" ? normalized.vipDiscountBps
++    : tier === "CTV" ? normalized.ctvDiscountBps
++    : tier === "AGENCY" ? normalized.agencyDiscountBps : 0
++  return Math.max(0, markupBps - discount)
++}
+diff --git a/src/lib/smm/currency.ts b/src/lib/smm/currency.ts
+new file mode 100644
+--- /dev/null
++++ b/src/lib/smm/currency.ts
+@@ -0,0 +1,22 @@
++/** Display conversion ONLY, not a payment or ledger conversion. */
++export const SMM_DISPLAY_CURRENCIES = ["USD", "EUR", "CNY", "THB"] as const
++export type SmmDisplayCurrency = typeof SMM_DISPLAY_CURRENCIES[number]
++/** Same strict rate decimal syntax as SMM core, isolated for browser-safe display math. */
++function parseDisplayRate(raw: string): bigint {
++  const s = String(raw).trim()
++  if (!/^(0|[1-9][0-9]{0,11})(\.[0-9]{1,12})?$/.test(s)) throw new Error("Tỷ giá không hợp lệ")
++  const [whole, fraction = ""] = s.split(".")
++  return BigInt(whole) * 1_000_000_000_000n + BigInt(fraction.padEnd(12, "0"))
++}
++export function convertVndToMinorUnits(vnd: number, fxVndPerCurrency: string): bigint {
++  if (!Number.isSafeInteger(vnd) || vnd < 0) throw new Error("Giá VND không hợp lệ")
++  const scaledRate = parseDisplayRate(fxVndPerCurrency)
++  if (scaledRate <= 0n) throw new Error("Tỷ giá phải lớn hơn 0")
++  // Rounded to nearest 0.01 foreign unit using BigInt; no JS binary floating-point math.
++  const numerator = BigInt(vnd) * 100n * 1_000_000_000_000n
++  return (numerator + scaledRate / 2n) / scaledRate
++}
++export function formatDisplayConversion(vnd: number, currency: SmmDisplayCurrency, fx: string): string {
++  const cents = convertVndToMinorUnits(vnd, fx)
++  return `${(cents / 100n).toLocaleString("vi-VN")},${(cents % 100n).toString().padStart(2, "0")} ${currency}`
++}
+diff --git a/src/models/coupon.model.ts b/src/models/coupon.model.ts
+--- a/src/models/coupon.model.ts
++++ b/src/models/coupon.model.ts
+@@ -11,7 +11,7 @@
+   discount: number // % giảm giá (0-100)
+   min: number // Đơn hàng tối thiểu
+   max: number // Đơn hàng tối đa
+-  scope: string // all | source-code | website | domain | logo | cronjob | hosting | vps
++  scope: string // all | source-code | website | domain | logo | cronjob | hosting | vps | smm
+   applyType?: "all" | "new" | "renewal" // Loại áp dụng (mặc định all, dùng cho hosting & vps)
+   vpsAllowAddons?: boolean // Cho phép áp dụng khi mua thêm tài nguyên bổ sung (VPS)
+   userLimit?: number // Số lần 1 người được dùng (0 = không giới hạn)
+@@ -37,7 +37,7 @@
+     discount: { type: Number, default: 0 },
+     min: { type: Number, default: 1000 },
+     max: { type: Number, default: 10000000 },
+-    scope: { type: String, default: "all", enum: ["all", "source-code", "website", "domain", "logo", "cronjob", "hosting", "vps"], index: true },
++    scope: { type: String, default: "all", enum: ["all", "source-code", "website", "domain", "logo", "cronjob", "hosting", "vps", "smm"], index: true },
+     applyType: { type: String, default: "all", enum: ["all", "new", "renewal"], index: true },
+     vpsAllowAddons: { type: Boolean, default: true },
+     userLimit: { type: Number, default: 0 },
+diff --git a/src/models/smm-provider.model.ts b/src/models/smm-provider.model.ts
+--- a/src/models/smm-provider.model.ts
++++ b/src/models/smm-provider.model.ts
+@@ -8,6 +8,9 @@
+   currency: string
+   fxVndPerCurrency: string
+   markupBps: number
++  vipDiscountBps: number
++  ctvDiscountBps: number
++  agencyDiscountBps: number
+   syncLeaseUntil?: Date | null
+   lastSyncedAt?: Date | null
+   lastSyncError?: string | null
+@@ -20,6 +23,9 @@
+   currency: { type: String, enum: ["VND", "USD"], default: "USD" },
+   fxVndPerCurrency: { type: String, default: "0" },
+   markupBps: { type: Number, min: 0, max: 1000000, default: 2000 },
++  vipDiscountBps: { type: Number, min: 0, max: 1000000, default: 0 },
++  ctvDiscountBps: { type: Number, min: 0, max: 1000000, default: 0 },
++  agencyDiscountBps: { type: Number, min: 0, max: 1000000, default: 0 },
+   syncLeaseUntil: { type: Date, default: null },
+   lastSyncedAt: { type: Date, default: null },
+   lastSyncError: { type: String, default: null, maxlength: 500 },
+diff --git a/src/models/smm-customer-tier.model.ts b/src/models/smm-customer-tier.model.ts
+new file mode 100644
+--- /dev/null
++++ b/src/models/smm-customer-tier.model.ts
+@@ -0,0 +1,16 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++import { SMM_CUSTOMER_TIERS, type SmmCustomerTier } from "@/lib/smm/pricing"
++/** SMM tier is independent from VNHOST rewards / user role. */
++export interface ISmmCustomerTier extends Document {
++  userId: mongoose.Types.ObjectId
++  tier: SmmCustomerTier
++  updatedBy: mongoose.Types.ObjectId
++}
++const schema = new Schema<ISmmCustomerTier>({
++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  tier: { type: String, enum: SMM_CUSTOMER_TIERS, required: true, default: "STANDARD" },
++  updatedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
++}, { timestamps: true, collection: "smm_customer_tiers" })
++schema.index({ userId: 1 }, { unique: true })
++export const SmmCustomerTier = registerModel<ISmmCustomerTier>("SmmCustomerTier", schema)
+diff --git a/src/models/smm-display-rate.model.ts b/src/models/smm-display-rate.model.ts
+new file mode 100644
+--- /dev/null
++++ b/src/models/smm-display-rate.model.ts
+@@ -0,0 +1,17 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++import { SMM_DISPLAY_CURRENCIES, type SmmDisplayCurrency } from "@/lib/smm/currency"
++export interface ISmmDisplayRate extends Document {
++  currency: SmmDisplayCurrency
++  fxVndPerCurrency: string
++  enabled: boolean
++  updatedBy: mongoose.Types.ObjectId
++}
++const schema = new Schema<ISmmDisplayRate>({
++  currency: { type: String, required: true, enum: SMM_DISPLAY_CURRENCIES },
++  fxVndPerCurrency: { type: String, required: true, maxlength: 32 },
++  enabled: { type: Boolean, required: true, default: false },
++  updatedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
++}, { timestamps: true, collection: "smm_display_rates" })
++schema.index({ currency: 1 }, { unique: true })
++export const SmmDisplayRate = registerModel<ISmmDisplayRate>("SmmDisplayRate", schema)
+diff --git a/src/services/admin-coupon.service.ts b/src/services/admin-coupon.service.ts
+--- a/src/services/admin-coupon.service.ts
++++ b/src/services/admin-coupon.service.ts
+@@ -2,7 +2,7 @@
+ import { Types } from "mongoose"
+ import { Coupon, CouponUsed } from "@/models/coupon.model"
+ 
+-export const COUPON_SCOPES = ["all", "source-code", "website", "domain", "logo", "cronjob", "hosting", "vps"] as const
++export const COUPON_SCOPES = ["all", "source-code", "website", "domain", "logo", "cronjob", "hosting", "vps", "smm"] as const
+ export type CouponScope = (typeof COUPON_SCOPES)[number]
+ 
+ export interface CouponListInput {
+diff --git a/src/services/coupon.service.ts b/src/services/coupon.service.ts
+--- a/src/services/coupon.service.ts
++++ b/src/services/coupon.service.ts
+@@ -9,6 +9,7 @@
+ import { Coupon, CouponUsed } from "@/models/coupon.model"
+ import { User } from "@/models/user.model"
+ import { logger } from "@/lib/logger"
++import { couponScopeAllowsPurchase } from "@/lib/smm/coupon-scope"
+ 
+ export interface CouponValidationResult {
+   couponId: string
+@@ -99,7 +100,7 @@
+   if (coupon.amount <= coupon.used) {
+     throw new TRPCError({ code: "BAD_REQUEST", message: "Mã đã hết lượt" })
+   }
+-  if (coupon.scope && coupon.scope !== "all" && coupon.scope !== scope) {
++  if (!couponScopeAllowsPurchase(coupon.scope, scope)) {
+     throw new TRPCError({ code: "BAD_REQUEST", message: "Mã không áp dụng cho dịch vụ này" })
+   }
+   const action = options?.action || "new"
+diff --git a/src/services/smm/catalog.service.ts b/src/services/smm/catalog.service.ts
+--- a/src/services/smm/catalog.service.ts
++++ b/src/services/smm/catalog.service.ts
+@@ -7,14 +7,16 @@
+ import { SmmCategory } from "@/models/smm-category.model"
+ import { SmmService } from "@/models/smm-service.model"
+ import { callSmmProvider, parseUpstreamServices, providerAllowlist } from "./provider-client"
++import { validateCouponForUser } from "@/services/coupon.service"
++import { getUserSmmTier, priceMarkupForTier } from "./pricing.service"
+ 
+ function idOrFail(id: string) {
+   if (!Types.ObjectId.isValid(id)) throw new TRPCError({ code: "BAD_REQUEST", message: "ID không hợp lệ" })
+   return new Types.ObjectId(id)
+ }
+-function publicProvider(p: { _id: unknown; name: string; endpoint: string; enabled: boolean; currency: string; fxVndPerCurrency: string; markupBps: number; lastSyncedAt?: Date | null; lastSyncError?: string | null }) {
++function publicProvider(p: { _id: unknown; name: string; endpoint: string; enabled: boolean; currency: string; fxVndPerCurrency: string; markupBps: number; vipDiscountBps?: number; ctvDiscountBps?: number; agencyDiscountBps?: number; lastSyncedAt?: Date | null; lastSyncError?: string | null }) {
+   return { id: String(p._id), name: p.name, endpoint: p.endpoint, enabled: p.enabled,
+-    currency: p.currency, fxVndPerCurrency: p.fxVndPerCurrency, markupBps: p.markupBps,
++    currency: p.currency, fxVndPerCurrency: p.fxVndPerCurrency, markupBps: p.markupBps, vipDiscountBps: p.vipDiscountBps ?? 0, ctvDiscountBps: p.ctvDiscountBps ?? 0, agencyDiscountBps: p.agencyDiscountBps ?? 0,
+     lastSyncedAt: p.lastSyncedAt ?? null, lastSyncError: p.lastSyncError ?? null }
+ }
+ 
+@@ -114,9 +116,10 @@
+   return { id: String(service._id), visible: service.visible }
+ }
+ 
+-export async function listSmmCatalog() {
++export async function listSmmCatalog(userId: string) {
+   if (smmMode(process.env.SMM_MODE) === "disabled") return []
+   await connectDB()
++  const tier = await getUserSmmTier(userId)
+   const services = await SmmService.find({ available: true, visible: true }).limit(500).lean()
+   const providers = await SmmProvider.find({ _id: { $in: services.map(s => s.providerId) }, enabled: true }).lean()
+   const ref = new Map(providers.map(p => [String(p._id), p]))
+@@ -125,22 +128,31 @@
+     if (!provider) return []
+     let examplePrice: number
+     try { examplePrice = calculateSmmQuote({ sourceRatePerThousand: s.ratePerThousand,
+-      fxVndPerCurrency: provider.fxVndPerCurrency, quantity: 1000, markupBps: provider.markupBps }) }
++      fxVndPerCurrency: provider.fxVndPerCurrency, quantity: 1000, markupBps: priceMarkupForTier(provider, tier) }) }
+     catch { return [] }
+     return [{ id: String(s._id), name: s.name, type: s.type, min: s.min, max: s.max,
+-      priceVndPer1000: examplePrice, canRefill: s.canRefill, canCancel: s.canCancel }]
++      priceVndPer1000: examplePrice, pricingTier: tier, canRefill: s.canRefill, canCancel: s.canCancel }]
+   })
+ }
+-export async function getSmmQuote(serviceId: string, quantity: number) {
++export async function getSmmQuote(serviceId: string, quantity: number, userId?: string, couponCode?: string) {
+   if (smmMode(process.env.SMM_MODE) === "disabled") throw new TRPCError({ code: "FORBIDDEN", message: "Dịch vụ SMM đang tắt" })
+   await connectDB()
+   const service = await SmmService.findOne({ _id: idOrFail(serviceId), visible: true, available: true }).lean()
+   if (!service || quantity < service.min || quantity > service.max) throw new TRPCError({ code: "BAD_REQUEST", message: "Dịch vụ hoặc số lượng không hợp lệ" })
+   const provider = await SmmProvider.findOne({ _id: service.providerId, enabled: true }).lean()
+   if (!provider) throw new TRPCError({ code: "FORBIDDEN", message: "Nhà cung cấp không hoạt động" })
++  if (!userId) throw new TRPCError({ code: "UNAUTHORIZED", message: "Cần đăng nhập để xem giá SMM" })
++  const tier = await getUserSmmTier(userId)
++  const originalVnd = calculateSmmQuote({ sourceRatePerThousand: service.ratePerThousand,
++    fxVndPerCurrency: provider.fxVndPerCurrency, quantity, markupBps: priceMarkupForTier(provider, tier) })
++  // Preview only: `validateCouponForUser` checks the shared coupon records but
++  // does NOT commit CouponUsed or consume any balance. Legacy `all` coupons
++  // are expressly excluded from SMM by couponScopeAllowsPurchase().
++  const coupon = couponCode ? await validateCouponForUser(userId, couponCode, originalVnd, "smm", { action: "new" }) : null
+   return { serviceId: String(service._id), serviceName: service.name, quantity,
+-    totalVnd: calculateSmmQuote({ sourceRatePerThousand: service.ratePerThousand,
+-      fxVndPerCurrency: provider.fxVndPerCurrency, quantity, markupBps: provider.markupBps }),
++    pricingTier: tier, originalVnd, discountVnd: coupon?.discountAmount ?? 0,
++    totalVnd: coupon?.finalAmount ?? originalVnd,
++    appliedCoupon: coupon?.code ?? null,
+     indicative: true as const, checkoutEnabled: false as const,
+-    note: "Giá tham khảo từ dữ liệu đồng bộ, chưa giữ giá và chưa thể đặt đơn ở P1." }
++    note: "Giá tham khảo (kể cả mã giảm giá); không giữ mã/giữ tiền và chưa thể đặt đơn." }
+ }
+diff --git a/src/services/smm/pricing.service.ts b/src/services/smm/pricing.service.ts
+new file mode 100644
+--- /dev/null
++++ b/src/services/smm/pricing.service.ts
+@@ -0,0 +1,35 @@
++import { Types } from "mongoose"
++import { TRPCError } from "@trpc/server"
++import { connectDB } from "@/lib/db"
++import { type SmmCustomerTier, type SmmTierDiscounts, assertTierDiscounts, effectiveMarkupBps } from "@/lib/smm/pricing"
++import { SmmCustomerTier as SmmCustomerTierModel } from "@/models/smm-customer-tier.model"
++import { SmmProvider } from "@/models/smm-provider.model"
++import { User } from "@/models/user.model"
++
++export async function getUserSmmTier(userId: string): Promise<SmmCustomerTier> {
++  await connectDB()
++  const row = await SmmCustomerTierModel.findOne({ userId: new Types.ObjectId(userId) }).select("tier").lean()
++  return row?.tier ?? "STANDARD"
++}
++export function priceMarkupForTier(provider: { markupBps: number } & SmmTierDiscounts, tier: SmmCustomerTier): number {
++  return effectiveMarkupBps(provider.markupBps, tier, provider)
++}
++export async function adminSetSmmTierDiscounts(
++  providerId: string,
++  values: Required<SmmTierDiscounts>
++) {
++  assertTierDiscounts(values)
++  await connectDB()
++  const p = await SmmProvider.findByIdAndUpdate(new Types.ObjectId(providerId), { $set: values }, { new: true }).lean()
++  if (!p) throw new TRPCError({ code: "NOT_FOUND", message: "Không tìm thấy NCC" })
++  return { providerId: String(p._id), ...values }
++}
++export async function adminSetUserSmmTier(userId: string, tier: SmmCustomerTier, adminId: string) {
++  await connectDB()
++  if (!await User.exists({ _id: new Types.ObjectId(userId) })) throw new TRPCError({ code: "NOT_FOUND", message: "Không tìm thấy khách hàng" })
++  await SmmCustomerTierModel.updateOne({ userId: new Types.ObjectId(userId) }, {
++    $set: { tier, updatedBy: new Types.ObjectId(adminId) },
++    $setOnInsert: { userId: new Types.ObjectId(userId) },
++  }, { upsert: true })
++  return { userId, tier }
++}
+diff --git a/src/services/smm/currency.service.ts b/src/services/smm/currency.service.ts
+new file mode 100644
+--- /dev/null
++++ b/src/services/smm/currency.service.ts
+@@ -0,0 +1,22 @@
++import { Types } from "mongoose"
++import { connectDB } from "@/lib/db"
++import { decimalUnits } from "@/lib/smm/core"
++import { type SmmDisplayCurrency } from "@/lib/smm/currency"
++import { SmmDisplayRate } from "@/models/smm-display-rate.model"
++export async function listSmmDisplayRates(forAdmin = false) {
++  await connectDB()
++  const rows = await SmmDisplayRate.find(forAdmin ? {} : { enabled: true })
++    .select("currency fxVndPerCurrency enabled updatedAt").sort({ currency: 1 }).lean()
++  return rows.map(r => ({ currency: r.currency, fxVndPerCurrency: r.fxVndPerCurrency, enabled: r.enabled }))
++}
++export async function adminSetSmmDisplayRate(input: {
++  currency: SmmDisplayCurrency; fxVndPerCurrency: string; enabled: boolean
++}, adminId: string) {
++  if (decimalUnits(input.fxVndPerCurrency) <= 0n) throw new Error("Tỷ giá phải lớn hơn 0")
++  await connectDB()
++  await SmmDisplayRate.updateOne({ currency: input.currency }, {
++    $set: { fxVndPerCurrency: input.fxVndPerCurrency, enabled: input.enabled, updatedBy: new Types.ObjectId(adminId) },
++    $setOnInsert: { currency: input.currency },
++  }, { upsert: true })
++  return { ...input }
++}
+diff --git a/src/trpc/routers/smm.router.ts b/src/trpc/routers/smm.router.ts
+--- a/src/trpc/routers/smm.router.ts
++++ b/src/trpc/routers/smm.router.ts
+@@ -2,10 +2,18 @@
+ import { createTRPCRouter, protectedProcedure } from "../init"
+ import { getSmmQuote, listSmmCatalog } from "@/services/smm/catalog.service"
+ import { smmMode } from "@/lib/smm/core"
++import { consumeRateLimit, readLimiter, composeKey } from "@/lib/rate-limit"
++import { listSmmDisplayRates } from "@/services/smm/currency.service"
+ export const smmRouter = createTRPCRouter({
+   info: protectedProcedure.query(() => ({ mode: smmMode(process.env.SMM_MODE), checkoutEnabled: false as const })),
+-  catalog: protectedProcedure.query(() => listSmmCatalog()),
+-  quote: protectedProcedure.input(z.object({ serviceId: z.string().regex(/^[a-f0-9]{24}$/i), quantity: z.number().int().positive().max(1_000_000_000) }).strict())
+-    .query(({ input }) => getSmmQuote(input.serviceId, input.quantity)),
++  catalog: protectedProcedure.query(({ ctx }) => listSmmCatalog(String(ctx.user._id))),
++  displayRates: protectedProcedure.query(() => smmMode(process.env.SMM_MODE) === "disabled" ? [] : listSmmDisplayRates()),
++  quote: protectedProcedure.input(z.object({ serviceId: z.string().regex(/^[a-f0-9]{24}$/i), quantity: z.number().int().positive().max(1_000_000_000),
++    couponCode: z.string().trim().min(3).max(32).regex(/^[A-Za-z0-9_-]+$/).optional() }).strict())
++    .query(async ({ ctx, input }) => {
++      // Prevent enumeration of valid coupon codes by unrestricted queries.
++      await consumeRateLimit(readLimiter, composeKey("smm.quote", String(ctx.user._id)), "smm.quote")
++      return getSmmQuote(input.serviceId, input.quantity, String(ctx.user._id), input.couponCode)
++    }),
+   // Intentionally no checkout endpoint in P1: no payment, provider order or refund side effects.
+ })
+diff --git a/src/trpc/routers/admin-smm.router.ts b/src/trpc/routers/admin-smm.router.ts
+--- a/src/trpc/routers/admin-smm.router.ts
++++ b/src/trpc/routers/admin-smm.router.ts
+@@ -4,12 +4,42 @@
+ import { adminCreateSmmProvider, adminListSmmProviders, adminListSmmServices, adminSetSmmVisibility, adminSyncSmmProvider, adminTestSmmProvider, adminUpdateSmmProvider } from "@/services/smm/catalog.service"
+ import { smmMode } from "@/lib/smm/core"
+ import { insertLog } from "@/services/log.service"
++import { adminSetSmmTierDiscounts, adminSetUserSmmTier } from "@/services/smm/pricing.service"
++import { SMM_CUSTOMER_TIERS } from "@/lib/smm/pricing"
++import { SMM_DISPLAY_CURRENCIES } from "@/lib/smm/currency"
++import { listSmmDisplayRates, adminSetSmmDisplayRate } from "@/services/smm/currency.service"
+ const id = z.string().regex(/^[a-f0-9]{24}$/i)
+ const currency = z.enum(["USD", "VND"])
+ const price = z.string().trim().regex(/^(0|[1-9][0-9]{0,11})(\.[0-9]{1,12})?$/)
+ export const adminSmmRouter = createTRPCRouter({
+   info: adminProcedure.query(() => ({ mode: smmMode(process.env.SMM_MODE), checkoutEnabled: false as const })),
+   providers: adminProcedure.query(() => adminListSmmProviders()),
++  displayRates: adminProcedure.query(() => listSmmDisplayRates(true)),
++  setDisplayRate: adminProcedure.input(z.object({ currency: z.enum(SMM_DISPLAY_CURRENCIES),
++    fxVndPerCurrency: price, enabled: z.boolean() }).strict()).mutation(async ({ ctx, input }) => {
++    await consumeRateLimit(mutationLimiter, composeKey("admin.smm.display-rate", String(ctx.user._id)), "display-rate")
++    const result = await adminSetSmmDisplayRate(input, String(ctx.user._id))
++    await insertLog({ userId: ctx.user._id, action: `SMM: cập nhật tỷ giá ${input.currency}`, ip: ctx.ip }).catch(() => {})
++    return result
++  }),
++  setTierDiscounts: adminProcedure.input(z.object({ id,
++    vipDiscountBps: z.number().int().min(0).max(1000000),
++    ctvDiscountBps: z.number().int().min(0).max(1000000),
++    agencyDiscountBps: z.number().int().min(0).max(1000000) }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.tier-prices", String(ctx.user._id)), "tier-prices")
++      const { id: providerId, ...values } = input
++      const result = await adminSetSmmTierDiscounts(providerId, values)
++      await insertLog({ userId: ctx.user._id, action: `SMM: cập nhật giá theo hạng NCC ${providerId}`, ip: ctx.ip }).catch(() => {})
++      return result
++    }),
++  assignCustomerTier: adminProcedure.input(z.object({ userId: id, tier: z.enum(SMM_CUSTOMER_TIERS) }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.assign-tier", String(ctx.user._id)), "assign-tier")
++      const result = await adminSetUserSmmTier(input.userId, input.tier, String(ctx.user._id))
++      await insertLog({ userId: ctx.user._id, action: `SMM: gán hạng ${input.tier} cho ${input.userId}`, ip: ctx.ip }).catch(() => {})
++      return result
++    }),
+   services: adminProcedure.query(() => adminListSmmServices()),
+   createProvider: adminProcedure.input(z.object({ name: z.string().trim().min(2).max(120),
+     endpoint: z.string().url().max(500), apiKey: z.string().min(8).max(500), currency,
+diff --git a/src/app/smm/page.tsx b/src/app/smm/page.tsx
+--- a/src/app/smm/page.tsx
++++ b/src/app/smm/page.tsx
+@@ -4,6 +4,7 @@
+ import { useTRPC } from "@/trpc/client"
+ import Link from "next/link"
+ import { MarketAppFrame, MarketHeading } from "@/components/marketplace/market-app-frame"
++import { formatDisplayConversion, type SmmDisplayCurrency } from "@/lib/smm/currency"
+ 
+ const money = (v: number) => new Intl.NumberFormat("vi-VN").format(v) + "đ"
+ export default function SmmCatalogPage() {
+@@ -11,11 +12,19 @@
+   const { data: info, error: infoError } = useQuery(trpc.smm.info.queryOptions())
+   const { data: services = [], isLoading, error } = useQuery({ ...trpc.smm.catalog.queryOptions(), enabled: Boolean(info && info.mode !== "disabled") })
+   const [selected, setSelected] = useState("")
++  const rates = useQuery({ ...trpc.smm.displayRates.queryOptions(), enabled: Boolean(info && info.mode !== "disabled") })
++  const [displayCurrency, setDisplayCurrency] = useState("VND")
++  const selectedRate = rates.data?.find(r => r.currency === displayCurrency && r.enabled)
++  const displayEquivalent = (v: number): string | null => selectedRate
++    ? formatDisplayConversion(v, selectedRate.currency as SmmDisplayCurrency, selectedRate.fxVndPerCurrency) : null
+   const [quantity, setQuantity] = useState(1000)
++  const [couponCode, setCouponCode] = useState("")
++  const cleanCoupon = couponCode.trim().toUpperCase()
++  const couponValid = cleanCoupon.length === 0 || /^[A-Z0-9_-]{3,32}$/.test(cleanCoupon)
+   const active = services.find(s => s.id === selected)
+   const { data: quote, error: quoteError } = useQuery({
+-    ...trpc.smm.quote.queryOptions({ serviceId: selected || "000000000000000000000000", quantity }),
+-    enabled: Boolean(active && Number.isSafeInteger(quantity) && quantity >= active.min && quantity <= active.max),
++    ...trpc.smm.quote.queryOptions({ serviceId: selected || "000000000000000000000000", quantity, couponCode: cleanCoupon || undefined }),
++    enabled: Boolean(active && couponValid && Number.isSafeInteger(quantity) && quantity >= active.min && quantity <= active.max),
+   })
+   return <MarketAppFrame>
+     <main className="mx-auto max-w-5xl space-y-6 p-4">
+@@ -24,8 +33,13 @@
+       {info?.mode === "disabled" ? <div className="rounded-xl border p-5">Dịch vụ SMM chưa được mở. Vui lòng quay lại sau.</div> : <>
+         <p className="rounded-lg border p-3 text-sm">Chế độ: <strong>{info?.mode === "mock" ? "Dữ liệu mô phỏng" : "Đồng bộ danh mục"}</strong>. Thanh toán và gửi đơn hiện <strong>chưa được kích hoạt</strong>.</p>
+         {error && <p role="alert" className="text-destructive">{error.message}</p>}
++        <label className="block text-sm">Tiền tệ hiển thị (không thay đổi ví VND)
++          <select value={displayCurrency} onChange={e=>setDisplayCurrency(e.target.value)} className="ml-2 rounded border bg-background px-3 py-2">
++            <option value="VND">VND</option>{rates.data?.map(r => <option key={r.currency} value={r.currency}>{r.currency}</option>)}
++          </select>
++        </label>
+         {isLoading ? <p>Đang tải danh mục…</p> : !services.length ? <p>Chưa có dịch vụ được quản trị viên duyệt và kích hoạt.</p> :
+-          <div className="grid gap-4 md:grid-cols-2">{services.map(s => <button key={s.id} type="button" onClick={() => { setSelected(s.id); setQuantity(s.min) }}
++          <div className="grid gap-4 md:grid-cols-2">{services.map(s => <button key={s.id} type="button" onClick={() => { setSelected(s.id); setQuantity(s.min); setCouponCode("") }}
+             className={`rounded-xl border p-4 text-left transition-colors hover:border-primary ${selected === s.id ? "border-primary" : ""}`}>
+             <strong className="block">{s.name}</strong><span className="block text-sm text-muted-foreground">{s.type} · {s.min}–{s.max} · {money(s.priceVndPer1000)}/1.000</span>
+           </button>)}</div>}
+@@ -34,8 +48,18 @@
+           <label className="block text-sm">Số lượng
+             <input type="number" min={active.min} max={active.max} value={quantity} onChange={e => setQuantity(Number(e.target.value))} className="mt-1 w-full rounded-md border bg-background px-3 py-2" />
+           </label>
++          <label className="block text-sm">Mã giảm giá SMM (không bắt buộc)
++            <input type="text" maxLength={32} autoComplete="off" value={couponCode}
++              onChange={e => setCouponCode(e.target.value)} placeholder="Nhập mã giảm giá SMM"
++              className="mt-1 w-full rounded-md border bg-background px-3 py-2" />
++          </label>
++          {!couponValid && <p role="alert" className="text-sm text-destructive">Mã chỉ gồm 3–32 ký tự chữ, số, gạch nối hoặc gạch dưới.</p>}
+           {quoteError && <p role="alert" className="text-sm text-destructive">{quoteError.message}</p>}
+-          {quote && <p className="font-semibold">Giá dự kiến: {money(quote.totalVnd)} (chưa chốt giá)</p>}
++          {quote && <div className="space-y-1" aria-live="polite">
++            {quote.appliedCoupon && <p className="text-sm">Giá gốc: {money(quote.originalVnd)} · Mã {quote.appliedCoupon} giảm {money(quote.discountVnd)}</p>}
++            <p className="font-semibold">Giá dự kiến: {money(quote.totalVnd)} · Hạng {quote.pricingTier} (chưa chốt giá)</p>
++            {displayEquivalent(quote.totalVnd) && <p className="text-sm">Quy đổi tham khảo: {displayEquivalent(quote.totalVnd)}</p>}
++          </div>}
+           <button type="button" disabled className="rounded-md border px-4 py-2 text-muted-foreground" aria-label="Đặt đơn chưa được kích hoạt">Đặt đơn — chưa mở</button>
+           <p className="text-xs text-muted-foreground">Không thực hiện thanh toán hoặc gọi NCC khi xem báo giá.</p>
+         </section>}
+diff --git a/src/app/adminPanel/smm/page.tsx b/src/app/adminPanel/smm/page.tsx
+--- a/src/app/adminPanel/smm/page.tsx
++++ b/src/app/adminPanel/smm/page.tsx
+@@ -1,5 +1,6 @@
+ "use client"
+ import { useState } from "react"
++import Link from "next/link"
+ import { useMutation, useQuery } from "@tanstack/react-query"
+ import { useTRPC } from "@/trpc/client"
+ const baseInput = { name: "", endpoint: "", apiKey: "", currency: "USD" as const, fxVndPerCurrency: "25000", markupBps: 2000 }
+@@ -21,6 +22,11 @@
+   return <main className="space-y-6 p-4 sm:p-6">
+     <header className="space-y-2"><h1 className="text-2xl font-semibold">SMM · Nhà cung cấp và danh mục</h1>
+       <p className="text-sm text-muted-foreground">Quản trị SMM độc lập. Chưa mở giao dịch thật, hoàn tiền hay gửi đơn. Chế độ hiện tại: <strong>{info?.mode ?? "đang tải"}</strong>.</p></header>
++    <nav aria-label="Quản trị SMM mở rộng" className="flex flex-wrap gap-3 text-sm">
++      <Link href="/adminPanel/smm/pricing" className="rounded border px-3 py-2 underline">Giá VIP / CTV / đại lý</Link>
++      <Link href="/adminPanel/smm/currency" className="rounded border px-3 py-2 underline">Tỷ giá hiển thị</Link>
++      <Link href="/adminPanel/coupons" className="rounded border px-3 py-2 underline">Mã giảm giá chung (chọn phạm vi SMM)</Link>
++    </nav>
+     {error && <p role="alert" className="rounded border border-destructive p-3 text-destructive">{error.message}</p>}
+     {message && <p role="status" className="rounded border p-3">{message}</p>}
+     <section className="max-w-2xl space-y-3 rounded-xl border p-4">
+diff --git a/src/app/adminPanel/smm/pricing/page.tsx b/src/app/adminPanel/smm/pricing/page.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/app/adminPanel/smm/pricing/page.tsx
+@@ -0,0 +1,52 @@
++"use client"
++import { useState } from "react"
++import Link from "next/link"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++
++export default function SmmPricingAdminPage() {
++  const trpc = useTRPC()
++  const providers = useQuery(trpc.adminSmm.providers.queryOptions())
++  const [selectedProvider, setSelectedProvider] = useState("")
++  const [vip, setVip] = useState(0)
++  const [ctv, setCtv] = useState(0)
++  const [agency, setAgency] = useState(0)
++  const [userId, setUserId] = useState("")
++  const [tier, setTier] = useState<"STANDARD"|"VIP"|"CTV"|"AGENCY">("STANDARD")
++  const [message, setMessage] = useState("")
++  const tierPrice = useMutation(trpc.adminSmm.setTierDiscounts.mutationOptions({ onSuccess: async () => { setMessage("Đã lưu chính sách giá"); await providers.refetch() } }))
++  const assign = useMutation(trpc.adminSmm.assignCustomerTier.mutationOptions({ onSuccess: () => { setMessage("Đã gán hạng SMM"); setUserId("") } }))
++  const error = providers.error || tierPrice.error || assign.error
++  return <main className="mx-auto max-w-4xl space-y-6 p-5">
++    <h1 className="text-2xl font-semibold">SMM · Bảng giá theo cấp khách</h1>
++    <p className="text-sm text-muted-foreground">Giảm trên markup của NCC, không giảm giá xuống dưới giá vốn. Không thay đổi điểm thưởng và hạng VNHOST hiện có.</p>
++    <Link href="/adminPanel/smm" className="underline text-sm">Quay lại quản trị SMM</Link>
++    {error && <p role="alert" className="text-destructive">{error.message}</p>}{message && <p role="status">{message}</p>}
++    <section className="space-y-3 rounded-xl border p-4">
++      <h2 className="font-semibold">Giảm markup theo nhà cung cấp</h2>
++      <label className="block text-sm">Nhà cung cấp
++        <select className="mt-1 w-full rounded border bg-background p-2" value={selectedProvider} onChange={e => {
++          const p = providers.data?.find(x => x.id === e.target.value)
++          setSelectedProvider(e.target.value);setVip(p?.vipDiscountBps ?? 0);setCtv(p?.ctvDiscountBps ?? 0);setAgency(p?.agencyDiscountBps ?? 0)
++        }}><option value="">Chọn NCC</option>{providers.data?.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
++      </label>
++      <form className="grid gap-3 sm:grid-cols-3" onSubmit={e => { e.preventDefault(); if (selectedProvider) tierPrice.mutate({ id: selectedProvider, vipDiscountBps: vip, ctvDiscountBps: ctv, agencyDiscountBps: agency }) }}>
++        {([{ label: "VIP", value: vip, setter: setVip }, { label: "CTV", value: ctv, setter: setCtv }, { label: "AGENCY", value: agency, setter: setAgency }] as const).map(f => <label key={f.label} className="text-sm">Giảm markup {f.label} (bps)<input className="mt-1 w-full rounded border bg-background p-2" type="number" min={0} max={1000000} required value={f.value} onChange={e => f.setter(Number(e.target.value))} /></label>)}
++        <button className="rounded bg-primary px-4 py-2 text-primary-foreground disabled:opacity-50 sm:col-span-3" disabled={!selectedProvider || tierPrice.isPending}>Lưu chính sách</button>
++      </form>
++      <p className="text-xs text-muted-foreground">Ví dụ markup 2.000 bps và giảm 500 bps cho VIP → giá bán gồm 15% markup. Mức giảm cần tăng dần VIP ≤ CTV ≤ AGENCY.</p>
++    </section>
++    <section className="space-y-3 rounded-xl border p-4">
++      <h2 className="font-semibold">Gán hạng SMM cho khách</h2>
++      <form className="flex flex-col gap-3 sm:flex-row" onSubmit={e=> {e.preventDefault();assign.mutate({userId, tier})}}>
++        <label className="flex-1 text-sm">ID MongoDB của khách
++          <input className="mt-1 w-full rounded border bg-background p-2" required pattern="[a-fA-F0-9]{24}" maxLength={24} value={userId} onChange={e => setUserId(e.target.value)} placeholder="24 ký tự hex" /></label>
++        <label className="text-sm">Hạng
++          <select className="mt-1 w-full rounded border bg-background p-2" value={tier} onChange={e => setTier(e.target.value as typeof tier)}>
++            {(["STANDARD","VIP","CTV","AGENCY"] as const).map(x=><option key={x} value={x}>{x}</option>)}
++          </select></label>
++        <button className="self-end rounded bg-primary px-4 py-2 text-primary-foreground disabled:opacity-50" disabled={assign.isPending}>Gán hạng</button>
++      </form>
++    </section>
++  </main>
++}
+diff --git a/src/app/adminPanel/smm/currency/page.tsx b/src/app/adminPanel/smm/currency/page.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/app/adminPanel/smm/currency/page.tsx
+@@ -0,0 +1,32 @@
++"use client"
++import { useState } from "react"
++import Link from "next/link"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++import { SMM_DISPLAY_CURRENCIES } from "@/lib/smm/currency"
++export default function AdminSmmCurrencies() {
++  const trpc = useTRPC()
++  const rates = useQuery(trpc.adminSmm.displayRates.queryOptions())
++  const [drafts, setDrafts] = useState<Record<string, string>>({})
++  const [state, setState] = useState("")
++  const update = useMutation(trpc.adminSmm.setDisplayRate.mutationOptions({onSuccess: async result => {setState(`Đã lưu ${result.currency}`);await rates.refetch()}}))
++  return <main className="mx-auto max-w-3xl space-y-5 p-5">
++    <h1 className="text-2xl font-semibold">Tỷ giá hiển thị SMM</h1>
++    <p className="text-sm text-muted-foreground">Giá gốc, số dư và thanh toán luôn bằng VND. Tỷ giá do quản trị viên nhập, không phải dữ liệu ngân hàng thời gian thực.</p>
++    <Link href="/adminPanel/smm" className="underline text-sm">Quay lại quản trị SMM</Link>
++    {state && <p role="status">{state}</p>}{update.error && <p role="alert" className="text-destructive">{update.error.message}</p>}
++    <div className="space-y-3">{SMM_DISPLAY_CURRENCIES.map(currency=>{
++      const row=rates.data?.find(r=>r.currency===currency)
++      const current = drafts[currency] ?? row?.fxVndPerCurrency ?? ""
++      return <form key={currency} className="flex flex-wrap items-end gap-3 rounded-xl border p-3" onSubmit={e=>{
++        e.preventDefault();update.mutate({currency,fxVndPerCurrency:current,enabled:true})
++      }}>
++        <label className="min-w-48 flex-1 text-sm">VND / 1 {currency}
++          <input required className="mt-1 w-full rounded border bg-background p-2" inputMode="decimal" value={current} onChange={e=>setDrafts(prev=>({...prev,[currency]:e.target.value}))} placeholder="25000" />
++        </label><button className="rounded border px-4 py-2 disabled:opacity-50" disabled={update.isPending}>Bật và lưu</button>
++        <button type="button" className="rounded border px-4 py-2 disabled:opacity-50" disabled={update.isPending || !row} onClick={()=>update.mutate({currency,fxVndPerCurrency:row?.fxVndPerCurrency??current,enabled:false})}>Tắt</button>
++        <span className="text-xs text-muted-foreground">{row?.enabled ? "Đang bật" : "Đang tắt"}</span>
++      </form>
++    })}</div>
++  </main>
++}
+diff --git a/src/app/adminPanel/coupons/CouponClient.tsx b/src/app/adminPanel/coupons/CouponClient.tsx
+--- a/src/app/adminPanel/coupons/CouponClient.tsx
++++ b/src/app/adminPanel/coupons/CouponClient.tsx
+@@ -20,7 +20,7 @@
+ import { IconCreditCard, IconPlus, IconSearch, IconTrash } from "@/components/icons"
+ import { Check, X, Users, User, Clock, ShieldCheck, AlertCircle } from "lucide-react"
+ 
+-type CouponScope = "all" | "source-code" | "website" | "domain" | "logo" | "cronjob" | "hosting" | "vps"
++type CouponScope = "all" | "source-code" | "website" | "domain" | "logo" | "cronjob" | "hosting" | "vps" | "smm"
+ type UserAudience = "all" | "new_users" | "old_users"
+ 
+ interface TargetUserInfo {
+@@ -86,6 +86,7 @@
+   { value: "all", label: "Tất cả dịch vụ" },
+   { value: "hosting", label: "Web Hosting" },
+   { value: "vps", label: "Cloud VPS" },
++  { value: "smm", label: "SMM (chỉ dành cho SMM)" },
+   { value: "source-code", label: "Mã nguồn" },
+   { value: "website", label: "Website" },
+   { value: "domain", label: "Tên miền" },
+diff --git a/tests/smm-coupon-scope.test.mjs b/tests/smm-coupon-scope.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/smm-coupon-scope.test.mjs
+@@ -0,0 +1,49 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { couponScopeAllowsPurchase } from "../src/lib/smm/coupon-scope.ts"
++
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++
++test("SMM rejects all coupons created before SMM was added", () => {
++  for (const scope of ["all", "hosting", "vps", "source-code", "website", undefined, null, ""]) {
++    assert.equal(couponScopeAllowsPurchase(scope, "smm"), false, String(scope))
++  }
++  assert.equal(couponScopeAllowsPurchase("smm", "smm"), true)
++})
++test("SMM-only coupons cannot be redeemed in existing business lines", () => {
++  for (const scope of ["hosting", "vps", "source-code", "domain", "website", "logo", "cronjob", "all"]) {
++    assert.equal(couponScopeAllowsPurchase("smm", scope), false, scope)
++  }
++})
++test("existing coupon eligibility remains unchanged outside SMM", () => {
++  for (const scope of ["hosting", "vps", "source-code", "domain", "website", "logo", "cronjob"]) {
++    assert.equal(couponScopeAllowsPurchase(scope, scope), true)
++    assert.equal(couponScopeAllowsPurchase("all", scope), true)
++    assert.equal(couponScopeAllowsPurchase(undefined, scope), true)
++    assert.equal(couponScopeAllowsPurchase("vps", scope), scope === "vps")
++  }
++})
++test("coupon scope is wired to shared admin model, validation and UI", () => {
++  assert.match(read("src/models/coupon.model.ts"), /"vps", "smm"\], index: true/)
++  assert.match(read("src/services/admin-coupon.service.ts"), /"vps", "smm"\] as const/)
++  assert.match(read("src/services/coupon.service.ts"), /couponScopeAllowsPurchase\(coupon\.scope, scope\)/)
++  assert.match(read("src/app/adminPanel/coupons/CouponClient.tsx"), /value: "smm", label:/)
++})
++test("SMM quote validates coupon for authenticated account without committing usage", () => {
++  const quote = read("src/services/smm/catalog.service.ts")
++  assert.match(quote, /validateCouponForUser\(userId, couponCode, originalVnd, "smm"/)
++  assert.match(quote, /discountVnd: coupon\?\.discountAmount/)
++  assert.match(quote, /checkoutEnabled: false/)
++  const router = read("src/trpc/routers/smm.router.ts")
++  assert.match(router, /String\(ctx\.user\._id\), input\.couponCode/)
++  assert.match(router, /consumeRateLimit\(readLimiter/)
++  assert.doesNotMatch(router, /\.mutation\(/)
++  assert.doesNotMatch(quote, /commitCouponUsage\(/)
++})
++test("SMM coupon preview in customer UI does not enable purchase", () => {
++  const ui = read("src/app/smm/page.tsx")
++  assert.match(ui, /Mã giảm giá SMM/)
++  assert.match(ui, /quote\.discountVnd/)
++  assert.match(ui, /disabled className=/)
++})
+diff --git a/tests/smm-pricing-tiers.test.mjs b/tests/smm-pricing-tiers.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/smm-pricing-tiers.test.mjs
+@@ -0,0 +1,45 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { effectiveMarkupBps, assertTierDiscounts } from "../src/lib/smm/pricing.ts"
++import { calculateSmmQuote } from "../src/lib/smm/core.ts"
++
++const discounts = { vipDiscountBps: 500, ctvDiscountBps: 1000, agencyDiscountBps: 2000 }
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++test("tiers lower provider markup without discounting below supplier cost", () => {
++  const markups = ["STANDARD","VIP","CTV","AGENCY"].map(t => effectiveMarkupBps(2000,t,discounts))
++  assert.deepEqual(markups,[2000,1500,1000,0])
++  const base = ["STANDARD","VIP","CTV","AGENCY"].map(t => calculateSmmQuote({sourceRatePerThousand:"0.5",fxVndPerCurrency:"25000",quantity:1000,markupBps:effectiveMarkupBps(2000,t,discounts)}))
++  assert.deepEqual(base,[15000,14375,13750,12500])
++})
++test("oversized discounts only clamp markup to zero; cannot create negative prices", () => {
++  const d = { vipDiscountBps: 3000, ctvDiscountBps: 5000, agencyDiscountBps: 10000 }
++  for(const tier of ["VIP","CTV","AGENCY"]) assert.equal(effectiveMarkupBps(1000,tier,d),0)
++})
++test("tier discounts must be safe integer, ordered, and inside 0..1,000,000", () => {
++  assert.doesNotThrow(() => assertTierDiscounts(discounts))
++  for (const d of [
++    { vipDiscountBps: 1000, ctvDiscountBps: 500, agencyDiscountBps: 2000 },
++    { vipDiscountBps: 0, ctvDiscountBps: 2000, agencyDiscountBps: 1000 },
++    { vipDiscountBps: -1, ctvDiscountBps: 0, agencyDiscountBps: 0 },
++    { vipDiscountBps: 1.5, ctvDiscountBps: 2, agencyDiscountBps: 3 },
++    { vipDiscountBps: 0, ctvDiscountBps: 0, agencyDiscountBps: 1_000_001 },
++  ]) assert.throws(() => assertTierDiscounts(d))
++  assert.throws(() => effectiveMarkupBps(-1,"VIP",discounts))
++})
++test("SMM user tier is separate collection and never alters User.role or loyalty", () => {
++  const model = read("src/models/smm-customer-tier.model.ts")
++  assert.match(model,/collection: "smm_customer_tiers"/)
++  assert.match(model,/userId: 1.*unique: true/)
++  const service = read("src/services/smm/pricing.service.ts")
++  assert.match(service,/User\.exists/)
++  assert.doesNotMatch(service,/User\.update/)
++})
++test("catalog and quote both use authenticated user tier", () => {
++  const catalog = read("src/services/smm/catalog.service.ts")
++  const router = read("src/trpc/routers/smm.router.ts")
++  assert.match(catalog,/priceMarkupForTier\(provider, tier\)/)
++  assert.match(catalog,/pricingTier: tier/)
++  assert.match(router,/listSmmCatalog\(String\(ctx.user\._id\)\)/)
++  assert.match(router,/getSmmQuote\(input.serviceId, input.quantity, String\(ctx.user\._id\)/)
++})
+diff --git a/tests/smm-currency-display.test.mjs b/tests/smm-currency-display.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/smm-currency-display.test.mjs
+@@ -0,0 +1,26 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { convertVndToMinorUnits, formatDisplayConversion } from "../src/lib/smm/currency.ts"
++const read = path => readFileSync(new URL(`../${path}`,import.meta.url),"utf8")
++test("VND display conversion uses BigInt and rounds to two foreign minor units", () => {
++  assert.equal(convertVndToMinorUnits(25_000, "25000"), 100n)
++  assert.equal(convertVndToMinorUnits(12_500, "25000"), 50n)
++  assert.equal(convertVndToMinorUnits(1, "25000"), 0n)
++  assert.equal(convertVndToMinorUnits(125, "25000"), 1n) // nearest cent, half rounds up
++  assert.equal(convertVndToMinorUnits(99_999, "25000"), 400n)
++  assert.match(formatDisplayConversion(25_000, "USD", "25000"),/1,00 USD/)
++})
++test("invalid currency input cannot alter displayed amount", () => {
++  assert.equal(convertVndToMinorUnits(0,"25000"),0n)
++  for (const value of [-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) assert.throws(()=>convertVndToMinorUnits(value,"25000"))
++  for (const rate of ["0", "-2", "NaN", "", "1e3"]) assert.throws(()=>convertVndToMinorUnits(10000, rate))
++})
++test("display rates have a separate collection; never mutate wallet", () => {
++  assert.match(read("src/models/smm-display-rate.model.ts"),/collection: "smm_display_rates"/)
++  assert.match(read("src/models/smm-display-rate.model.ts"),/currency: 1.*unique: true/)
++  const svc=read("src/services/smm/currency.service.ts")
++  assert.doesNotMatch(svc,/User\.update|deductBalanceAtomic|reserveBalanceAtomic/)
++  assert.match(svc,/\{ enabled: true \}/)
++  assert.match(read("src/app/smm/page.tsx"),/Tiền tệ hiển thị/)
++})

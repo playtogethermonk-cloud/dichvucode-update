@@ -1,0 +1,81 @@
+name: VNHOST V4.5.4 - real source verify and Next.js build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'package*.json'
+      - 'next.config.mjs'
+      - 'tsconfig.json'
+      - 'eslint.config.mjs'
+      - '.github/workflows/vnhost-v454-verify.yml'
+      - '.github/workflows/smm-p37-ephemeral-replica-set.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'package*.json'
+      - 'next.config.mjs'
+      - '.github/workflows/vnhost-v454-verify.yml'
+      - '.github/workflows/smm-p37-ephemeral-replica-set.yml'
+permissions:
+  contents: read
+jobs:
+  real-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      NODE_ENV: development
+      NEXT_TELEMETRY_DISABLED: '1'
+      CI: 'true'
+      NODE_OPTIONS: '--max-old-space-size=4096'
+      SMM_MODE: mock
+      SMM_CHECKOUT_ENABLED: 'false'
+      SMM_NOTIFICATION_DELIVERY_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Source upload safety scan
+        run: node scripts/repo-upload-preflight.mjs
+      - name: npm ci, including development dependencies
+        run: npm ci --include=dev --no-audit --no-fund
+      - name: Offline deterministic SMM tests
+        run: npm run test:smm:offline
+      - name: Marketplace tests
+        run: npm run test:marketplace
+      - name: Generate Next.js route types
+        run: npx next typegen
+      - name: Typecheck, lint and full Next.js production build (collect every result)
+        shell: bash
+        run: |
+          set +e
+          mkdir -p test-logs
+          npm run typecheck > test-logs/typecheck.log 2>&1
+          a=$?
+          npm run lint > test-logs/lint.log 2>&1
+          b=$?
+          NODE_ENV=production npm run build > test-logs/build.log 2>&1
+          c=$?
+          printf 'typecheck=%s\nlint=%s\nbuild=%s\n' "$a" "$b" "$c" | tee test-logs/status.txt
+          echo '--- TYPECHECK (last 90 lines) ---'
+          tail -n 90 test-logs/typecheck.log
+          echo '--- LINT (last 90 lines) ---'
+          tail -n 90 test-logs/lint.log
+          echo '--- BUILD (last 100 lines) ---'
+          tail -n 100 test-logs/build.log
+          if [ "$a" -ne 0 ] || [ "$b" -ne 0 ] || [ "$c" -ne 0 ]; then exit 1; fi
+      - name: Upload build diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnhost-p43-build-diagnostics
+          path: test-logs/
+          if-no-files-found: warn
+          retention-days: 14

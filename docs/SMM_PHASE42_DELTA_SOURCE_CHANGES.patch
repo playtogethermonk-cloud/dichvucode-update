@@ -1,0 +1,379 @@
+diff --git a/.github/workflows/smm-p37-ephemeral-replica-set.yml b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+--- a/.github/workflows/smm-p37-ephemeral-replica-set.yml
++++ b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+@@ -5,6 +5,7 @@
+     paths:
+       - 'src/services/smm/**'
+       - 'src/lib/smm/**'
++      - 'src/app/api/v2/route.ts'
+       - 'src/models/smm-*.ts'
+       - 'src/models/user.model.ts'
+       - 'src/models/log.model.ts'
+diff --git a/docs/SMM_API_V2_READONLY.md b/docs/SMM_API_V2_READONLY.md
+--- a/docs/SMM_API_V2_READONLY.md
++++ b/docs/SMM_API_V2_READONLY.md
+@@ -1,32 +1,32 @@
+-# API đại lý SMMv2 đọc dữ liệu (C09 một phần) — đối chiếu mã nguồn Phase 7
++# SMMv2 API chỉ đọc (C09, cập nhật P42)
+ 
+-**Trạng thái:** Đã có mã, chưa chạy thử tích hợp với MongoDB/đại lý bên ngoài; KHÔNG phải API SMMv2 hoàn chỉnh. Cổng mua/hủy/refill qua API vẫn bị khóa.
++**Trạng thái:** Mã nguồn đang được triển khai, **chưa** kiểm thử HTTP/MongoDB end-to-end, chưa tương thích đầy đủ SMMv2 và chưa bật giao dịch mua/hủy/refill. Tài liệu này đối chiếu trực tiếp với `src/app/api/v2/route.ts`, `src/lib/smm/api-contract.ts`, `src/services/smm/api-key.service.ts` và các model trong P42; thay thế thông tin cũ ở tài liệu Phase 4/7.
+ 
+-## Hợp đồng endpoint hiện tại
++## Giao thức và dữ liệu trả về
+ 
+-- `POST /api/v2` với `Content-Type: application/x-www-form-urlencoded`; `GET` trả 405.
+-- Bắt buộc `key` (64 ký tự hex) và `action`; chỉ cho phép `services`, `balance`, `status`.
+-- `action=services`: chỉ dịch vụ SMM đã duyệt, NCC đang bật; `service` là MongoDB ObjectId (24 ký tự hex), không phải số nguyên SMM phổ biến.
+-- `action=balance`: số dư **khả dụng** của chủ khóa, VND (`money - reservedMoney`).
+-- `action=status&order=<24hex>`: một đối tượng trạng thái đơn nội bộ VNHOST thuộc chủ khóa.
+-- `action=status&orders=<24hex>,<24hex>`: tối đa 50 đơn không trùng; trả đối tượng ánh xạ từ ID đơn sang trạng thái (hoặc `{error: ...}` nếu đơn không thuộc chủ khóa/không tồn tại).
+-- Không truyền đồng thời `order` và `orders`; không lặp tham số; không hỗ trợ tham số lạ. Trả lỗi 400 cho danh sách sai, 401 cho khóa/IP sai, 429 cho quá hạn mức, 403 cho các action ghi.
+-- `add`, `cancel`, `refill`, `refill_status` **chưa được mở qua API này**. Chưa có numeric aliases và định dạng đại lý SMMv2 đầy đủ.
++- Chỉ nhận `POST /api/v2`, `Content-Type: application/x-www-form-urlencoded` (có thể thêm `charset=UTF-8`), body tối đa **8 KiB**, UTF-8 hợp lệ. GET trả HTTP **405**.
++- Bắt buộc đúng một `key` dạng `smm_` + **64 ký tự hex thường**, một `action`. Chỉ có `services`, `balance`, `status` được phép. Khóa riêng này không phải khóa API Agency/VNHOST cũ.
++- `action=services`: tra danh mục qua `listSmmCatalog` của người dùng khóa, trả `service` (ID nội bộ MongoDB), tên, loại, giá VND/1000, min/max và khả năng hậu mãi. Chưa dùng numeric service aliases kiểu SMMv2 thông dụng.
++- `action=balance`: trả số dư khả dụng VND (`money - reservedMoney`, không âm). Không tự tạo bút toán.
++- `action=status&order=<24hex>`: chỉ một ID đơn nội bộ, trả trạng thái và tiền đã tính (`charge`) bằng VND. Không có dữ liệu chính xác `start_count`/`remains` nên trả `null`.
++- `action=status&orders=<24hex>,<24hex>`: 1–50 ID không trùng (không phân biệt hoa/thường), kết quả là map theo ID yêu cầu. Truy vấn `SmmOrder` luôn có **userId chủ khóa**, đơn thiếu/khác chủ đều trả `{error: "Mã đơn không tồn tại"}` như nhau, không tiết lộ chủ đơn.
++- Từ P42: trước khi tra API key và ghi lượt giới hạn, từ chối **mọi** tham số lạ, trùng tên hay không thuộc action; `services`/`balance` chỉ được có `key`, `action`; `status` phải có đúng một trong `order` hay `orders`; `order` không nhận nhiều mã phân tách dấu phẩy.
++- HTTP lỗi: **400** form/ID sai, **401** khóa/IP/tài khoản không hợp lệ, **403** API chưa bật hoặc action ghi/chưa hỗ trợ, **429** hết số lượt trong cửa sổ, **503** lỗi máy chủ/DB. Tránh in chi tiết lỗi kỹ thuật hay secrets. Mỗi phản hồi có `Cache-Control: no-store` và `X-Content-Type-Options: nosniff`.
++- **Thay đổi hành vi P42:** trước đây nhánh catch trả HTTP 200 cho nhiều lỗi; khách đại lý phải cập nhật logic kiểm tra HTTP status. Không có `add`, `cancel`, `refill`, `refill_status` trong giao thức đang mở.
+ 
+-## Khóa API SMM độc lập
++## Khóa và giới hạn hiện tại trong mã
+ 
+-- Khóa API do `generateApiKey()` tạo, 64 ký tự hex. DB `smm_access_keys` chỉ giữ SHA-256 hash, prefix 8 ký tự để tra cứu. Secret chỉ được hiển thị một lần khi tạo.
+-- Mỗi user có tối đa **một khóa active** được cưỡng chế bằng unique partial index. Key mới phải thu hồi key cũ.
+-- Scope hiện tại: `smm:read`; không dùng JWT `/api/agency` và không kế thừa scope `*` của VNHOST cũ.
+-- Mặc định 30 request/phút/khóa, cố định theo phút, tăng nguyên tử trên document khóa. Có revoked/owner banned check, IP whitelist IPv4/CIDR tùy chọn.
+-- `SMM_TRUSTED_IP_HEADER` chỉ chấp nhận `cf-connecting-ip` hoặc `x-real-ip`; **chỉ cấu hình sau khi reverse proxy loại bỏ và ghi đè header do client gửi**. Không xác định được IP đáng tin thì khóa có whitelist bị từ chối. Cấu hình sai proxy có thể làm whitelist vô hiệu về mặt bảo mật.
+-- Không lưu secret phía client hoặc đưa vào URL/log. API key phải được gửi trong POST body qua HTTPS.
++- `rotateSmmApiKey()` tạo khóa `smm_` + 64 hex ngẫu nhiên từ `randomBytes(32)`; database `smm_api_keys` chỉ lưu SHA-256, `prefix` **16 ký tự**, cùng metadata. Khóa rõ chỉ trả một lần tại thời điểm xoay, không đưa vào nhật ký.
++- Unique index trên `userId` cho phép **một bản ghi khóa / người dùng**; xoay khóa dùng `findOneAndUpdate(..., {upsert: true})` thay thế khóa trên bản ghi đó, thu hồi đổi `status=revoked`. Không có trường `scope` độc lập trong model; quyền đọc bị giới hạn bằng action whitelist của route, **không** kế thừa scope `*` của Agency.
++- Chỉ bật API khi `SMM_MODE=mock` hoặc `live` **và** `SMM_READONLY_API_ENABLED=true`. Không có cờ bật giao dịch NCC.
++- Model `smm_api_rate_windows` giữ bộ đếm theo `keyId + windowStart` với unique index; mức mặc định **60 request/phút** cho khóa, tối đa 600 theo schema. Xung đột unique khi vượt hạn mức cho HTTP 429; từ P42 lỗi MongoDB khác trả 503, không giả là vượt hạn mức.
++- `ipWhitelist` hiện đối chiếu **đúng chuỗi địa chỉ IP**, chưa hỗ trợ matching CIDR. `SMM_TRUSTED_CLIENT_IP_HEADER` chỉ chấp nhận `cf-connecting-ip` hoặc `x-real-ip`; chỉ cấu hình sau khi reverse proxy **ghi đè/loại bỏ** header do client gửi. Cấu hình sai proxy có thể khiến whitelist IP không an toàn.
++- API key phải được gửi trong POST body qua HTTPS; không đưa vào URL, logs hay client analytics.
+ 
+-## Các giới hạn cần nghiệm thu
++## Cần nghiệm thu trước khi mở rộng
+ 
+-1. Cài dependencies, thực hiện `npm run typecheck`, `npm run build`, test MongoDB QA tách biệt và thử với khách API SMMv2 thực tế.
+-2. Bổ sung numeric service/order aliases, API giao dịch và API cancel/refill **chỉ sau khi nghiệm thu ví + trạng thái NCC + đối soát**.
+-3. Kiểm tra race đồng thời khi tạo/revoke key, tăng usage, 50 mã đơn của cùng/khác tài khoản; kiểm thử proxy IP header.
+-4. Kiểm tra rate limit, lỗi database, bounded request body 8 KiB, JSON response và cấm cache.
++1. Cài dependencies và chạy toàn app `npm run typecheck`/`npm run build`; chạy thử HTTP và MongoDB staging với khóa thật được tạo trong môi trường thử nghiệm.
++2. Thử race xoay/thu hồi khóa, giới hạn đồng thời và unique index thực, IP whitelist/proxy, 50 đơn của cùng hoặc khác user, trạng thái MongoDB/HTTP khi DB lỗi. P42 hiện có kiểm thử unit thuần và kiểm tra tĩnh, **chưa** nghiệm thu end-to-end.
++3. Thiết kế numeric aliases và API ghi **chỉ sau** đối soát ví VNHOST, idempotency NCC, xử lý `UNKNOWN_UPSTREAM` và QA staging/NCC sandbox đạt.
+ 
+-> Tài liệu giai đoạn 4 trước đây mô tả prefix/collection/gate khác mã thực tế. Tài liệu này thay thế phần mô tả API đó và được viết theo file Phase 7.
++**Production:** checkout và lệnh ghi NCC vẫn khóa. API SMMv2 hiện tại không phải cam kết tương thích hoàn toàn với các reseller bên ngoài.
+diff --git a/src/app/api/v2/route.ts b/src/app/api/v2/route.ts
+--- a/src/app/api/v2/route.ts
++++ b/src/app/api/v2/route.ts
+@@ -7,14 +7,14 @@
+ import { Types } from "mongoose"
+ import { authenticateSmmApiKey, trustedSmmClientIp } from "@/services/smm/api-key.service"
+ import { listSmmCatalog } from "@/services/smm/catalog.service"
+-import { parseSmmAction, parseSmmOrderIds, externalSmmOrderStatus, safeSmmV2Balance } from "@/lib/smm/api-contract"
++import { parseSmmV2ReadOnlyForm, isSmmV2FormContentType, classifySmmV2ReadOnlyError, externalSmmOrderStatus, safeSmmV2Balance } from "@/lib/smm/api-contract"
+ import { SmmOrder } from "@/models/smm-order.model"
+ 
+ export const runtime = "nodejs"
+ export const dynamic = "force-dynamic"
+ const respond = (data: unknown, status = 200) => NextResponse.json(data, { status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } })
+ async function boundedBody(request: NextRequest): Promise<URLSearchParams> {
+-  if (!(request.headers.get("content-type") || "").toLowerCase().startsWith("application/x-www-form-urlencoded")) throw new Error("Chỉ nhận biểu mẫu POST")
++  if (!isSmmV2FormContentType(request.headers.get("content-type"))) throw new Error("Chỉ nhận biểu mẫu POST hợp lệ")
+   const reader = request.body?.getReader()
+   if (!reader) throw new Error("Nội dung trống")
+   const chunks: Uint8Array[] = []
+@@ -27,7 +27,8 @@
+     chunks.push(value)
+   }
+   const buffer = Buffer.concat(chunks.map(chunk => Buffer.from(chunk)))
+-  return new URLSearchParams(buffer.toString("utf8"))
++  try { return new URLSearchParams(new TextDecoder("utf-8", { fatal: true }).decode(buffer)) }
++  catch { throw new Error("Dữ liệu yêu cầu không phải UTF-8 hợp lệ") }
+ }
+ function statusBody(row: { status: string; chargedVnd: number }) {
+   // The source model does not currently track upstream start_count/remains.
+@@ -38,26 +39,25 @@
+ export async function POST(request: NextRequest) {
+   try {
+     const form = await boundedBody(request)
+-    if (form.getAll("key").length !== 1 || form.getAll("action").length !== 1) throw new Error("Yêu cầu API không hợp lệ")
+-    const action = parseSmmAction(form.get("action"))
+-    const { userId, user } = await authenticateSmmApiKey(form.get("key") || "", trustedSmmClientIp(request.headers))
+-    if (action === "services") {
++    // Strictly validate all parameter names and cardinalities BEFORE touching
++    // MongoDB or charging the caller's minute rate limit.
++    const command = parseSmmV2ReadOnlyForm(form)
++    const { userId, user } = await authenticateSmmApiKey(command.key, trustedSmmClientIp(request.headers))
++    if (command.action === "services") {
+       const catalog = await listSmmCatalog(String(userId))
+       return respond(catalog.map(s => ({ service: s.id, name: s.name, type: s.type, rate: String(s.priceVndPer1000), min: String(s.min), max: String(s.max),
+         refill: s.canRefill, cancel: s.canCancel, currency: "VND" })))
+     }
+-    if (action === "balance") return respond({ balance: safeSmmV2Balance(user.money, user.reservedMoney), currency: "VND" })
+-    if (form.getAll("order").length > 1 || form.getAll("orders").length > 1) throw new Error("Yêu cầu API không hợp lệ")
+-    const ids = parseSmmOrderIds(form.get("order"), form.get("orders"))
++    if (command.action === "balance") return respond({ balance: safeSmmV2Balance(user.money, user.reservedMoney), currency: "VND" })
++    const ids = command.orderIds
+     const rows = await SmmOrder.find({ userId, _id: { $in: ids.map(id => new Types.ObjectId(id)) } }).select("_id status chargedVnd").lean()
+     const indexed = new Map(rows.map(row => [String(row._id).toLowerCase(), statusBody(row)]))
+-    if (form.has("order")) return respond(indexed.get(ids[0].toLowerCase()) ?? { error: "Mã đơn không tồn tại" })
++    if (!command.multiple) return respond(indexed.get(ids[0].toLowerCase()) ?? { error: "Mã đơn không tồn tại" })
+     return respond(Object.fromEntries(ids.map(id => [id, indexed.get(id.toLowerCase()) ?? { error: "Mã đơn không tồn tại" }])))
+   } catch (error) {
+     // Do not expose secrets, DB internals or upstream responses to unknown clients.
+-    const message = error instanceof Error ? error.message : "Yêu cầu API không hợp lệ"
+-    const safe = /^(Action không được hỗ trợ|Cần đúng một tham số|Mã đơn phải|Chỉ nhận biểu mẫu|Dữ liệu yêu cầu quá lớn|API key không hợp lệ|IP không được phép|Vượt giới hạn API|API SMM chưa được kích hoạt|Tài khoản không hợp lệ|Yêu cầu API không hợp lệ|Nội dung trống)/.test(message)
+-    return respond({ error: safe ? message : "Không thể xử lý yêu cầu" }, 200)
++    const { status, message } = classifySmmV2ReadOnlyError(error)
++    return respond({ error: message }, status)
+   }
+ }
+ export async function GET() { return respond({ error: "SMMv2 chỉ chấp nhận POST" }, 405) }
+diff --git a/src/lib/smm/api-contract.ts b/src/lib/smm/api-contract.ts
+--- a/src/lib/smm/api-contract.ts
++++ b/src/lib/smm/api-contract.ts
+@@ -7,7 +7,8 @@
+   throw new Error("Action không được hỗ trợ hoặc chưa được mở")
+ }
+ export function parseSmmOrderIds(single: string | null, multi: string | null): string[] {
+-  if (Boolean(single) === Boolean(multi)) throw new Error("Cần đúng một tham số order hoặc orders")
++  if ((single === null) === (multi === null)) throw new Error("Cần đúng một tham số order hoặc orders")
++  if (single !== null && single.includes(",")) throw new Error("Mã đơn phải là ObjectId hợp lệ, duy nhất, tối đa 50 đơn")
+   const ids = (single || multi || "").split(",").map(x => x.trim())
+   if (!ids.length || ids.length > 50 || ids.some(id => !/^[a-f\d]{24}$/i.test(id)) || new Set(ids.map(id => id.toLowerCase())).size !== ids.length) {
+     throw new Error("Mã đơn phải là ObjectId hợp lệ, duy nhất, tối đa 50 đơn")
+@@ -31,3 +32,56 @@
+   if (!Number.isFinite(total) || !Number.isFinite(held) || total < 0 || held < 0) throw new Error("Số dư không hợp lệ")
+   return String(Math.max(0, Math.floor((total - held) * 100) / 100))
+ }
++
++
++/** P42: strict, side-effect-free request contract BEFORE API key lookup/rate debit. */
++export type SmmV2ReadOnlyRequest =
++  | { action: "services" | "balance"; key: string }
++  | { action: "status"; key: string; orderIds: string[]; multiple: boolean }
++
++export function isSmmV2FormContentType(raw: string | null): boolean {
++  return typeof raw === "string" &&
++    /^application\/x-www-form-urlencoded(?:\s*;\s*charset=utf-8)?\s*$/i.test(raw.trim())
++}
++
++export function parseSmmV2ReadOnlyForm(form: URLSearchParams): SmmV2ReadOnlyRequest {
++  if (form.getAll("key").length !== 1 || form.getAll("action").length !== 1) {
++    throw new Error("Yêu cầu API không hợp lệ")
++  }
++  const key = form.get("key") ?? ""
++  if (!/^smm_[a-f0-9]{64}$/.test(key)) throw new Error("API key không hợp lệ")
++  const action = parseSmmAction(form.get("action"))
++  const names = [...form.keys()]
++  if (action === "services" || action === "balance") {
++    // Every parameter must be understood. No silent ignored extras or duplicates.
++    if (names.length !== 2 || names.some(name => name !== "key" && name !== "action")) {
++      throw new Error("Yêu cầu API không hợp lệ")
++    }
++    return { action, key }
++  }
++  if (names.length !== 3 || names.some(name =>
++    name !== "key" && name !== "action" && name !== "order" && name !== "orders") ||
++    form.getAll("order").length > 1 || form.getAll("orders").length > 1) {
++    throw new Error("Yêu cầu API không hợp lệ")
++  }
++  const orderIds = parseSmmOrderIds(form.get("order"), form.get("orders"))
++  return { action, key, orderIds, multiple: form.has("orders") }
++}
++
++/** Prevent revealing internal stack traces, database errors, API keys or request data. */
++export function classifySmmV2ReadOnlyError(error: unknown): { status: number; message: string } {
++  const message = error instanceof Error ? error.message : ""
++  if (message === "API key không hợp lệ" || message === "IP không được phép" ||
++      message === "Tài khoản không hợp lệ") return { status: 401, message }
++  if (message === "Vượt giới hạn API") return { status: 429, message }
++  if (message === "Action không được hỗ trợ hoặc chưa được mở" ||
++      message === "API SMM chưa được kích hoạt") return { status: 403, message }
++  if (["Yêu cầu API không hợp lệ", "Chỉ nhận biểu mẫu POST",
++      "Nội dung trống", "Dữ liệu yêu cầu quá lớn", "Dữ liệu yêu cầu không phải UTF-8 hợp lệ",
++      "Chỉ nhận biểu mẫu POST hợp lệ",
++      "Cần đúng một tham số order hoặc orders",
++      "Mã đơn phải là ObjectId hợp lệ, duy nhất, tối đa 50 đơn"].includes(message)) {
++    return { status: 400, message }
++  }
++  return { status: 503, message: "Không thể xử lý yêu cầu" }
++}
+diff --git a/src/services/smm/api-key.service.ts b/src/services/smm/api-key.service.ts
+--- a/src/services/smm/api-key.service.ts
++++ b/src/services/smm/api-key.service.ts
+@@ -51,7 +51,15 @@
+       { $inc: { count: 1 }, $setOnInsert: { expiresAt: new Date(start.getTime() + 2 * 60000) } },
+       { upsert: true, new: true })
+     if (!slot) throw new Error("Vượt giới hạn API")
+-  } catch { throw new Error("Vượt giới hạn API hoặc hệ thống giới hạn đang bận") }
++  } catch (error) {
++    // A unique-window conflict is the expected "budget already consumed" case.
++    // Other MongoDB/network failures must NOT masquerade as a rate-limit 429.
++    if (error instanceof Error && error.message === "Vượt giới hạn API") throw error
++    if (error !== null && typeof error === "object" && "code" in error && error.code === 11000) {
++      throw new Error("Vượt giới hạn API")
++    }
++    throw new Error("Hệ thống API tạm thời gián đoạn")
++  }
+   await SmmApiKey.updateOne({ _id: key._id }, { $set: { lastUsedAt: new Date() } }).catch(() => {})
+   return { userId: key.userId, user }
+ }
+diff --git a/tests/smm-api-readonly-static.test.mjs b/tests/smm-api-readonly-static.test.mjs
+--- a/tests/smm-api-readonly-static.test.mjs
++++ b/tests/smm-api-readonly-static.test.mjs
+@@ -4,7 +4,7 @@
+ const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
+ test("API v2 read-only actions, body length and HTTP POST are enforced", () => {
+   const route = read("src/app/api/v2/route.ts")
+-  assert.match(route, /parseSmmAction\(form\.get\("action"\)\)/)
++  assert.match(route, /parseSmmV2ReadOnlyForm\(form\)/)
+   assert.match(route, /size > 8192/)
+   assert.match(route, /SmmOrder\.find\(\{ userId, _id:/)
+   assert.doesNotMatch(route, /(SmmOrder\.create|SmmOrder\.update|SmmWalletOperation|callSmmProvider|deductBalance|refundBalance)/)
+diff --git a/tests/smm-p42-api-v2-boundary.test.mjs b/tests/smm-p42-api-v2-boundary.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/smm-p42-api-v2-boundary.test.mjs
+@@ -0,0 +1,134 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  isSmmV2FormContentType, parseSmmV2ReadOnlyForm,
++  classifySmmV2ReadOnlyError, parseSmmOrderIds,
++} from '../src/lib/smm/api-contract.ts'
++
++const key = `smm_${'a'.repeat(64)}`
++const order = '0123456789abcdef01234567'
++const otherOrder = '0123456789abcdef01234568'
++const form = (action, extra = {}) => new URLSearchParams({ key, action, ...extra })
++const read = name => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')
++
++test('P42 form content type is exact, with optional UTF-8 charset only', () => {
++  for (const input of ['application/x-www-form-urlencoded',
++    'APPLICATION/X-WWW-FORM-URLENCODED', 'application/x-www-form-urlencoded; charset=UTF-8']) {
++    assert.equal(isSmmV2FormContentType(input), true, input)
++  }
++  for (const input of [null, '', 'text/plain', 'multipart/form-data',
++    'application/x-www-form-urlencoded-evil',
++    'application/x-www-form-urlencoded; charset=iso-8859-1',
++    'application/x-www-form-urlencoded; charset=utf-8; foo=bar']) {
++    assert.equal(isSmmV2FormContentType(input), false, String(input))
++  }
++})
++
++test('P42 accepts exactly two parameters for services/balance and never accepts writes', () => {
++  assert.deepEqual(parseSmmV2ReadOnlyForm(form('services')), { action: 'services', key })
++  assert.deepEqual(parseSmmV2ReadOnlyForm(form('balance')), { action: 'balance', key })
++  for (const action of ['add', 'cancel', 'refill', 'refill_status', 'STATUS']) {
++    assert.throws(() => parseSmmV2ReadOnlyForm(form(action)), /Action không được hỗ trợ/)
++  }
++})
++
++test('P42 requires a single order for order= and accepts bulk orders= only when explicit', () => {
++  assert.deepEqual(parseSmmV2ReadOnlyForm(form('status', { order })), {
++    action: 'status', key, orderIds: [order], multiple: false,
++  })
++  assert.deepEqual(parseSmmV2ReadOnlyForm(form('status', { orders: `${order},${otherOrder}` })), {
++    action: 'status', key, orderIds: [order, otherOrder], multiple: true,
++  })
++  assert.deepEqual(parseSmmV2ReadOnlyForm(form('status', { orders: order })), {
++    action: 'status', key, orderIds: [order], multiple: true,
++  })
++  assert.throws(() => parseSmmOrderIds(`${order},${otherOrder}`, null), /Mã đơn/)
++  assert.throws(() => parseSmmV2ReadOnlyForm(form('status', { order: `${order},${otherOrder}` })))
++})
++
++test('P42 invalid and missing keys fail before authentication or DB access', () => {
++  for (const invalid of ['', 'smm_', `smm_${'g'.repeat(64)}`,
++    `smm_${'A'.repeat(64)}`, 'smm_' + 'a'.repeat(63)]) {
++    assert.throws(() => parseSmmV2ReadOnlyForm(form('services', { key: invalid })), /API key không hợp lệ/)
++  }
++  const missing = form('services'); missing.delete('key')
++  assert.throws(() => parseSmmV2ReadOnlyForm(missing), /Yêu cầu API/)
++})
++
++test('P42 rejects duplicate key/action/status fields even if identical', () => {
++  for (const name of ['key', 'action']) {
++    const f = form('services'); f.append(name, f.get(name))
++    assert.throws(() => parseSmmV2ReadOnlyForm(f), /Yêu cầu API/)
++  }
++  for (const name of ['order', 'orders']) {
++    const f = form('status', { [name]: order }); f.append(name, order)
++    assert.throws(() => parseSmmV2ReadOnlyForm(f), /Yêu cầu API/)
++  }
++})
++
++test('P42 blocks all unknown fields on every read action (no silent extras)', () => {
++  for (const action of ['services', 'balance', 'status']) {
++    const extra = action === 'status' ? { order } : {}
++    for (const name of ['foo', 'debug', 'userId', 'admin', '__proto__']) {
++      const f = form(action, extra); f.append(name, '1')
++      assert.throws(() => parseSmmV2ReadOnlyForm(f), /Yêu cầu API/, `${action}:${name}`)
++    }
++  }
++  for (const action of ['services', 'balance']) {
++    assert.throws(() => parseSmmV2ReadOnlyForm(form(action, { order })))
++    assert.throws(() => parseSmmV2ReadOnlyForm(form(action, { orders: order })))
++  }
++})
++
++test('P42 rejects missing, empty, conflicting and duplicated status IDs', () => {
++  for (const f of [form('status'), form('status', { order: '' }),
++    form('status', { orders: '' }), form('status', { order, orders: otherOrder }),
++    form('status', { orders: `${order},${order}` }),
++    form('status', { orders: `${order},${order.toUpperCase()}` }),
++    form('status', { orders: [ ...Array(51)].map((_, i) => `${i}`.padStart(24, '0')).join(',') })]) {
++    assert.throws(() => parseSmmV2ReadOnlyForm(f))
++  }
++})
++
++test('P42 normalizes failures to documented HTTP statuses, without leaking internals', () => {
++  const cases = [
++    ['API key không hợp lệ', 401], ['IP không được phép', 401],
++    ['Tài khoản không hợp lệ', 401], ['Vượt giới hạn API', 429],
++    ['Action không được hỗ trợ hoặc chưa được mở', 403],
++    ['API SMM chưa được kích hoạt', 403],
++    ['Yêu cầu API không hợp lệ', 400], ['Chỉ nhận biểu mẫu POST hợp lệ', 400],
++    ['Dữ liệu yêu cầu không phải UTF-8 hợp lệ', 400],
++    ['Cần đúng một tham số order hoặc orders', 400],
++    ['Mã đơn phải là ObjectId hợp lệ, duy nhất, tối đa 50 đơn', 400],
++  ]
++  for (const [message, status] of cases) {
++    assert.deepEqual(classifySmmV2ReadOnlyError(new Error(message)), { status, message })
++  }
++  for (const error of [new Error('Internal Mongo URI mongodb://secret'),
++    new Error('API key không hợp lệ: secret-suffix'), null,
++    new Error('Hệ thống API tạm thời gián đoạn')]) {
++    assert.deepEqual(classifySmmV2ReadOnlyError(error), {
++      status: 503, message: 'Không thể xử lý yêu cầu',
++    })
++  }
++})
++
++test('P42 route validates before lookup, does not leak database failures, stays read-only', () => {
++  const route = read('src/app/api/v2/route.ts')
++  const parser = route.indexOf('const command = parseSmmV2ReadOnlyForm(form)')
++  const auth = route.indexOf('await authenticateSmmApiKey(')
++  assert.ok(parser > 0 && auth > parser)
++  assert.match(route, /classifySmmV2ReadOnlyError\(error\)/)
++  assert.match(route, /TextDecoder\("utf-8", \{ fatal: true \}\)/)
++  assert.match(route, /SmmOrder\.find\(\{ userId, _id:/)
++  assert.match(route, /"Cache-Control": "no-store"/)
++  assert.doesNotMatch(route, /(SmmOrder\.create|SmmOrder\.update|SmmWalletOperation|callSmmProvider|deductBalance|refundBalance)/)
++})
++
++test('P42 rate-limit unique-key collision maps to 429 but unexpected DB errors map to 503', () => {
++  const source = read('src/services/smm/api-key.service.ts')
++  assert.match(source, /error\.code === 11000/)
++  assert.match(source, /Hệ thống API tạm thời gián đoạn/)
++  assert.doesNotMatch(source, /Vượt giới hạn API hoặc hệ thống giới hạn đang bận/)
++})

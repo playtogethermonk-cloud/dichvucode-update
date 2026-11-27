@@ -1,0 +1,612 @@
+diff --git a/.env.example b/.env.example
+index 804ae97..cda345f 100644
+--- a/.env.example
++++ b/.env.example
+@@ -60,3 +60,6 @@ SMM_DISPATCH_QA_ENABLED=false
+ 
+ # Dual-admin synthetic UNKNOWN resolution, strictly isolated MongoDB QA only.
+ SMM_UNKNOWN_REVIEW_QA_ENABLED=false
++
++# SMM status mail/Telegram: OFF until live checkout is separately audited and enabled.
++SMM_NOTIFICATION_DELIVERY_ENABLED=false
+diff --git a/scripts/smm-notification-preflight.ts b/scripts/smm-notification-preflight.ts
+new file mode 100644
+index 0000000..ae2bf33
+--- /dev/null
++++ b/scripts/smm-notification-preflight.ts
+@@ -0,0 +1,40 @@
++/**
++ * READ ONLY: validate SMM A07 unique indexes on an isolated staging database.
++ * NEVER creates collections, indexes, preferences or notification messages.
++ */
++import mongoose from "mongoose"
++import { connectDB } from "../src/lib/db"
++
++async function run(): Promise<void> {
++  const expected = process.env.SMM_FINANCE_STAGING_DB_NAME
++  if (process.env.NODE_ENV === "production" ||
++      process.env.SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY" ||
++      process.env.SMM_MODE !== "mock" ||
++      process.env.SMM_CHECKOUT_ENABLED !== "false" ||
++      process.env.SMM_NOTIFICATION_DELIVERY_ENABLED !== "false" ||
++      !expected || !/(^|[_-])(test|qa|sandbox|staging)([_-]|$)/i.test(expected) ||
++      !process.env.MONGODB_URI) {
++    throw new Error("Chỉ chạy preflight A07 trên database mock/staging được xác nhận, không gửi thông báo")
++  }
++  await connectDB()
++  const db = mongoose.connection.db
++  if (!db || db.databaseName !== expected) throw new Error("Tên database không khớp staging đã xác nhận")
++  const hello = await db.admin().command({ hello: 1 })
++  if (!hello.setName) throw new Error("Staging phải chạy MongoDB replica set")
++  for (const [collection, fields] of [
++    ["smm_notification_preferences", ["userId"]],
++    ["smm_notification_outbox", ["orderId", "eventId", "channel"]],
++  ] as const) {
++    const indexes = await db.collection(collection).listIndexes().toArray()
++    if (!indexes.some(index => index.unique === true &&
++      Object.keys(index.key).join(",") === fields.join(",") &&
++      fields.every(field => index.key[field] === 1))) {
++      throw new Error(`Thiếu unique index ${collection}(${fields.join(",")})`)
++    }
++  }
++  console.log("PASS: SMM notification indexes exist on isolated staging, no data changed")
++}
++run().catch(error => {
++  console.error(error instanceof Error ? error.message : "SMM notification preflight failed")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+diff --git a/src/app/adminPanel/smm/notifications/page.tsx b/src/app/adminPanel/smm/notifications/page.tsx
+new file mode 100644
+index 0000000..a1b94fa
+--- /dev/null
++++ b/src/app/adminPanel/smm/notifications/page.tsx
+@@ -0,0 +1,27 @@
++"use client"
++import Link from "next/link"
++import { useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++
++/** Read-only diagnostics. There is no send/retry button on purpose. */
++export default function SmmNotificationAdminPage() {
++  const trpc = useTRPC()
++  const query = useQuery(trpc.adminSmm.notificationOutboxSummary.queryOptions())
++  const data = query.data
++  return <main className="mx-auto max-w-4xl space-y-4 p-4 sm:p-6">
++    <h1 className="text-2xl font-semibold">SMM · Hàng đợi thông báo</h1>
++    <p className="text-sm text-muted-foreground">Trạng thái Email/Telegram của SMM. Chế độ chỉ xem; không phát lại thông báo không rõ kết quả.</p>
++    <Link href="/adminPanel/smm" className="text-sm underline">Về quản trị SMM</Link>
++    {query.error && <p role="alert" className="text-destructive">Không thể đọc thống kê hàng đợi.</p>}
++    {data && <section className="space-y-3 rounded-xl border p-4">
++      <p>Cho phép gửi: <strong>{data.deliveryEnabled ? "Bật" : "Tắt"}</strong></p>
++      <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-5">
++        {([{name:"Chờ", count:data.pending},{name:"Đang gửi (không tự thử lại)", count:data.sending},
++          {name:"Đã gửi", count:data.sent},{name:"Cần kiểm tra", count:data.needsReview},
++          {name:"Bỏ qua", count:data.suppressed}]).map(item => <div key={item.name} className="rounded border p-3">
++          <dt className="text-muted-foreground">{item.name}</dt><dd className="text-lg font-semibold">{item.count}</dd>
++        </div>)}
++      </dl>
++    </section>}
++  </main>
++}
+diff --git a/src/app/adminPanel/smm/page.tsx b/src/app/adminPanel/smm/page.tsx
+index 5199213..5e20316 100644
+--- a/src/app/adminPanel/smm/page.tsx
++++ b/src/app/adminPanel/smm/page.tsx
+@@ -27,6 +27,7 @@ export default function AdminSmmPage() {
+       <Link href="/adminPanel/smm/reconciliation" className="rounded border px-3 py-2 underline">Đối soát trạng thái NCC (chỉ đọc)</Link>
+       <Link href="/adminPanel/smm/pricing" className="rounded border px-3 py-2 underline">Giá VIP / CTV / đại lý</Link>
+       <Link href="/adminPanel/smm/currency" className="rounded border px-3 py-2 underline">Tỷ giá hiển thị</Link>
++      <Link href="/adminPanel/smm/notifications" className="rounded border px-3 py-2 underline">Thông báo SMM (giám sát)</Link>
+       <Link href="/adminPanel/coupons" className="rounded border px-3 py-2 underline">Mã giảm giá chung (chọn phạm vi SMM)</Link>
+     </nav>
+     {error && <p role="alert" className="rounded border border-destructive p-3 text-destructive">{error.message}</p>}
+diff --git a/src/app/smm/notifications/page.tsx b/src/app/smm/notifications/page.tsx
+new file mode 100644
+index 0000000..7cc2e2e
+--- /dev/null
++++ b/src/app/smm/notifications/page.tsx
+@@ -0,0 +1,49 @@
++"use client"
++import { useState } from "react"
++import Link from "next/link"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++import { MarketAppFrame, MarketHeading } from "@/components/marketplace/market-app-frame"
++
++/** Opt-in control only. Does not send messages or initiate an SMM order. */
++export default function SmmNotificationsPage() {
++  const trpc = useTRPC()
++  const preferences = useQuery(trpc.smm.notificationPreferences.queryOptions())
++  const [draft, setDraft] = useState<{ emailEnabled: boolean; telegramEnabled: boolean } | null>(null)
++  const [message, setMessage] = useState("")
++  const form = draft ?? {
++    emailEnabled: preferences.data?.emailEnabled ?? false,
++    telegramEnabled: preferences.data?.telegramEnabled ?? false,
++  }
++  const save = useMutation(trpc.smm.setNotificationPreferences.mutationOptions({
++    onSuccess: async () => {
++      setMessage("Đã lưu tùy chọn nhận thông báo.")
++      setDraft(null)
++      await preferences.refetch()
++    },
++  }))
++  return <MarketAppFrame><main className="mx-auto max-w-2xl space-y-5 p-4">
++    <MarketHeading title="Thông báo đơn SMM" subtitle="Chọn kênh nhận cập nhật đơn hàng; mặc định không gửi." />
++    <Link href="/smm" className="text-sm underline">Trở lại SMM</Link>
++    <section className="space-y-4 rounded-xl border p-4">
++      <p className="text-sm">Gửi thông báo hệ thống hiện: <strong>{preferences.data?.deliveryEnabled ? "Được quản trị viên bật" : "Đang tắt"}</strong>. Bật tùy chọn không có nghĩa hệ thống sẽ gửi ngay.</p>
++      <label className="flex items-center gap-2 text-sm">
++        <input type="checkbox" checked={form.emailEnabled} disabled={preferences.isLoading || save.isPending}
++          onChange={e => { setDraft({ ...form, emailEnabled: e.target.checked }); setMessage("") }} />
++        Nhận thông báo Email (chỉ email đã xác thực)
++      </label>
++      <label className="flex items-center gap-2 text-sm">
++        <input type="checkbox" checked={form.telegramEnabled} disabled={preferences.isLoading || save.isPending}
++          onChange={e => { setDraft({ ...form, telegramEnabled: e.target.checked }); setMessage("") }} />
++        Nhận thông báo Telegram (cần liên kết tài khoản Telegram)
++      </label>
++      <button type="button" disabled={preferences.isLoading || save.isPending || !draft}
++        onClick={() => save.mutate(form)} className="rounded bg-primary px-4 py-2 text-primary-foreground disabled:opacity-50">
++        Lưu tùy chọn
++      </button>
++      {message && <p role="status" className="text-sm">{message}</p>}
++      {(preferences.error || save.error) && <p role="alert" className="text-sm text-destructive">{preferences.error?.message || save.error?.message}</p>}
++      <p className="text-xs text-muted-foreground">Email/Telegram chỉ dùng cho các thay đổi trạng thái đơn SMM đã xác nhận. Không gửi thông tin ví, URL mục tiêu hoặc khóa API.</p>
++    </section>
++  </main></MarketAppFrame>
++}
+diff --git a/src/app/smm/page.tsx b/src/app/smm/page.tsx
+index 5c7c335..7b33e13 100644
+--- a/src/app/smm/page.tsx
++++ b/src/app/smm/page.tsx
+@@ -64,7 +64,7 @@ export default function SmmCatalogPage() {
+           <p className="text-xs text-muted-foreground">Không thực hiện thanh toán hoặc gọi NCC khi xem báo giá.</p>
+         </section>}
+       </>}
+-      <nav className="flex gap-3 text-sm"><Link href="/smm/aftercare" className="underline">Yêu cầu hủy / Refill</Link><Link href="/smm/plan" className="underline">Lập lịch / Dripfeed / nhiều link (xem trước)</Link><Link href="/smm/api" className="underline">API đại lý (chỉ đọc)</Link><Link href="/dashboard" className="underline">Trở về bảng điều khiển</Link></nav>
++      <nav className="flex gap-3 text-sm"><Link href="/smm/aftercare" className="underline">Yêu cầu hủy / Refill</Link><Link href="/smm/plan" className="underline">Lập lịch / Dripfeed / nhiều link (xem trước)</Link><Link href="/smm/api" className="underline">API đại lý (chỉ đọc)</Link><Link href="/smm/notifications" className="underline">Tùy chọn Email / Telegram</Link><Link href="/dashboard" className="underline">Trở về bảng điều khiển</Link></nav>
+     </main>
+   </MarketAppFrame>
+ }
+diff --git a/src/lib/smm/notifications.ts b/src/lib/smm/notifications.ts
+new file mode 100644
+index 0000000..c544c99
+--- /dev/null
++++ b/src/lib/smm/notifications.ts
+@@ -0,0 +1,62 @@
++/**
++ * SMM notification policy. Pure functions are deliberately independent of
++ * MongoDB, SMTP and Telegram so production/QA gates are testable in isolation.
++ */
++export const SMM_NOTIFIABLE_STATUSES = ["PROCESSING", "PARTIAL", "COMPLETED", "CANCELED", "REJECTED"] as const
++export type SmmNotifiableStatus = (typeof SMM_NOTIFIABLE_STATUSES)[number]
++export type SmmNotificationChannel = "email" | "telegram"
++
++export function smmNotificationsMaySend(config: {
++  mode?: string
++  checkoutEnabled?: string
++  deliveryEnabled?: string
++}): boolean {
++  // These three independent gates MUST all be true. No sandbox deliveries.
++  return config.mode === "live" && config.checkoutEnabled === "true" &&
++    config.deliveryEnabled === "true"
++}
++
++export function smmCanQueueStatus(input: {
++  status: string
++  qaSandbox: boolean
++  eventId: string
++}): input is typeof input & { status: SmmNotifiableStatus } {
++  return input.qaSandbox === false &&
++    (SMM_NOTIFIABLE_STATUSES as readonly string[]).includes(input.status) &&
++    /^[a-zA-Z0-9_-]{12,100}$/.test(input.eventId)
++}
++
++export function smmCanDeliverStatus(input: {
++  orderStatus: string
++  eventStatus: string
++  qaSandbox: boolean
++  optedIn: boolean
++  accountBanned: boolean
++  recipientVerified: boolean
++}): boolean {
++  return !input.qaSandbox && input.optedIn && !input.accountBanned &&
++    input.recipientVerified && input.orderStatus === input.eventStatus &&
++    (SMM_NOTIFIABLE_STATUSES as readonly string[]).includes(input.eventStatus)
++}
++
++export function smmEscapeHtml(value: string): string {
++  return value.replace(/[&<>"']/g, c => ({
++    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
++  }[c] ?? c))
++}
++
++export function smmStatusNotificationCopy(status: SmmNotifiableStatus, orderId: string): {
++  subject: string
++  html: string
++  telegram: string
++} {
++  if (!/^[0-9a-f]{24}$/i.test(orderId)) throw new Error("Mã đơn SMM không hợp lệ")
++  const label: Record<SmmNotifiableStatus, string> = {
++    PROCESSING: "đang xử lý", PARTIAL: "hoàn thành một phần",
++    COMPLETED: "đã hoàn tất", CANCELED: "đã bị hủy", REJECTED: "không được tiếp nhận",
++  }
++  const shortId = orderId.slice(-8).toUpperCase()
++  const content = `Đơn SMM #${shortId} ${label[status]}. Vui lòng đăng nhập VNHOST để xem chi tiết.`
++  return { subject: `VNHOST · Cập nhật đơn SMM #${shortId}`,
++    html: `<p>${smmEscapeHtml(content)}</p>`, telegram: smmEscapeHtml(content) }
++}
+diff --git a/src/models/smm-notification-outbox.model.ts b/src/models/smm-notification-outbox.model.ts
+new file mode 100644
+index 0000000..4b784ab
+--- /dev/null
++++ b/src/models/smm-notification-outbox.model.ts
+@@ -0,0 +1,32 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++import { SMM_NOTIFIABLE_STATUSES, type SmmNotifiableStatus,
++  type SmmNotificationChannel } from "@/lib/smm/notifications"
++
++/** One immutable, idempotent notification per order-status event and channel. */
++export interface ISmmNotificationOutbox extends Document {
++  orderId: mongoose.Types.ObjectId
++  userId: mongoose.Types.ObjectId
++  eventId: string
++  eventStatus: SmmNotifiableStatus
++  channel: SmmNotificationChannel
++  state: "PENDING" | "SENDING" | "SENT" | "NEEDS_REVIEW" | "SUPPRESSED"
++  claimedAt?: Date | null
++  finishedAt?: Date | null
++  /** Safe error code only; never store SMTP/Telegram raw responses. */
++  outcomeCode?: string | null
++}
++const schema = new Schema<ISmmNotificationOutbox>({
++  orderId: { type: Schema.Types.ObjectId, ref: "SmmOrder", required: true },
++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  eventId: { type: String, required: true, maxlength: 100 },
++  eventStatus: { type: String, enum: SMM_NOTIFIABLE_STATUSES, required: true },
++  channel: { type: String, enum: ["email", "telegram"], required: true },
++  state: { type: String, enum: ["PENDING", "SENDING", "SENT", "NEEDS_REVIEW", "SUPPRESSED"], default: "PENDING" },
++  claimedAt: { type: Date, default: null },
++  finishedAt: { type: Date, default: null },
++  outcomeCode: { type: String, maxlength: 40, default: null },
++}, { timestamps: true, collection: "smm_notification_outbox" })
++schema.index({ orderId: 1, eventId: 1, channel: 1 }, { unique: true })
++schema.index({ state: 1, createdAt: 1 })
++export const SmmNotificationOutbox = registerModel<ISmmNotificationOutbox>("SmmNotificationOutbox", schema)
+diff --git a/src/models/smm-notification-preference.model.ts b/src/models/smm-notification-preference.model.ts
+new file mode 100644
+index 0000000..fde156d
+--- /dev/null
++++ b/src/models/smm-notification-preference.model.ts
+@@ -0,0 +1,16 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++
++/** A dedicated preference, opt-in OFF until a user explicitly enables it. */
++export interface ISmmNotificationPreference extends Document {
++  userId: mongoose.Types.ObjectId
++  emailEnabled: boolean
++  telegramEnabled: boolean
++}
++const schema = new Schema<ISmmNotificationPreference>({
++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  emailEnabled: { type: Boolean, default: false },
++  telegramEnabled: { type: Boolean, default: false },
++}, { timestamps: true, collection: "smm_notification_preferences" })
++schema.index({ userId: 1 }, { unique: true })
++export const SmmNotificationPreference = registerModel<ISmmNotificationPreference>("SmmNotificationPreference", schema)
+diff --git a/src/services/smm/notification.service.ts b/src/services/smm/notification.service.ts
+new file mode 100644
+index 0000000..b2c6d55
+--- /dev/null
++++ b/src/services/smm/notification.service.ts
+@@ -0,0 +1,154 @@
++/**
++ * SMM A07 opt-in notifications and fail-closed outbox.
++ * This module does NOT change orders or money. Future real order transitions
++ * must enqueue while holding their MongoDB transaction session.
++ */
++import { Types, type ClientSession } from "mongoose"
++import { connectDB } from "@/lib/db"
++import { User } from "@/models/user.model"
++import { SmmOrder } from "@/models/smm-order.model"
++import { SmmNotificationPreference } from "@/models/smm-notification-preference.model"
++import { SmmNotificationOutbox } from "@/models/smm-notification-outbox.model"
++import { smmCanQueueStatus, smmCanDeliverStatus, smmNotificationsMaySend,
++  smmStatusNotificationCopy, smmEscapeHtml, type SmmNotifiableStatus } from "@/lib/smm/notifications"
++import { sendRawMail } from "@/lib/send-mail"
++import { sendTelegramUser } from "@/lib/send-telegram"
++
++const oid = (raw: string): Types.ObjectId => {
++  if (!/^[0-9a-f]{24}$/i.test(raw)) throw new Error("ID không hợp lệ")
++  return new Types.ObjectId(raw)
++}
++export async function getMySmmNotificationPreferences(userId: string) {
++  await connectDB()
++  const row = await SmmNotificationPreference.findOne({ userId: oid(userId) }).lean()
++  return { emailEnabled: row?.emailEnabled === true, telegramEnabled: row?.telegramEnabled === true,
++    deliveryEnabled: smmNotificationsMaySend({ mode: process.env.SMM_MODE,
++      checkoutEnabled: process.env.SMM_CHECKOUT_ENABLED,
++      deliveryEnabled: process.env.SMM_NOTIFICATION_DELIVERY_ENABLED }) }
++}
++
++export async function saveMySmmNotificationPreferences(userId: string,
++  prefs: { emailEnabled: boolean; telegramEnabled: boolean }) {
++  await connectDB()
++  const row = await SmmNotificationPreference.findOneAndUpdate({ userId: oid(userId) },
++    { $set: { emailEnabled: prefs.emailEnabled, telegramEnabled: prefs.telegramEnabled } },
++    { upsert: true, new: true, setDefaultsOnInsert: true })
++  return { emailEnabled: row.emailEnabled, telegramEnabled: row.telegramEnabled }
++}
++
++/**
++ * Enqueue strictly inside the same transaction as the canonical order update.
++ * eventId must identify that exact state transition; retries use the same ID.
++ * No outgoing mail/Telegram can be sent from this method.
++ */
++export async function enqueueSmmStatusEvent(input: {
++  orderId: string
++  userId: string
++  eventId: string
++  status: SmmNotifiableStatus
++}, session: ClientSession): Promise<number> {
++  if (!session?.inTransaction()) throw new Error("Thông báo SMM phải nằm trong MongoDB transaction")
++  if (!smmCanQueueStatus({ status: input.status, qaSandbox: false, eventId: input.eventId })) {
++    throw new Error("Sự kiện thông báo không hợp lệ")
++  }
++  const orderId = oid(input.orderId), userId = oid(input.userId)
++  const order = await SmmOrder.findOne({ _id: orderId, userId, qaSandbox: false,
++    status: input.status }).session(session).select("_id")
++  if (!order) throw new Error("Không tìm thấy đơn đã quyết toán tương ứng")
++  const pref = await SmmNotificationPreference.findOne({ userId }).session(session).lean()
++  if (!pref) return 0
++  let queued = 0
++  for (const channel of (["email", "telegram"] as const)) {
++    const optedIn = channel === "email" ? pref.emailEnabled : pref.telegramEnabled
++    if (!optedIn) continue
++    await SmmNotificationOutbox.updateOne({ orderId, eventId: input.eventId, channel, eventStatus: input.status }, {
++      $setOnInsert: { orderId, userId, eventId: input.eventId, eventStatus: input.status,
++        channel, state: "PENDING" },
++    }, { upsert: true, session })
++    queued++
++  }
++  return queued
++}
++
++function assertDeliveryGate(): void {
++  if (!smmNotificationsMaySend({ mode: process.env.SMM_MODE,
++    checkoutEnabled: process.env.SMM_CHECKOUT_ENABLED,
++    deliveryEnabled: process.env.SMM_NOTIFICATION_DELIVERY_ENABLED })) {
++    throw new Error("Gửi thông báo SMM đang tắt")
++  }
++}
++
++/** No HTTP or automatic cron exposure. Invoke manually only after staging sign-off. */
++export async function processSmmNotificationOutbox(limit = 5): Promise<{
++  selected: number; sent: number; suppressed: number; needsReview: number
++}> {
++  assertDeliveryGate()
++  await connectDB()
++  const max = Math.max(1, Math.min(10, Math.floor(limit)))
++  let selected = 0, sent = 0, suppressed = 0, needsReview = 0
++  for (let i = 0; i < max; i++) {
++    assertDeliveryGate()
++    // One atomic claim. Never recycle SENDING after timeout: a provider may
++    // have accepted the message just before the process crashed.
++    const item = await SmmNotificationOutbox.findOneAndUpdate({ state: "PENDING" },
++      { $set: { state: "SENDING", claimedAt: new Date() } },
++      { sort: { createdAt: 1 }, new: true })
++    if (!item) break
++    selected++
++    let outcome: "SENT" | "SUPPRESSED" | "NEEDS_REVIEW" = "NEEDS_REVIEW"
++    let code = "DELIVERY_UNCERTAIN"
++    try {
++      const order = await SmmOrder.findById(item.orderId).select("status qaSandbox userId").lean()
++      const pref = await SmmNotificationPreference.findOne({ userId: item.userId }).lean()
++      const user = await User.findById(item.userId)
++        .select("email emailVerified banned telegramId username").lean()
++      const verified = item.channel === "email"
++        ? user?.emailVerified === 1 && typeof user.email === "string" && /@/.test(user.email)
++        : typeof user?.telegramId === "string" && /^[1-9]\d{4,20}$/.test(user.telegramId)
++      const optedIn = item.channel === "email" ? pref?.emailEnabled === true : pref?.telegramEnabled === true
++      const permissible = order && user && String(order.userId) === String(item.userId) &&
++        smmCanDeliverStatus({ orderStatus: order.status, eventStatus: item.eventStatus,
++          qaSandbox: order.qaSandbox, optedIn, accountBanned: user.banned === 1,
++          recipientVerified: Boolean(verified) })
++      if (!permissible || !user) { outcome = "SUPPRESSED"; code = "PREFERENCE_OR_ORDER_CHANGED" }
++      else if (item.channel === "telegram") {
++        assertDeliveryGate()
++        // Reuse VNHOST's Telegram user template sender (which enforces the
++        // global telegram_user_status switch). Never bypass it with raw send.
++        const result = await sendTelegramUser(user.telegramId, "user_order_status", {
++          domain: "VNHOST", username: smmEscapeHtml(user.username || "Khách hàng"),
++          order_type: "SMM", order_name: `#${String(item.orderId).slice(-8)}`,
++          status: smmEscapeHtml(item.eventStatus),
++          time: smmEscapeHtml(new Date().toLocaleString("vi-VN")),
++        })
++        if (result.success) { outcome = "SENT"; code = "OK" }
++      } else {
++        assertDeliveryGate()
++        const message = smmStatusNotificationCopy(item.eventStatus, String(item.orderId))
++        const result = await sendRawMail(user.email, message.subject, message.html)
++        if (result.success) { outcome = "SENT"; code = "OK" }
++      }
++    } catch { /* Do not persist raw exceptions, addresses, URLs or provider messages. */ }
++    await SmmNotificationOutbox.updateOne({ _id: item._id, state: "SENDING" },
++      { $set: { state: outcome, outcomeCode: code, finishedAt: new Date() } })
++    if (outcome === "SENT") sent++
++    else if (outcome === "SUPPRESSED") suppressed++
++    else needsReview++
++  }
++  return { selected, sent, suppressed, needsReview }
++}
++
++export async function adminSmmNotificationOutboxSummary() {
++  await connectDB()
++  const counts = await SmmNotificationOutbox.aggregate<{ _id: string; count: number }>([
++    { $group: { _id: "$state", count: { $sum: 1 } } },
++  ])
++  const totalByState = Object.fromEntries(counts.map(c => [c._id, c.count]))
++  return { pending: totalByState.PENDING ?? 0, sending: totalByState.SENDING ?? 0,
++    sent: totalByState.SENT ?? 0, needsReview: totalByState.NEEDS_REVIEW ?? 0,
++    suppressed: totalByState.SUPPRESSED ?? 0,
++    deliveryEnabled: smmNotificationsMaySend({ mode: process.env.SMM_MODE,
++      checkoutEnabled: process.env.SMM_CHECKOUT_ENABLED,
++      deliveryEnabled: process.env.SMM_NOTIFICATION_DELIVERY_ENABLED }),
++  }
++}
+diff --git a/src/trpc/routers/admin-smm.router.ts b/src/trpc/routers/admin-smm.router.ts
+index 59f2148..4793407 100644
+--- a/src/trpc/routers/admin-smm.router.ts
++++ b/src/trpc/routers/admin-smm.router.ts
+@@ -10,12 +10,14 @@ import { SMM_DISPLAY_CURRENCIES } from "@/lib/smm/currency"
+ import { listSmmDisplayRates, adminSetSmmDisplayRate } from "@/services/smm/currency.service"
+ import { listSmmReconciliationOrders, listSmmOrderObservations, adminPollSmmOrderStatus } from "@/services/smm/reconciliation.service"
+ import { adminListSmmAftercare, adminReviewSmmAftercare } from "@/services/smm/aftercare.service"
++import { adminSmmNotificationOutboxSummary } from "@/services/smm/notification.service"
+ const id = z.string().regex(/^[a-f0-9]{24}$/i)
+ const currency = z.enum(["USD", "VND"])
+ const price = z.string().trim().regex(/^(0|[1-9][0-9]{0,11})(\.[0-9]{1,12})?$/)
+ export const adminSmmRouter = createTRPCRouter({
+   info: adminProcedure.query(() => ({ mode: smmMode(process.env.SMM_MODE), checkoutEnabled: false as const, statusReconciliationEnabled: process.env.SMM_MODE === "live" && process.env.SMM_STATUS_RECONCILIATION_ENABLED === "true" && process.env.SMM_CHECKOUT_ENABLED === "false", statusSchedulerEnabled: process.env.SMM_MODE === "live" && process.env.SMM_STATUS_RECONCILIATION_ENABLED === "true" && process.env.SMM_CHECKOUT_ENABLED === "false" && process.env.SMM_STATUS_SCHEDULER_ENABLED === "true", aftercareRequestsEnabled: process.env.SMM_MODE === "live" && process.env.SMM_AFTERCARE_REQUESTS_ENABLED === "true" })),
+   providers: adminProcedure.query(() => adminListSmmProviders()),
++  notificationOutboxSummary: adminProcedure.query(() => adminSmmNotificationOutboxSummary()),
+   reconciliationOrders: adminProcedure.query(() => listSmmReconciliationOrders()),
+   aftercareRequests: adminProcedure.query(() => adminListSmmAftercare()),
+   reviewAftercare: adminProcedure.input(z.object({ requestId: id,
+diff --git a/src/trpc/routers/smm.router.ts b/src/trpc/routers/smm.router.ts
+index 7ef19ba..3b9c855 100644
+--- a/src/trpc/routers/smm.router.ts
++++ b/src/trpc/routers/smm.router.ts
+@@ -8,6 +8,7 @@ import { smmMode } from "@/lib/smm/core"
+ import { smmReadOnlyApiEnabled } from "@/lib/smm/api-contract"
+ import { consumeRateLimit, readLimiter, mutationLimiter, composeKey } from "@/lib/rate-limit"
+ import { listSmmDisplayRates } from "@/services/smm/currency.service"
++import { getMySmmNotificationPreferences, saveMySmmNotificationPreferences } from "@/services/smm/notification.service"
+ import { listMySmmAftercareOrders, listMySmmAftercareRequests, requestSmmAftercare } from "@/services/smm/aftercare.service"
+ export const smmRouter = createTRPCRouter({
+   info: protectedProcedure.query(() => ({ mode: smmMode(process.env.SMM_MODE), checkoutEnabled: false as const, readOnlyApiEnabled: smmReadOnlyApiEnabled(process.env.SMM_MODE, process.env.SMM_READONLY_API_ENABLED), aftercareRequestsEnabled: process.env.SMM_MODE === "live" && process.env.SMM_AFTERCARE_REQUESTS_ENABLED === "true" })),
+@@ -55,5 +56,15 @@ export const smmRouter = createTRPCRouter({
+       await insertLog({ userId: ctx.user._id, action: `SMM: tạo yêu cầu ${input.kind} ${input.orderId}`, ip: ctx.ip }).catch(() => {})
+       return result
+     }),
++  notificationPreferences: protectedProcedure.query(({ ctx }) =>
++    getMySmmNotificationPreferences(String(ctx.user._id))),
++  setNotificationPreferences: protectedProcedure.input(z.object({
++    emailEnabled: z.boolean(), telegramEnabled: z.boolean(),
++  }).strict()).mutation(async ({ ctx, input }) => {
++    await consumeRateLimit(mutationLimiter, composeKey("smm.notify-prefs", String(ctx.user._id)), "smm.notify-prefs")
++    const result = await saveMySmmNotificationPreferences(String(ctx.user._id), input)
++    await insertLog({ userId: ctx.user._id, action: "SMM: cập nhật tùy chọn nhận thông báo đơn hàng", ip: ctx.ip }).catch(() => {})
++    return result
++  }),
+   // Still no checkout endpoint or settlement; aftercare is INTERNAL request only.
+ })
+diff --git a/tests/smm-notification-outbox.test.mjs b/tests/smm-notification-outbox.test.mjs
+new file mode 100644
+index 0000000..bd7c22f
+--- /dev/null
++++ b/tests/smm-notification-outbox.test.mjs
+@@ -0,0 +1,101 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { smmNotificationsMaySend, smmCanQueueStatus, smmCanDeliverStatus,
++  smmStatusNotificationCopy, smmEscapeHtml } from "../src/lib/smm/notifications.ts"
++
++const read = name => readFileSync(new URL(`../${name}`, import.meta.url), "utf8")
++const settings = { mode: "live", checkoutEnabled: "true", deliveryEnabled: "true" }
++const validStatus = { status: "COMPLETED", qaSandbox: false, eventId: "evt_20261122_001" }
++const deliverable = { orderStatus: "COMPLETED", eventStatus: "COMPLETED", qaSandbox: false,
++  optedIn: true, accountBanned: false, recipientVerified: true }
++
++test("notification worker requires THREE explicit gates, sandbox cannot send", () => {
++  assert.equal(smmNotificationsMaySend(settings), true)
++  for (const change of [{mode:"mock"},{mode:"disabled"},{checkoutEnabled:"false"},
++    {deliveryEnabled:"false"},{deliveryEnabled:undefined}]) {
++    assert.equal(smmNotificationsMaySend({...settings,...change}), false)
++  }
++  assert.match(read(".env.example"),/SMM_NOTIFICATION_DELIVERY_ENABLED=false/)
++  const service = read("src/services/smm/notification.service.ts")
++  assert.match(service, /assertDeliveryGate\(\)/)
++  assert.doesNotMatch(service, /export async function\s+sendSmmOrder\b/)
++})
++
++test("event admission requires explicit non-sandbox state and stable event key", () => {
++  assert.equal(smmCanQueueStatus(validStatus),true)
++  for (const change of [{qaSandbox:true}, {status:"UNKNOWN_UPSTREAM"},
++    {status:"SUBMITTING"},{status:"RESERVED"},{eventId:"x"},
++    {eventId:"bad:evt"}]) assert.equal(smmCanQueueStatus({...validStatus,...change}),false)
++})
++
++test("delivery refuses status drift, withdrawn consent, unlinked/unknown recipients and QA orders", () => {
++  assert.equal(smmCanDeliverStatus(deliverable),true)
++  for (const change of [{orderStatus:"PARTIAL"},{eventStatus:"UNKNOWN_UPSTREAM"},
++    {qaSandbox:true},{optedIn:false},{accountBanned:true},{recipientVerified:false}]) {
++    assert.equal(smmCanDeliverStatus({...deliverable,...change}),false)
++  }
++})
++
++test("customer notifications contain only short order code and status, never external URLs", () => {
++  const message = smmStatusNotificationCopy("COMPLETED", "abcdefabcdefabcdefabcdef")
++  assert.match(message.subject,/EFABCDEF/) // last 8 chars
++  assert.match(message.html,/đã hoàn tất/)
++  assert.doesNotMatch(message.html,/https?:\/\//)
++  assert.doesNotMatch(message.telegram,/https?:\/\//)
++  assert.throws(() => smmStatusNotificationCopy("COMPLETED", "wrong-id"), /không hợp lệ/)
++  assert.equal(smmEscapeHtml(`<script a="x">&`), "&lt;script a=&quot;x&quot;&gt;&amp;")
++})
++
++test("both notification models have unique ownership/event indexes, default OFF", () => {
++  const prefs = read("src/models/smm-notification-preference.model.ts")
++  const outbox = read("src/models/smm-notification-outbox.model.ts")
++  assert.match(prefs, /schema\.index\(\{ userId: 1 \}, \{ unique: true \}\)/)
++  assert.match(prefs, /emailEnabled: \{ type: Boolean, default: false \}/)
++  assert.match(prefs, /telegramEnabled: \{ type: Boolean, default: false \}/)
++  assert.match(outbox, /schema\.index\(\{ orderId: 1, eventId: 1, channel: 1 \}, \{ unique: true \}\)/)
++  for (const s of ['"PENDING"','"SENDING"','"SENT"','"NEEDS_REVIEW"','"SUPPRESSED"']) assert.ok(outbox.includes(s))
++})
++
++test("enqueue is transaction-bound, idempotent and forbids QA rows", () => {
++  const service = read("src/services/smm/notification.service.ts")
++  assert.match(service, /session\?\.inTransaction\(\)/)
++  assert.match(service, /qaSandbox: false/)
++  assert.match(service, /\$setOnInsert:/)
++  assert.match(service, /\{ upsert: true, session \}/)
++  assert.match(service, /eventStatus: input\.status \}, \{/)
++  assert.match(service, /if \(!pref\) return 0/)
++})
++
++test("worker does not auto-retry ambiguous delivery or expose a public send endpoint", () => {
++  const service = read("src/services/smm/notification.service.ts")
++  assert.match(service, /state: "PENDING"/)
++  assert.match(service, /state: "SENDING"/)
++  assert.match(service, /"NEEDS_REVIEW"/)
++  assert.match(service, /sendRawMail\(/)
++  assert.match(service, /sendTelegramUser\(/)
++  assert.doesNotMatch(service, /sendTelegramUserRaw\(/)
++  const routes = ["src/trpc/routers/smm.router.ts", "src/trpc/routers/admin-smm.router.ts", "src/app/api/v2/route.ts"]
++  for (const route of routes) {
++    assert.doesNotMatch(read(route),/processSmmNotificationOutbox|enqueueSmmStatusEvent/)
++  }
++})
++
++test("user can change only personal preferences, admin sees status counts only", () => {
++  const userRouter = read("src/trpc/routers/smm.router.ts")
++  const adminRouter = read("src/trpc/routers/admin-smm.router.ts")
++  assert.match(userRouter,/notificationPreferences: protectedProcedure/)
++  assert.match(userRouter,/setNotificationPreferences: protectedProcedure/)
++  assert.match(userRouter,/String\(ctx\.user\._id\)/)
++  assert.match(adminRouter,/notificationOutboxSummary: adminProcedure/)
++  assert.ok(read("src/app/smm/notifications/page.tsx").includes("emailEnabled"))
++  assert.ok(read("src/app/adminPanel/smm/notifications/page.tsx").includes("needsReview"))
++})
++
++test("notification staging preflight is read-only and delivery remains disabled", () => {
++  const source = read("scripts/smm-notification-preflight.ts")
++  for (const token of ["STAGING_READ_ONLY", "smm_notification_outbox", "smm_notification_preferences", "replica set", 'SMM_NOTIFICATION_DELIVERY_ENABLED !== "false"']) {
++    assert.ok(source.includes(token), `missing ${token}`)
++  }
++  assert.doesNotMatch(source, /createIndex|insertOne|deleteOne|dropIndex|sendRawMail|sendTelegramUser/)
++})

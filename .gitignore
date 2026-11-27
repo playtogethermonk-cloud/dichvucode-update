@@ -1,0 +1,70 @@
+# dependencies
+/node_modules
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# testing
+/coverage
+
+# next.js
+/.next/
+/out/
+
+# production
+/build
+
+# misc
+.DS_Store
+*.pem
+
+# debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+/logs/
+tsc.log
+
+# env files - never commit environment variants (including .env.production)
+.env*
+!.env.example
+!.env.sample
+!.env.template
+!.env.dist
+
+# typescript
+*.tsbuildinfo
+next-env.d.ts
+
+# AI agent files — dev only
+/.agents/
+/.cursor/
+/.gemini/
+/.claude/
+AGENTS.md
+CLAUDE.md
+claude.md
+
+# Icon reference folder — dev only, removed in production
+/icon/
+
+# local credentials and credentials cache
+.npmrc
+.git-credentials
+*.p12
+*.pfx
+*.key
+credentials.json
+service-account.json
+
+# historical backup and local scratch files, not part of deployable source
+/scratch/
+*.bak
+*.bak_*
+*.old
+*.orig

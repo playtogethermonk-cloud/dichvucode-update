@@ -1,0 +1,551 @@
+diff --git a/.env.example b/.env.example
+--- a/.env.example
++++ b/.env.example
+@@ -121,3 +121,8 @@
+ 
+ # P33 isolated staging ONLY: no supplier HTTP, no production checkout
+ SMM_P33_EVIDENCE_SMOKE_ACK=false
++
++# P34 stale one-shot worker recovery: report-only unless separately acknowledged for exactly one QA order.
++SMM_P34_WORKER_AUDIT_LIMIT=25
++SMM_P34_WORKER_AFTER_ID=
++SMM_P34_MANUAL_QUARANTINE_ACK=false
+diff --git a/SMM_P34_RELEASE_NOTES.md b/SMM_P34_RELEASE_NOTES.md
+new file mode 100644
+--- /dev/null
++++ b/SMM_P34_RELEASE_NOTES.md
+@@ -0,0 +1,10 @@
++# VNHOST + SMMPANEL2 P34 – Stale synthetic worker recovery fence
++
++- C05/C06: isolate a QA worker's stale `CLAIMED` send intent only after a complete financial/identity evidence check in the SAME MongoDB transaction. Never auto-retry or settle unknown provider outcomes.
++- Added bounded read-only stale-worker report and separately acknowledged, one-order manual quarantine CLI for isolated staging.
++- 12 new tests: no false quarantine on fresh/invalid claims, mismatched wallet/user/provider, duplicate holds or earlier terminal money entries, and no public/NCC route.
++- **Tests:** 255/255 SMM; 175/175 Marketplace; syntax scan 1,131 TS/TSX files, 0 parse errors. Pure TypeScript module typecheck passed.
++- **Not verified:** full app build, MongoDB replica set integration, NCC sandbox, production settlement. All production checkout and supplier writes remain OFF.
++- **Acceptance:** 29/29 have partial code; 0/29 fully accepted; 29/29 still require finishing/acceptance.
++
++See `docs/SMM_IMPLEMENTATION_PHASE34_PROGRESS.md` and `docs/SMM_P34_STATUS_29.md`.
+diff --git a/docs/SMM_IMPLEMENTATION_PHASE34_PROGRESS.md b/docs/SMM_IMPLEMENTATION_PHASE34_PROGRESS.md
+new file mode 100644
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE34_PROGRESS.md
+@@ -0,0 +1,41 @@
++# VNHOST V4.5.4 + SMMPANEL2 – P34: Cách ly worker NCC QA treo, không gửi lại, không quyết toán nhầm
++
++**Ngày:** 2026-11-22. **Nguồn:** ZIP P33 đã được đối chiếu trực tiếp 2.147 file; mọi file cũ ngoài 4 file sửa P34 đều giữ nguyên byte. **Phạm vi:** C05/C06 – worker giả lập staging QA, không có HTTP NCC hay checkout production.
++
++## Thiếu sót đã xử lý
++
++Trước P34, `qaQuarantineStaleSmmWorkerClaim` đã có transaction và điều kiện worker treo 10 phút, nhưng chỉ kiểm tra có bản ghi giữ tiền (`RESERVE`) và khoản giữ của người dùng. Nó chưa từ chối một khoản giữ bị **trùng, sai chủ, sai khóa nghiệp vụ**, hoặc **CAPTURE/RELEASE/REFUND đã tồn tại trước khi cách ly**. Trong trường hợp dữ liệu lỗi như vậy, cách ly thành `UNKNOWN_UPSTREAM` có thể che khuất sai lệch tài chính.
++
++## Thay đổi mã thực tế
++
++1. `src/lib/smm/worker-recovery-evidence.ts`: quy tắc thuần để xác định `NOT_ACTIVE_CLAIM`, `INVALID_CLAIM_TIME`, `NOT_STALE`, `EVIDENCE_MISMATCH` hoặc `READY_TO_QUARANTINE`. Dùng lại fence quyết toán P33, bắt buộc đủ 10 phút, đúng chủ đơn/chủ ví/NCC, UUID intent/claim, thời điểm, một RESERVE và không có bút toán kết quả.
++2. `src/services/smm/dispatch-worker-qa.service.ts`: kiểm tra toàn bộ journal (giới hạn 9 dòng, kể cả loại không hợp lệ), khóa nghiệp vụ, ví còn giữ tiền, worker claim và chứng cứ tiền **bên trong cùng MongoDB snapshot transaction**. Chỉ sau khi đạt `READY_TO_QUARANTINE` mới được CAS theo `orderId + claimToken + workerClaimedAt + phase + dấu chưa hoàn tất`; đổi sang `UNKNOWN_UPSTREAM` + `REVIEW_REQUIRED`. Không tạo bút toán, không hoàn tiền, không gửi hoặc retry NCC.
++3. `scripts/smm-p34-stale-worker-recovery.ts`: công cụ CLI staging riêng: `--inspect` liệt kê tối đa 50 worker claim mỗi trang, gom mã lỗi và tối đa 10 orderId mẫu; `--quarantine ORDER_ID` chỉ cho phép **một đơn chỉ định**, xác nhận thủ công bằng flag riêng rồi gọi transaction an toàn. Không mở tRPC/HTTP/cron.
++4. `package.json`, `.env.example`: lệnh `smm:worker:recovery:staging`, cờ xác nhận **mặc định tắt**; biến audit limit/cursor.
++5. `tests/smm-p34-worker-recovery.test.mjs`: 12 ca mới. Cập nhật một regex kiểm thử P27 để kiểm tra CAS nhiều trường khi cú pháp xuống dòng thay đổi.
++
++## Lệnh vận hành (CHỈ database staging tách biệt)
++
++Phải có `NODE_ENV=development`, `SMM_MODE=mock`, `SMM_CHECKOUT_ENABLED=false`, `SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT`, `SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT`, `SMM_FINANCE_STAGING_DB_NAME=<tên DB staging>` đúng MongoDB replica set đang kết nối và `MONGODB_URI` dành riêng cho QA. **Không dùng database VNHOST production.**
++
++- Chỉ đọc: thiết lập `SMM_DB_PREFLIGHT_ACK=STAGING_READ_ONLY`, chạy `npm run smm:worker:recovery:staging -- --inspect`. Tùy chọn phân trang `SMM_P34_WORKER_AUDIT_LIMIT=25` (1–50), `SMM_P34_WORKER_AFTER_ID=<ObjectId>`.
++- Cách ly thủ công một đơn: ngoài các cờ QA trên, bắt buộc `SMM_DISPATCH_WORKER_QA_ENABLED=STAGING_ONLY_I_ACCEPT`, `SMM_P27_WORKER_ACK=STAGING_P27_WRITES_ARE_OK`, `SMM_P34_MANUAL_QUARANTINE_ACK=STAGING_P34_ONE_ORDER_OK`; chạy `npm run smm:worker:recovery:staging -- --quarantine <ORDER_ID>`. Bất kỳ bằng chứng tiền/worker nào không khớp đều bị từ chối; **không tự sửa**.
++- Tất cả cờ trên phải do người vận hành staging thiết lập có chủ đích; mặc định `.env.example` là `false`. Không có lệnh gọi NCC hay tự khởi động scheduler. Kết quả `UNKNOWN` chỉ có thể giải quyết qua quy trình duyệt hai admin QA.
++
++## Kiểm thử đã chạy
++
++| Hạng mục | Kết quả |
++|---|---|
++| `npm run test:smm:offline` | **255/255 đạt**, gồm 12 ca P34 mới |
++| `npm run test:marketplace` | **175/175 đạt**, static smoke đạt, cú pháp **1.131 file TS/TSX**, 0 lỗi parse |
++| `tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --skipLibCheck src/lib/smm/worker-recovery-evidence.ts` | **Đạt** |
++| Áp dụng bản vá P33→P34 trên nguồn ZIP P33 sạch | Kiểm tra riêng; xem manifest/bản vá P34 |
++| Staging MongoDB replica set thực tế | **Chưa chạy**; không có staging/`node_modules` phù hợp trong môi trường này |
++| Build/typecheck toàn dự án | **Chưa đạt/chưa thể xác nhận**, thiếu dependencies |
++| NCC sandbox/production checkout | **Không chạy**, vẫn khóa |
++
++## Điều kiện còn thiếu trước nghiệm thu
++
++Cài dependencies sạch (`npm ci`), chạy typecheck/build trên staging, kiểm tra index/transaction/replica set; chạy hai lệnh P34 thực tế với mẫu worker treo và mẫu bút toán lỗi; thử concurrent CAS với worker đang hoàn tất, xác minh rollback và phê duyệt hai admin; tích hợp NCC sandbox riêng. Không coi kiểm thử logic/tĩnh là nghiệm thu production.
++
++**Trạng thái:** **29/29 có mã một phần**, **0/29 nghiệm thu đầy đủ**, **29/29 còn cần hoàn thiện/nghiệm thu**. Chức năng NCC thật và giao dịch tiền thật chưa mở.
+diff --git a/docs/SMM_P34_STATUS_29.md b/docs/SMM_P34_STATUS_29.md
+new file mode 100644
+--- /dev/null
++++ b/docs/SMM_P34_STATUS_29.md
+@@ -0,0 +1,46 @@
++# Trạng thái VNHOST + SMM sau P34
++
++**Tổng cộng 29 chức năng: 29 có mã triển khai một phần, 0 chưa bắt đầu, 0 đã nghiệm thu 100%, 29 còn phải hoàn thiện/nghiệm thu.** Không đồng nhất “đã có code” với “đã hoàn thành”.
++
++| Mã | Chức năng | Trạng thái và phụ thuộc nghiệm thu |
++|---|---|---|
++| C01 | NCC SMMv2 | Một phần; NCC sandbox và secrets thật chưa nghiệm thu |
++| C02 | Đồng bộ dịch vụ | Một phần; đã viết transaction nguyên tử và smoke rollback, nhưng chưa chạy trên replica set staging |
++| C03 | Giá/lợi nhuận | Một phần; đối chiếu giá vốn NCC thật chưa xong |
++| C04 | Giao diện đặt đơn | Một phần; checkout production đang tắt |
++| C05 | Thanh toán ví VNHOST | Một phần; P31 thêm kiểm tra định danh sổ ví QA; P32 siết duyệt UNKNOWN; P33 chặn hoàn tất/đọc lại nếu thiếu, trùng hoặc sai bút toán CAPTURE/RELEASE/REFUND; MongoDB staging và checkout thật chưa nghiệm thu |
++| C06 | Đối soát và hoàn tiền | Một phần; P31 siết kiểm toán tiền; P32 chặn duyệt UNKNOWN nếu sai send-intent/worker; P33 xác minh chứng cứ ví/worker trước xử lý và khi đọc lại kết quả; status NCC/hoàn tiền thực chưa nghiệm thu; P29 có audit QA hậu mãi |
++| C07 | Cancel và Refill | Một phần; P28 QA intent, P29 audit chỉ đọc; chưa gọi NCC thật |
++| C08 | Quản lý đơn SMM | Một phần; workflow admin hoàn chỉnh chưa nghiệm thu |
++| C09 | API SMMv2 đại lý | Một phần; chỉ đọc, chưa có add/cancel/refill thật |
++| C10 | Báo cáo doanh thu/lợi nhuận | Một phần; giá vốn chưa quyết toán NCC |
++| A01 | Lên lịch | Một phần; mới xem trước, chưa có worker thật |
++| A02 | Dripfeed | Một phần; chưa có batch settlement |
++| A03 | Bulk nhiều link | Một phần; chỉ xem trước |
++| A04 | AI bình luận | Một phần; bản nháp, chưa test provider thật |
++| A05 | Giá theo hạng khách | Một phần; checkout snapshot chưa nghiệm thu |
++| A06 | AI chat | Một phần; chưa test AI thật |
++| A07 | Thông báo Email/Telegram | Một phần; outbox chưa nối live |
++| A08 | Coupon/Affiliate | Một phần; chưa consume và quyết toán live |
++| A09 | Ticket nâng cao | Một phần; chưa nghiệm thu tích hợp Ticket/AI |
++| A10 | Import dữ liệu cũ | Một phần; staging chưa chạy |
++| A11 | Child Panel | Một phần; chưa cấp DNS/SSL/checkout tenant |
++| A12 | Admin API | Một phần; chỉ ghi yêu cầu rà soát QA |
++| X02 | Đa tiền tệ | Một phần; chủ yếu hiển thị trong SMM |
++| X03 | Đa ngôn ngữ | Một phần; chỉ màn hình SMM chọn lọc |
++| X04 | RBAC Admin | Một phần; chưa triển khai/kiểm chứng rộng toàn VNHOST |
++| X05 | Bảo mật phiên | Một phần; chưa ngắt mọi WebSocket đang mở |
++| X06 | Menu/theme động | Một phần; chỉ vùng SMM |
++| X07 | Log/UTM | Một phần; TTL UTM, chưa dọn toàn hệ thống |
++| X08 | Admin hỗ trợ khách | Một phần; chỉ xem khi đồng ý, chưa nghiệm thu DB/RBAC |
++
++**P31:** Bộ kiểm toán QA tài chính (C05/C06) đối chiếu thêm orderId, userId, businessKey của từng bút toán, quyền sở hữu send-intent và hai admin, kiểm tra unique index (chỉ đọc), không đổi số nghiệm thu. C02 P30 vẫn chưa chạy staging rollback. P30 vẫn không mở gửi NCC thật hay giao dịch ví production.
++
++
++**P32:** Bổ sung kiểm soát NGAY TRONG transaction duyệt UNKNOWN QA: xác thực chủ đơn/chủ ví/NCC, trạng thái worker kết thúc, dấu claim, thời điểm ghi kết quả và chưa có bút toán terminal. Lệnh duyệt lặp phải đối chiếu bút toán CAPTURE/RELEASE đã có, đúng người, đúng khoá và chỉ có một bút toán. Không mở NCC/checkout production. **Nghiệm thu vẫn 0/29.**
++
++
++**P33:** Thêm fence trong transaction QA tại `qaSimulateSmmDispatchResult` cho cả xử lý lần đầu và kết quả idempotent: định danh đơn/chủ ví/NCC; một khoản RESERVE; không có CAPTURE/RELEASE/REFUND trước khi xử lý; bằng chứng CAPTURE/RELEASE hợp lệ khi lặp; hoàn tiền PARTIAL/CANCELED hợp lệ; dấu worker và thời điểm. Bổ sung smoke staging mới (chưa chạy MongoDB thật). Không có NCC HTTP, không bật thanh toán production. **Nghiệm thu 0/29.**
++
++
++**P34:** Đã bổ sung fence tài chính cho bước cách ly worker QA `CLAIMED` bị treo; xác thực một RESERVE, không có CAPTURE/RELEASE/REFUND, đúng orderId/userId/providerId, dấu claim và thời điểm trong một transaction. Có công cụ staging chỉ đọc báo cáo worker treo và lệnh cách ly thủ công từng đơn, mặc định khóa. Chưa chạy MongoDB staging thật, NCC thật hoặc build toàn dự án. **Vẫn 0/29 nghiệm thu đầy đủ.**
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -31,7 +31,8 @@
+     "smm:smoke:aftercare:staging": "tsx scripts/smm-p28-aftercare-smoke.ts",
+     "smm:audit:aftercare:staging": "tsx scripts/smm-p29-aftercare-audit.ts",
+     "smm:smoke:catalog:staging": "tsx scripts/smm-p30-catalog-atomic-smoke.ts",
+-    "smm:smoke:dispatch-evidence:staging": "tsx scripts/smm-p33-dispatch-evidence-smoke.ts"
++    "smm:smoke:dispatch-evidence:staging": "tsx scripts/smm-p33-dispatch-evidence-smoke.ts",
++    "smm:worker:recovery:staging": "tsx scripts/smm-p34-stale-worker-recovery.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+diff --git a/scripts/smm-p34-stale-worker-recovery.ts b/scripts/smm-p34-stale-worker-recovery.ts
+new file mode 100644
+--- /dev/null
++++ b/scripts/smm-p34-stale-worker-recovery.ts
+@@ -0,0 +1,149 @@
++/**
++ * P34 staging-only recovery console. --inspect is a read-only snapshot report;
++ * --quarantine ORDER_ID is an EXPLICIT, one-order transaction after separate ack.
++ * No scheduler, automatic retry, provider HTTP or production checkout.
++ *
++ * READ-ONLY: SMM_DB_PREFLIGHT_ACK=STAGING_READ_ONLY npm run smm:worker:recovery:staging -- --inspect
++ * WRITE: SMM_P34_MANUAL_QUARANTINE_ACK=STAGING_P34_ONE_ORDER_OK \
++ *        npm run smm:worker:recovery:staging -- --quarantine ORDER_ID
++ * Both require isolated QA database, NODE_ENV=development, SMM_MODE=mock,
++ * SMM_CHECKOUT_ENABLED=false, SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT,
++ * SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT and matching staging DB name.
++ * The WRITE mode ALSO requires the P27 one-shot worker acknowledgment.
++ */
++import mongoose, { Types } from "mongoose"
++import { connectDB } from "../src/lib/db"
++import { smmFinanceQaAllowed } from "../src/lib/smm/staging-finance"
++import { smmQaWorkerRecoveryAssessment } from "../src/lib/smm/worker-recovery-evidence"
++import { qaQuarantineStaleSmmWorkerClaim } from "../src/services/smm/dispatch-worker-qa.service"
++
++const oid = (raw: string) => /^[a-f\d]{24}$/i.test(raw)
++
++async function assertDatabase() {
++  if (process.env.NODE_ENV !== "development" || process.env.SMM_MODE !== "mock" ||
++      process.env.SMM_CHECKOUT_ENABLED !== "false" ||
++      process.env.SMM_FINANCE_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      process.env.SMM_DISPATCH_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      !process.env.MONGODB_URI) throw new Error("P34 chỉ chấp nhận staging QA tách biệt")
++  mongoose.set("autoIndex", false)
++  mongoose.set("autoCreate", false)
++  await connectDB()
++  const db = mongoose.connection.db
++  if (!db || !smmFinanceQaAllowed({
++    nodeEnv: process.env.NODE_ENV, smmMode: process.env.SMM_MODE,
++    financeFlag: process.env.SMM_FINANCE_QA_ENABLED,
++    checkoutFlag: process.env.SMM_CHECKOUT_ENABLED,
++    stagingDbName: process.env.SMM_FINANCE_STAGING_DB_NAME,
++    connectedDbName: db.databaseName,
++  })) throw new Error("P34 đang kết nối sai MongoDB staging")
++  const topology = await db.admin().command({ hello: 1 })
++  if (!topology.setName) throw new Error("P34 yêu cầu MongoDB replica set")
++  return db
++}
++
++async function inspect() {
++  if (process.env.SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY") {
++    throw new Error("P34 inspect yêu cầu SMM_DB_PREFLIGHT_ACK=STAGING_READ_ONLY")
++  }
++  const rawLimit = process.env.SMM_P34_WORKER_AUDIT_LIMIT ?? "25"
++  if (!/^[1-9]\d?$/.test(rawLimit) || Number(rawLimit) > 50) {
++    throw new Error("SMM_P34_WORKER_AUDIT_LIMIT phải trong khoảng 1..50")
++  }
++  const limit = Number(rawLimit)
++  const cursor = process.env.SMM_P34_WORKER_AFTER_ID ?? ""
++  if (cursor && !oid(cursor)) throw new Error("SMM_P34_WORKER_AFTER_ID không hợp lệ")
++  const db = await assertDatabase()
++  // Never create/repair indexes from a read-only audit. Refuse unguarded state.
++  for (const { collection, keys } of [
++    { collection: "smm_dispatch_attempts", keys: ["orderId"] },
++    { collection: "smm_wallet_operations", keys: ["businessKey"] },
++  ]) {
++    const indexes = await db.collection(collection).listIndexes().toArray()
++    const found = indexes.some(idx => idx.unique === true &&
++      Object.keys(idx.key).length === keys.length &&
++      keys.every((key, position) => Object.keys(idx.key)[position] === key && idx.key[key] === 1))
++    if (!found) throw new Error(`Thiếu unique index QA ${collection}`)
++  }
++  const session = await mongoose.startSession()
++  try {
++    const report = await session.withTransaction(async () => {
++      const filter = {
++        workerState: "CLAIMED", // inspect even inconsistent phase; do not hide corrupt claims
++        ...(cursor ? { _id: { $gt: new Types.ObjectId(cursor) } } : {}),
++      }
++      const claims = await db.collection("smm_dispatch_attempts")
++        .find(filter, { session }).sort({ _id: 1 }).limit(limit + 1).toArray()
++      const tally: Record<string, number> = {}
++      const examples: Record<string, string[]> = {}
++      const now = new Date()
++      for (const attempt of claims.slice(0, limit)) {
++        const order = await db.collection("smm_orders")
++          .findOne({ _id: attempt.orderId, qaSandbox: true }, { session })
++        let code = "MISSING_QA_ORDER"
++        if (order) {
++          const operations = await db.collection("smm_wallet_operations")
++            .find({ orderId: order._id }, { session }).limit(9).toArray()
++          const reserveRows = operations.filter(r => r.kind === "RESERVE")
++          const settlementRows = operations.filter(r => r.kind !== "RESERVE")
++          const key = String(order._id)
++          const wallet = await db.collection("users").findOne({ _id: order.userId }, {
++            projection: { money: 1, reservedMoney: 1, [`balanceReservations.${key}`]: 1 }, session,
++          })
++          const reservation = (wallet?.balanceReservations as Record<string, {amount: number;status: string}> | undefined)?.[key]
++          const walletReservationMatches = Boolean(wallet && reservation &&
++            Number.isSafeInteger(wallet.money) && Number.isSafeInteger(wallet.reservedMoney) &&
++            wallet.money >= wallet.reservedMoney && wallet.reservedMoney >= order.reservedVnd &&
++            reservation.status === "reserved" && reservation.amount === order.reservedVnd)
++          code = smmQaWorkerRecoveryAssessment({
++            now, orderId: key, userId: String(order.userId), providerId: String(order.providerId),
++            attemptOrderId: String(attempt.orderId), attemptUserId: String(attempt.userId),
++            attemptProviderId: String(attempt.providerId), attemptToken: attempt.attemptToken,
++            attemptPhase: attempt.phase, workerState: attempt.workerState,
++            workerClaimToken: attempt.workerClaimToken, workerClaimedAt: attempt.workerClaimedAt,
++            workerFinalizedAt: attempt.workerFinalizedAt, resultRecordedAt: attempt.resultRecordedAt,
++            supplierRequestSent: attempt.supplierRequestSent, qaSandbox: order.qaSandbox,
++            orderStatus: order.status, hasUpstreamId: Boolean(order.upstreamOrderId),
++            pollPausedForReview: Boolean(order.pollPausedForReview),
++            nextProviderPollAt: order.nextProviderPollAt, reservedVnd: order.reservedVnd,
++            chargedVnd: order.chargedVnd, refundedVnd: order.refundedVnd,
++            walletReservationMatches,
++            reserveRows: reserveRows.map(r => ({ orderId: String(r.orderId), userId: String(r.userId),
++              businessKey: r.businessKey, kind: r.kind, status: r.status, amountVnd: r.amountVnd })),
++            settlementRows: settlementRows.map(r => ({ orderId: String(r.orderId), userId: String(r.userId),
++              businessKey: r.businessKey, kind: r.kind, status: r.status, amountVnd: r.amountVnd })),
++          })
++        }
++        tally[code] = (tally[code] ?? 0) + 1
++        if ((examples[code]?.length ?? 0) < 10) (examples[code] ??= []).push(String(attempt.orderId))
++      }
++      return {
++        inspected: Math.min(limit, claims.length), byCode: tally, sampleOrderIdsByCode: examples,
++        nextCursor: claims.length > limit ? String(claims[limit - 1]?._id) : null,
++        readOnly: true, quarantined: 0, retried: 0, providerCalls: 0,
++      }
++    }, { readConcern: { level: "snapshot" }, readPreference: "primary" })
++    if (!report) throw new Error("Không lấy được snapshot")
++    console.log(JSON.stringify(report, null, 2))
++    if ((report.byCode.EVIDENCE_MISMATCH ?? 0) || (report.byCode.MISSING_QA_ORDER ?? 0) ||
++        (report.byCode.INVALID_CLAIM_TIME ?? 0)) process.exitCode = 2
++  } finally { await session.endSession() }
++}
++
++async function main() {
++  const mode = process.argv[2]
++  if (mode === "--inspect" && process.argv.length === 3) return inspect()
++  if (mode === "--quarantine" && process.argv.length === 4 && oid(process.argv[3] ?? "") &&
++      process.env.SMM_P34_MANUAL_QUARANTINE_ACK === "STAGING_P34_ONE_ORDER_OK" &&
++      process.env.SMM_DISPATCH_WORKER_QA_ENABLED === "STAGING_ONLY_I_ACCEPT" &&
++      process.env.SMM_P27_WORKER_ACK === "STAGING_P27_WRITES_ARE_OK") {
++    await assertDatabase()
++    const result = await qaQuarantineStaleSmmWorkerClaim(process.argv[3])
++    console.log(JSON.stringify({ ...result, mode: "ONE_ORDER_MANUAL_QUARANTINE", supplierCalls: 0 }))
++    return
++  }
++  throw new Error("P34: dùng --inspect với READ_ONLY ack, hoặc --quarantine ORDER_ID với manual ack riêng")
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : "P34 recovery failed")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+diff --git a/src/lib/smm/worker-recovery-evidence.ts b/src/lib/smm/worker-recovery-evidence.ts
+new file mode 100644
+--- /dev/null
++++ b/src/lib/smm/worker-recovery-evidence.ts
+@@ -0,0 +1,39 @@
++/**
++ * P34: Read-only policy for quarantining a stale, ONE-SHOT synthetic worker claim.
++ * No wallet, MongoDB or supplier access. UNKNOWN requires two-admin review.
++ * A claim is never put back in PENDING, even if the worker crashed before I/O.
++ */
++import { smmQaWorkerMayRecover, SMM_QA_WORKER_STALE_MS } from "./dispatch-worker-qa"
++import {
++  smmQaDispatchSettlementEvidenceIntact,
++  type SmmQaDispatchEvidence,
++} from "./dispatch-settlement-fence"
++
++export type SmmQaWorkerRecoveryInput = Omit<
++  SmmQaDispatchEvidence, "outcome" | "providedWorkerClaimToken"
++> & { now: Date }
++export type SmmQaRecoveryCode =
++  | "NOT_ACTIVE_CLAIM"
++  | "INVALID_CLAIM_TIME"
++  | "NOT_STALE"
++  | "EVIDENCE_MISMATCH"
++  | "READY_TO_QUARANTINE"
++
++/** Returns no authority to send/settle/retry an order; only eligibility to isolate it. */
++export function smmQaWorkerRecoveryAssessment(input: SmmQaWorkerRecoveryInput): SmmQaRecoveryCode {
++  if (input.workerState !== "CLAIMED") return "NOT_ACTIVE_CLAIM"
++  const claimedAt = input.workerClaimedAt
++  if (!(claimedAt instanceof Date) || !Number.isFinite(claimedAt.getTime()) ||
++      !(input.now instanceof Date) || !Number.isFinite(input.now.getTime()) ||
++      claimedAt.getTime() > input.now.getTime()) return "INVALID_CLAIM_TIME"
++  if (input.now.getTime() - claimedAt.getTime() < SMM_QA_WORKER_STALE_MS) return "NOT_STALE"
++  if (!smmQaWorkerMayRecover({
++    workerState: "CLAIMED", attemptPhase: input.attemptPhase,
++    orderStatus: input.orderStatus, claimedAt, now: input.now,
++  })) return "EVIDENCE_MISMATCH"
++  return smmQaDispatchSettlementEvidenceIntact({
++    ...input,
++    outcome: "UNKNOWN",
++    providedWorkerClaimToken: input.workerClaimToken ?? undefined,
++  }) ? "READY_TO_QUARANTINE" : "EVIDENCE_MISMATCH"
++}
+diff --git a/src/services/smm/dispatch-worker-qa.service.ts b/src/services/smm/dispatch-worker-qa.service.ts
+--- a/src/services/smm/dispatch-worker-qa.service.ts
++++ b/src/services/smm/dispatch-worker-qa.service.ts
+@@ -13,6 +13,7 @@
+ import { qaApplySyntheticSmmAddReply } from "./mock-add-qa.service"
+ import { smmQaWorkerAllowed, smmQaWorkerMayClaim, smmQaWorkerMayRecover, SMM_QA_WORKER_STALE_MS } from "@/lib/smm/dispatch-worker-qa"
+ import type { SmmMockAddScenario } from "@/lib/smm/upstream-add-protocol"
++import { smmQaWorkerRecoveryAssessment } from "@/lib/smm/worker-recovery-evidence"
+ 
+ function oid(value: string): Types.ObjectId {
+   if (!/^[a-f\d]{24}$/i.test(value)) throw new Error("ID MongoDB không hợp lệ")
+@@ -118,22 +119,54 @@
+           order.refundedVnd !== 0 || order.reservedVnd <= 0 || !Number.isSafeInteger(order.reservedVnd)) {
+         throw new Error("Đơn không nhất quán; cần điều tra thủ công")
+       }
+-      const reserve = await SmmWalletOperation.exists({
+-        orderId, userId: order.userId, businessKey: `smm:${orderId}:RESERVE`,
+-        kind: "RESERVE", status: "APPLIED", amountVnd: order.reservedVnd,
+-      }).session(session)
++      // P34: verify ALL immutable send-intent, ledger and wallet evidence in the
++      // SAME snapshot transaction as quarantine. Mere existence of one RESERVE
++      // is insufficient: foreign/duplicate/terminal rows must stop the action.
++      // Read ALL kinds, not only known terminal types. A stray/unknown journal
++      // row must never be hidden from the recovery evidence fence.
++      const operations = await SmmWalletOperation.find({ orderId })
++        .session(session).limit(9).lean()
++      const reserveRows = operations.filter(r => r.kind === "RESERVE")
++      const settlementRows = operations.filter(r => r.kind !== "RESERVE")
+       const path = `balanceReservations.${orderId}`
+       const wallet = await User.exists({ _id: order.userId,
+         [`${path}.status`]: "reserved", [`${path}.amount`]: order.reservedVnd,
++        reservedMoney: { $gte: order.reservedVnd },
+       }).session(session)
+-      if (!reserve || !wallet) throw new Error("Tiền giữ không khớp; không thể cách ly tự động")
++      const now = new Date()
++      const assessment = smmQaWorkerRecoveryAssessment({
++        now, orderId: String(orderId), userId: String(order.userId),
++        providerId: String(order.providerId), attemptOrderId: String(attempt.orderId),
++        attemptUserId: String(attempt.userId), attemptProviderId: String(attempt.providerId),
++        attemptToken: attempt.attemptToken, attemptPhase: attempt.phase,
++        workerState: attempt.workerState, workerClaimToken: attempt.workerClaimToken,
++        workerClaimedAt: attempt.workerClaimedAt, workerFinalizedAt: attempt.workerFinalizedAt,
++        resultRecordedAt: attempt.resultRecordedAt, supplierRequestSent: attempt.supplierRequestSent,
++        orderStatus: order.status, qaSandbox: order.qaSandbox,
++        hasUpstreamId: Boolean(order.upstreamOrderId),
++        pollPausedForReview: Boolean(order.pollPausedForReview),
++        nextProviderPollAt: order.nextProviderPollAt,
++        reservedVnd: order.reservedVnd, chargedVnd: order.chargedVnd,
++        refundedVnd: order.refundedVnd, walletReservationMatches: Boolean(wallet),
++        reserveRows: reserveRows.map(r => ({ orderId: String(r.orderId),
++          userId: String(r.userId), businessKey: r.businessKey,
++          kind: r.kind, status: r.status, amountVnd: r.amountVnd })),
++        settlementRows: settlementRows.map(r => ({ orderId: String(r.orderId),
++          userId: String(r.userId), businessKey: r.businessKey,
++          kind: r.kind, status: r.status, amountVnd: r.amountVnd })),
++      })
++      if (assessment !== "READY_TO_QUARANTINE") {
++        throw new Error(`P34: chứng cứ worker/tiền không cho phép cách ly (${assessment})`)
++      }
+       const claimToken = attempt.workerClaimToken
+       if (!claimToken) throw new Error("Thiếu dấu claim; cần điều tra thủ công")
+       // Optimistic match against an active worker finalization, within the same transaction.
+       const changed = await SmmDispatchAttempt.updateOne({
+-        _id: attempt._id, phase: "PREPARED", workerState: "CLAIMED", workerClaimToken: claimToken,
++        _id: attempt._id, orderId, phase: "PREPARED", workerState: "CLAIMED",
++        workerClaimToken: claimToken, workerClaimedAt: attempt.workerClaimedAt,
++        supplierRequestSent: false, resultRecordedAt: null, workerFinalizedAt: null,
+       }, { $set: { phase: "UNKNOWN", workerState: "REVIEW_REQUIRED",
+-        resultRecordedAt: new Date(), workerFinalizedAt: new Date() } }, { session })
++        resultRecordedAt: now, workerFinalizedAt: now } }, { session })
+       if (changed.modifiedCount !== 1) throw new Error("Worker đã thay đổi; không xử lý trùng")
+       order.status = "UNKNOWN_UPSTREAM"
+       order.pollPausedForReview = true
+diff --git a/tests/smm-p27-worker.test.mjs b/tests/smm-p27-worker.test.mjs
+--- a/tests/smm-p27-worker.test.mjs
++++ b/tests/smm-p27-worker.test.mjs
+@@ -72,7 +72,7 @@
+ test("P27: quarantine is transactionally UNKNOWN, holds money, and needs manual review",()=>{
+   const src=read("src/services/smm/dispatch-worker-qa.service.ts")
+   assert.match(src,/session\.withTransaction/)
+-  assert.match(src,/workerState: "CLAIMED", workerClaimToken: claimToken/)
++  assert.match(src,/workerState: "CLAIMED",\s*workerClaimToken: claimToken/)
+   assert.match(src,/phase: "UNKNOWN", workerState: "REVIEW_REQUIRED"/)
+   assert.match(src,/order\.status = "UNKNOWN_UPSTREAM"/)
+   assert.match(src,/requiresTwoAdminReview: true/)
+diff --git a/tests/smm-p34-worker-recovery.test.mjs b/tests/smm-p34-worker-recovery.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/smm-p34-worker-recovery.test.mjs
+@@ -0,0 +1,126 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { smmQaWorkerRecoveryAssessment } from '../src/lib/smm/worker-recovery-evidence.ts'
++import { SMM_QA_WORKER_STALE_MS } from '../src/lib/smm/dispatch-worker-qa.ts'
++
++const orderId='a'.repeat(24), userId='b'.repeat(24), providerId='c'.repeat(24)
++const token='b2c103e4-5bb7-4d2b-8098-9abbbfa42224'
++const claimToken='c10c7d3f-3284-4115-a80b-917e854dc021'
++const now=new Date('2026-11-22T10:00:00Z')
++const row=(kind='RESERVE',amountVnd=3200)=>({
++  orderId,userId,kind,status:'APPLIED',amountVnd,
++  businessKey:`smm:${orderId}:${kind==='REFUND'?'REFUND:terminal':kind}`,
++})
++const base={
++  now,orderId,userId,providerId,attemptOrderId:orderId,attemptUserId:userId,
++  attemptProviderId:providerId,attemptToken:token,attemptPhase:'PREPARED',
++  workerState:'CLAIMED',workerClaimToken:claimToken,
++  workerClaimedAt:new Date(now.getTime()-SMM_QA_WORKER_STALE_MS-1),
++  workerFinalizedAt:null,resultRecordedAt:null,supplierRequestSent:false,
++  orderStatus:'SUBMITTING',reservedVnd:3200,chargedVnd:0,refundedVnd:0,
++  qaSandbox:true,hasUpstreamId:false,pollPausedForReview:true,nextProviderPollAt:null,
++  walletReservationMatches:true,reserveRows:[row()],settlementRows:[],
++}
++const assess=(change={})=>smmQaWorkerRecoveryAssessment({...base,...change})
++const read=path=>readFileSync(new URL(`../${path}`,import.meta.url),'utf8')
++
++test('P34 accepts only stale verified synthetic claim for QUARANTINE, never retry',()=>{
++  assert.equal(assess(),'READY_TO_QUARANTINE')
++  assert.equal(assess({workerClaimedAt:new Date(now.getTime()-SMM_QA_WORKER_STALE_MS)}),'READY_TO_QUARANTINE')
++})
++test('P34 refuses fresh claims, even if all financial data is intact',()=>{
++  assert.equal(assess({workerClaimedAt:new Date(now.getTime()-SMM_QA_WORKER_STALE_MS+1)}),'NOT_STALE')
++  assert.equal(assess({workerClaimedAt:now}),'NOT_STALE')
++})
++test('P34 invalid/future timestamps are never treated as stale',()=>{
++  for(const workerClaimedAt of [null,undefined,new Date('x'),new Date(now.getTime()+1)]){
++    assert.equal(assess({workerClaimedAt}),'INVALID_CLAIM_TIME')
++  }
++  assert.equal(assess({now:new Date('invalid')}),'INVALID_CLAIM_TIME')
++})
++test('P34 no worker requeue, quarantine, or second review of completed claims',()=>{
++  for(const workerState of ['PENDING','DONE','REVIEW_REQUIRED']){
++    assert.equal(assess({workerState}),'NOT_ACTIVE_CLAIM')
++  }
++  assert.equal(assess({attemptPhase:'UNKNOWN'}),'EVIDENCE_MISMATCH')
++  assert.equal(assess({orderStatus:'UNKNOWN_UPSTREAM'}),'EVIDENCE_MISMATCH')
++})
++test('P34 rejects claimed worker without immutable valid UUID intent and claim',()=>{
++  for(const change of [{attemptToken:'bad'},{workerClaimToken:'bad'},
++    {workerClaimToken:null},{workerClaimToken:undefined},
++    {workerFinalizedAt:now},{resultRecordedAt:now}]){
++    assert.equal(assess(change),'EVIDENCE_MISMATCH')
++  }
++})
++test('P34 rejects foreign user/order/provider in supplier intent',()=>{
++  for(const change of [{attemptOrderId:providerId},{attemptUserId:orderId},
++    {attemptProviderId:userId},{orderId:'bad'}, {qaSandbox:false},
++    {hasUpstreamId:true},{supplierRequestSent:true}]){
++    assert.equal(assess(change),'EVIDENCE_MISMATCH')
++  }
++})
++test('P34 refuses missing, duplicate or cross-owner RESERVE operation',()=>{
++  for(const change of [{reserveRows:[]},{reserveRows:[row(),row()]},
++    {reserveRows:[{...row(),userId:providerId}]},
++    {reserveRows:[{...row(),orderId:providerId}]},
++    {reserveRows:[{...row(),businessKey:'foreign'}]},
++    {reserveRows:[{...row(),amountVnd:1}]},
++    {reserveRows:[{...row(),status:'FAILED'}]}]){
++    assert.equal(assess(change),'EVIDENCE_MISMATCH')
++  }
++})
++test('P34 refuses ANY terminal money operation before quarantine',()=>{
++  for(const kind of ['CAPTURE','RELEASE','REFUND']){
++    assert.equal(assess({settlementRows:[row(kind)]}),'EVIDENCE_MISMATCH')
++  }
++  assert.equal(assess({chargedVnd:3200}),'EVIDENCE_MISMATCH')
++  assert.equal(assess({refundedVnd:100}),'EVIDENCE_MISMATCH')
++})
++test('P34 refuses false held wallet, unauthorized status polling and invalid reserved amount',()=>{
++  for(const change of [{walletReservationMatches:false},
++    {reservedVnd:-1},{reservedVnd:100},{orderStatus:'PROCESSING'},
++    {pollPausedForReview:false},{nextProviderPollAt:new Date()}]){
++    assert.equal(assess(change),'EVIDENCE_MISMATCH')
++  }
++})
++test('P34 worker quarantine revalidates finance evidence within transaction before CAS',()=>{
++  const source=read('src/services/smm/dispatch-worker-qa.service.ts')
++  const recovery=source.slice(source.indexOf('export async function qaQuarantineStaleSmmWorkerClaim'))
++  assert.match(recovery,/session\.withTransaction/)
++  assert.match(recovery,/SmmWalletOperation\.find\(\{ orderId \}\)/)
++  assert.match(recovery,/operations\.filter\(r => r\.kind !== "RESERVE"\)/)
++  assert.match(recovery,/User\.exists/)
++  assert.match(recovery,/reservedMoney: \{ \$gte: order\.reservedVnd \}/)
++  assert.match(recovery,/smmQaWorkerRecoveryAssessment\(\{/)
++  assert.match(recovery,/if \(assessment !== "READY_TO_QUARANTINE"\)/)
++  assert.ok(recovery.indexOf('smmQaWorkerRecoveryAssessment({') < recovery.indexOf('SmmDispatchAttempt.updateOne({'))
++  assert.match(recovery,/workerClaimToken: claimToken, workerClaimedAt: attempt\.workerClaimedAt/)
++  assert.match(recovery,/resultRecordedAt: null, workerFinalizedAt: null/)
++  assert.match(recovery,/workerState: "REVIEW_REQUIRED"/)
++  assert.match(recovery,/order\.status = "UNKNOWN_UPSTREAM"/)
++  assert.doesNotMatch(recovery,/SmmWalletOperation\.create|LogBalance\.create|\$inc: \{ money/)
++})
++test('P34 inspector is bounded and strictly read only; mutation needs one-order ack',()=>{
++  const source=read('scripts/smm-p34-stale-worker-recovery.ts')
++  const pkg=JSON.parse(read('package.json'))
++  assert.equal(pkg.scripts['smm:worker:recovery:staging'],'tsx scripts/smm-p34-stale-worker-recovery.ts')
++  assert.match(source,/SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY"/)
++  assert.match(source,/SMM_P34_MANUAL_QUARANTINE_ACK === "STAGING_P34_ONE_ORDER_OK"/)
++  assert.match(source,/process\.argv\.length === 4 && oid\(process\.argv\[3\]/)
++  assert.match(source,/\.limit\(limit \+ 1\)/)
++  assert.match(source,/readPreference: "primary"/)
++  assert.match(source,/autoIndex", false/)
++  assert.match(source,/autoCreate", false/)
++  assert.match(source,/readOnly: true, quarantined: 0, retried: 0, providerCalls: 0/)
++  assert.doesNotMatch(source,/(?:^|\n)\s*(?:import|const|await|return)\s+[^\n]*(?:callSmmProvider|provider-client|https\.request|http\.request|fetch\(|axios\.)/m)
++  assert.match(read('.env.example'),/SMM_P34_MANUAL_QUARANTINE_ACK=false/)
++  assert.match(read('.env.example'),/SMM_CHECKOUT_ENABLED=false/)
++})
++test('P34 never exposes recovery through SMM customer/admin/cron HTTP routes',()=>{
++  for(const path of ['src/trpc/routers/smm.router.ts','src/trpc/routers/admin-smm.router.ts',
++    'src/app/api/v2/route.ts','src/services/smm/status-scheduler.service.ts']){
++    assert.doesNotMatch(read(path),/qaQuarantineStaleSmmWorkerClaim|smmQaWorkerRecoveryAssessment|smm-p34-stale-worker-recovery/)
++  }
++  assert.match(read('src/services/smm/provider-client.ts'),/action !== "services" && action !== "balance"/)
++})

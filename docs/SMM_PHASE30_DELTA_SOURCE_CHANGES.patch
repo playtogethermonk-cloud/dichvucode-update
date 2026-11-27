@@ -1,0 +1,528 @@
+diff --git a/.env.example b/.env.example
+index 943e42a..3868a99 100644
+--- a/.env.example
++++ b/.env.example
+@@ -114,3 +114,7 @@ SMM_P26_ROLLBACK_PROBE_ACK=
+ # P28: synthetic cancel/refill QA ONLY. Never sends NCC, never changes wallet/order.
+ SMM_AFTERCARE_QA_ENABLED=false
+ SMM_P28_AFTERCARE_ACK=false
++
++# P30 C02 synthetic catalog rollback smoke; staging replica set ONLY (off by default).
++SMM_P30_CATALOG_ACK=false
++SMM_P30_CATALOG_SMOKE_ACK=false
+diff --git a/package.json b/package.json
+index ee4118b..a12ee44 100644
+--- a/package.json
++++ b/package.json
+@@ -29,7 +29,8 @@
+     "smm:smoke:race:staging": "tsx scripts/smm-p26-concurrency-rollback-smoke.ts",
+     "smm:smoke:worker:staging": "tsx scripts/smm-p27-worker-smoke.ts",
+     "smm:smoke:aftercare:staging": "tsx scripts/smm-p28-aftercare-smoke.ts",
+-    "smm:audit:aftercare:staging": "tsx scripts/smm-p29-aftercare-audit.ts"
++    "smm:audit:aftercare:staging": "tsx scripts/smm-p29-aftercare-audit.ts",
++    "smm:smoke:catalog:staging": "tsx scripts/smm-p30-catalog-atomic-smoke.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+diff --git a/scripts/smm-p30-catalog-atomic-smoke.ts b/scripts/smm-p30-catalog-atomic-smoke.ts
+new file mode 100644
+index 0000000..187bb44
+--- /dev/null
++++ b/scripts/smm-p30-catalog-atomic-smoke.ts
+@@ -0,0 +1,149 @@
++/**
++ * P30 C02 staging-only integration smoke: catalog commit atomicity and fencing.
++ * Runs against an isolated MongoDB replica set, with synthetic disabled provider.
++ * NEVER calls a supplier, touches customer wallets, or changes real services.
++ * npm run smm:smoke:catalog:staging -- --execute
++ */
++import { randomUUID } from "node:crypto"
++import mongoose from "mongoose"
++import { connectDB } from "../src/lib/db"
++import { smmCatalogQaRollbackProbeAllowed } from "../src/lib/smm/catalog-snapshot"
++import { parseUpstreamServices } from "../src/services/smm/provider-client"
++import { commitSmmCatalogSnapshot } from "../src/services/smm/catalog.service"
++import { SmmProvider } from "../src/models/smm-provider.model"
++import { SmmCategory } from "../src/models/smm-category.model"
++import { SmmService } from "../src/models/smm-service.model"
++
++function assert(value: unknown, message: string): asserts value {
++  if (!value) throw new Error(message)
++}
++
++async function snapshot(providerId: mongoose.Types.ObjectId) {
++  const [services, categories, provider] = await Promise.all([
++    SmmService.find({ providerId }).select("externalId name visible available ratePerThousand")
++      .sort({ externalId: 1 }).lean(),
++    SmmCategory.find({ providerId }).select("externalName title active")
++      .sort({ externalName: 1 }).lean(),
++    SmmProvider.findById(providerId).select("lastSyncedAt").lean(),
++  ])
++  return JSON.stringify({
++    services: services.map(s => ({ id: s.externalId, name: s.name,
++      visible: s.visible, available: s.available, rate: s.ratePerThousand })),
++    categories: categories.map(c => ({ name: c.externalName, title: c.title, active: c.active })),
++    syncedAt: provider?.lastSyncedAt?.toISOString() ?? null,
++  })
++}
++
++async function mustFail(action: () => Promise<unknown>, label: string, expected: RegExp) {
++  let failed = false
++  try { await action() } catch (e) {
++    failed = true
++    assert(expected.test(e instanceof Error ? e.message : ""), `Unexpected failure in ${label}`)
++  }
++  assert(failed, `${label}: expected rollback or guard rejection`)
++}
++
++async function main() {
++  if (process.argv.length !== 3 || process.argv[2] !== "--execute" ||
++      !process.env.MONGODB_URI ||
++      process.env.SMM_P30_CATALOG_SMOKE_ACK !== "STAGING_P30_FIXTURE_WRITES_ARE_OK" ||
++      !smmCatalogQaRollbackProbeAllowed({
++        nodeEnv: process.env.NODE_ENV, smmMode: process.env.SMM_MODE,
++        checkoutFlag: process.env.SMM_CHECKOUT_ENABLED,
++        qaAck: process.env.SMM_P30_CATALOG_ACK,
++        stagingDbName: process.env.SMM_FINANCE_STAGING_DB_NAME,
++        connectedDbName: process.env.SMM_FINANCE_STAGING_DB_NAME,
++      })) throw new Error("P30 fixture write locked: verify explicit isolated staging flags")
++
++  // No implicit index or collection creation on connecting to an unknown DB.
++  mongoose.set("autoIndex", false)
++  mongoose.set("autoCreate", false)
++  await connectDB()
++  const db = mongoose.connection.db
++  if (!db || !smmCatalogQaRollbackProbeAllowed({
++    nodeEnv: process.env.NODE_ENV, smmMode: process.env.SMM_MODE,
++    checkoutFlag: process.env.SMM_CHECKOUT_ENABLED,
++    qaAck: process.env.SMM_P30_CATALOG_ACK,
++    stagingDbName: process.env.SMM_FINANCE_STAGING_DB_NAME,
++    connectedDbName: db.databaseName,
++  })) throw new Error("Connected DB is not acknowledged isolated staging")
++  if (!(await db.admin().command({ hello: 1 })).setName) {
++    throw new Error("P30 smoke requires a staging replica set")
++  }
++  // Index creation is ONLY permitted here, AFTER the staging gate is verified.
++  await SmmProvider.createIndexes()
++  await SmmCategory.createIndexes()
++  await SmmService.createIndexes()
++
++  const nonce = randomUUID().replaceAll("-", "")
++  const leaseToken = randomUUID()
++  let providerId: mongoose.Types.ObjectId | null = null
++  try {
++    const provider = await SmmProvider.create({
++      name: `P30 staging fixture ${nonce}`,
++      endpoint: `https://qa-p30-${nonce}.invalid/api/v2`,
++      encryptedApiKey: "P30_STAGING_NO_REAL_SECRET",
++      enabled: false, currency: "USD", fxVndPerCurrency: "25000",
++      markupBps: 1000, syncLeaseToken: leaseToken,
++      syncLeaseUntil: new Date(Date.now() + 15 * 60_000),
++    })
++    providerId = provider._id
++    const category = await SmmCategory.create({ providerId, externalName: "P30 BASE", title: "P30 BASE", active: true })
++    await SmmService.insertMany(Array.from({ length: 10 }, (_, index) => ({
++      providerId, categoryId: category._id, externalId: `p30_${index}`,
++      name: `Old QA ${index}`, min: 10, max: 1000, type: "Default",
++      ratePerThousand: "0.50", visible: true, available: true,
++      canCancel: false, canRefill: false, canDripfeed: false,
++    })))
++
++    const incoming = parseUpstreamServices([
++      ...Array.from({ length: 9 }, (_, index) => ({
++        service: `p30_${index}`, name: `Updated QA ${index}`, category: "P30 BASE",
++        min: 10, max: 1000, type: "Default", rate: "0.75",
++      })),
++      { service: "p30_new", name: "New QA", category: "P30 NEW",
++        min: 10, max: 1000, type: "Default", rate: "1.00" },
++    ])
++    const before = await snapshot(providerId)
++    await mustFail(() => commitSmmCatalogSnapshot({ providerId: providerId!, leaseToken,
++      incoming, qaAbortAfterServicesWrite: true }), "forced rollback", /P30_FORCED_CATALOG_ROLLBACK/)
++    assert(await snapshot(providerId) === before,
++      "Transaction failure persisted a partial category, service or provider write")
++
++    const committed = await commitSmmCatalogSnapshot({ providerId, leaseToken, incoming })
++    assert(committed.processed === 10 && committed.preview.missing === 1 && !committed.preview.blocked,
++      "10% catalog change should be accepted")
++    const rows = await SmmService.find({ providerId }).lean()
++    const old = rows.find(s => s.externalId === "p30_9")
++    const fresh = rows.find(s => s.externalId === "p30_new")
++    assert(rows.length === 11 && old?.available === false && fresh?.visible === false && fresh?.available === true,
++      "Retirement or new-service visibility is incorrect")
++    assert(rows.filter(s => s.externalId.startsWith("p30_") && s.externalId !== "p30_9" &&
++      s.externalId !== "p30_new").every(s => s.available && s.visible && s.ratePerThousand === "0.75"),
++      "Existing approved services were not atomically updated")
++    const after = await snapshot(providerId)
++    await mustFail(() => commitSmmCatalogSnapshot({ providerId: providerId!, leaseToken,
++      incoming: incoming.slice(0, 1) }), "truncated supplier catalog", /Danh mục NCC thiếu/)
++    assert(await snapshot(providerId) === after, "Truncated supplier catalog modified database")
++    await mustFail(() => commitSmmCatalogSnapshot({ providerId: providerId!, leaseToken: randomUUID(),
++      incoming }), "stale lease token", /Lease đồng bộ/)
++    assert(await snapshot(providerId) === after, "Stale worker modified catalog")
++    console.log(JSON.stringify({
++      stagingOnly: true, supplierCalls: 0, walletWrites: 0, tested: [
++        "rollback-after-bulk-write", "transactional-category-upsert", "atomic-retirement",
++        "preserve-existing-visibility", "hide-new-services", "reject-truncated-snapshot", "reject-stale-lease",
++      ], passed: true,
++    }, null, 2))
++  } finally {
++    // Delete only this newly generated fixture, never arbitrary catalog records.
++    if (providerId) {
++      await SmmService.deleteMany({ providerId })
++      await SmmCategory.deleteMany({ providerId })
++      await SmmProvider.deleteOne({ _id: providerId })
++    }
++  }
++}
++main().catch(e => {
++  console.error(e instanceof Error ? e.message : "P30 catalog staging smoke failed")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+diff --git a/src/lib/smm/catalog-snapshot.ts b/src/lib/smm/catalog-snapshot.ts
+index 804173e..e4059ca 100644
+--- a/src/lib/smm/catalog-snapshot.ts
++++ b/src/lib/smm/catalog-snapshot.ts
+@@ -52,3 +52,15 @@ export function planSmmCatalogSnapshot(
+     reason: blocked ? `Danh mục NCC thiếu ${missing}/${existing.size} dịch vụ (${(missingBps / 100).toFixed(2)}%), vượt ngưỡng ${(maxDropBps / 100).toFixed(2)}%. Không thay đổi dữ liệu; kiểm tra nguồn NCC trước.` : null,
+   }
+ }
++
++/** A rollback-injection probe may never run on a live catalog or database. */
++export function smmCatalogQaRollbackProbeAllowed(config: {
++  nodeEnv?: string; smmMode?: string; checkoutFlag?: string; qaAck?: string
++  stagingDbName?: string; connectedDbName?: string
++}): boolean {
++  return config.nodeEnv === "development" && config.smmMode === "mock" &&
++    config.checkoutFlag === "false" && config.qaAck === "STAGING_P30_ROLLBACK_IS_OK" &&
++    typeof config.stagingDbName === "string" &&
++    /(?:^|[_-])(staging|sandbox|test|qa)(?:$|[_-])/i.test(config.stagingDbName) &&
++    config.stagingDbName === config.connectedDbName
++}
+diff --git a/src/services/smm/catalog.service.ts b/src/services/smm/catalog.service.ts
+index 6f46bd5..a390dea 100644
+--- a/src/services/smm/catalog.service.ts
++++ b/src/services/smm/catalog.service.ts
+@@ -1,4 +1,4 @@
+-import { Types } from "mongoose"
++import mongoose, { Types } from "mongoose"
+ import { randomUUID } from "node:crypto"
+ import { TRPCError } from "@trpc/server"
+ import { connectDB } from "@/lib/db"
+@@ -10,7 +10,7 @@ import { SmmService } from "@/models/smm-service.model"
+ import { callSmmProvider, parseUpstreamServices, providerAllowlist } from "./provider-client"
+ import { validateCouponForUser } from "@/services/coupon.service"
+ import { getUserSmmTier, priceMarkupForTier } from "./pricing.service"
+-import { planSmmCatalogSnapshot } from "@/lib/smm/catalog-snapshot"
++import { planSmmCatalogSnapshot, smmCatalogQaRollbackProbeAllowed } from "@/lib/smm/catalog-snapshot"
+ 
+ function idOrFail(id: string) {
+   if (!Types.ObjectId.isValid(id)) throw new TRPCError({ code: "BAD_REQUEST", message: "ID không hợp lệ" })
+@@ -59,65 +59,136 @@ export async function adminPreviewSmmProviderSync(providerId: string) {
+ }
+ 
+ /**
+- * Fail-closed incremental catalog sync. The preview is ALWAYS recalculated on the
+- * server before any writes; an admin's earlier UI preview cannot override the guard.
+- * A unique lease token prevents an expired job from unlocking a newer sync.
+- * Writes are not an all-or-nothing Mongo transaction: if a bulk write fails, do
+- * not retire stale records and preserve an error for manual review.
++ * P30 fail-closed catalog preflight. A missing compound unique index can turn an
++ * upsert race into duplicate services. No indexes are created by live sync.
++ * Existing standalone MongoDB instances fail closed: multi-collection catalog
++ * writes must use an actual replica-set transaction.
++ */
++async function assertSmmCatalogTransactionalIndexes() {
++  const db = mongoose.connection.db
++  if (!db) throw new Error("MongoDB chưa kết nối")
++  const hello = await db.admin().command({ hello: 1 })
++  if (!hello.setName) throw new Error("Đồng bộ nguyên tử yêu cầu MongoDB replica set")
++  const required: Array<[string, string[]]> = [
++    ["smm_categories", ["providerId", "externalName"]],
++    ["smm_services", ["providerId", "externalId"]],
++  ]
++  for (const [collection, fields] of required) {
++    const indexes = await db.collection(collection).listIndexes().toArray()
++    const found = indexes.some(index => index.unique === true &&
++      Object.keys(index.key).length === fields.length &&
++      fields.every((field, i) => Object.keys(index.key)[i] === field && index.key[field] === 1))
++    if (!found) throw new Error(`Thiếu unique index trên ${collection}; đồng bộ bị khóa`)
++  }
++}
++
++/**
++ * All provider/category/service writes use the SAME MongoDB session. Lease
++ * renewal is the first transaction write and fences out a competing sync that
++ * acquired the lease after this worker's supplier request. A bulk failure,
++ * expired lease, or failed validation aborts EVERYTHING, including retirement.
++ * No caller outside a dedicated staging smoke may request the rollback probe.
++ */
++export async function commitSmmCatalogSnapshot(input: {
++  providerId: Types.ObjectId
++  leaseToken: string
++  incoming: ReturnType<typeof parseUpstreamServices>
++  qaAbortAfterServicesWrite?: boolean
++}) {
++  if (input.qaAbortAfterServicesWrite && !smmCatalogQaRollbackProbeAllowed({
++    nodeEnv: process.env.NODE_ENV, smmMode: process.env.SMM_MODE,
++    checkoutFlag: process.env.SMM_CHECKOUT_ENABLED,
++    qaAck: process.env.SMM_P30_CATALOG_ACK,
++    stagingDbName: process.env.SMM_FINANCE_STAGING_DB_NAME,
++    connectedDbName: mongoose.connection.db?.databaseName,
++  })) throw new Error("P30 rollback probe chỉ dành cho database staging")
++  await assertSmmCatalogTransactionalIndexes()
++  const session = await mongoose.startSession()
++  try {
++    const result = await session.withTransaction(async () => {
++      // Write-fence the provider document in this transaction. A newer lease
++      // acquisition cannot commit concurrently with this catalog transaction.
++      const ownsLeaseBeforeWrite = await SmmProvider.updateOne({
++        _id: input.providerId, syncLeaseToken: input.leaseToken,
++        syncLeaseUntil: { $gt: new Date() },
++      }, { $set: { syncLeaseUntil: new Date(Date.now() + 15 * 60_000) } }, { session })
++      if (ownsLeaseBeforeWrite.matchedCount !== 1) throw new Error("Lease đồng bộ NCC đã hết hạn hoặc bị thay thế")
++
++      const current = await SmmService.find({ providerId: input.providerId, available: true })
++        .select("externalId").session(session).lean()
++      const preview = planSmmCatalogSnapshot(current.map(s => s.externalId), input.incoming.map(s => s.externalId))
++      if (preview.blocked) throw new Error(preview.reason ?? "Danh mục thay đổi bất thường")
++
++      const stamp = new Date()
++      const categories = [...new Set(input.incoming.map(s => s.category))]
++      for (const category of categories) {
++        await SmmCategory.updateOne({ providerId: input.providerId, externalName: category },
++          { $setOnInsert: { providerId: input.providerId, externalName: category, title: category, active: true } },
++          { upsert: true, session })
++      }
++      const categoryRows = await SmmCategory.find({ providerId: input.providerId })
++        .select("_id externalName").session(session).lean()
++      const refs = new Map(categoryRows.map(c => [c.externalName, c._id]))
++      const operations = input.incoming.map(s => ({ updateOne: {
++        filter: { providerId: input.providerId, externalId: s.externalId },
++        update: {
++          $set: { categoryId: refs.get(s.category), name: s.name, min: s.min, max: s.max,
++            type: s.type, ratePerThousand: s.rate, canRefill: s.refill, canCancel: s.cancel,
++            canDripfeed: s.dripfeed, available: true, lastSyncedAt: stamp },
++          $setOnInsert: { providerId: input.providerId, externalId: s.externalId, visible: false },
++        }, upsert: true,
++      } }))
++      // MongoDB aborts the whole transaction on ANY failed service write.
++      await SmmService.bulkWrite(operations, { ordered: true, session })
++      if (input.qaAbortAfterServicesWrite) throw new Error("P30_FORCED_CATALOG_ROLLBACK")
++
++      const ownsLeaseBeforeRetirement = await SmmProvider.exists({
++        _id: input.providerId, syncLeaseToken: input.leaseToken,
++        syncLeaseUntil: { $gt: new Date() },
++      }).session(session)
++      if (!ownsLeaseBeforeRetirement) throw new Error("Lease NCC hết hạn trước khi ngừng dịch vụ cũ")
++      // Compare supplier IDs, not timestamps: two syncs may share a millisecond.
++      // The same transaction guarantees retirement cannot be partially committed.
++      await SmmService.updateMany({ providerId: input.providerId, available: true,
++        externalId: { $nin: input.incoming.map(s => s.externalId) } },
++        { $set: { available: false } }, { session })
++      const finished = await SmmProvider.updateOne({
++        _id: input.providerId, syncLeaseToken: input.leaseToken,
++        syncLeaseUntil: { $gt: new Date() },
++      }, { $set: { lastSyncedAt: stamp, lastSyncError: null } }, { session })
++      if (finished.matchedCount !== 1) throw new Error("Lease NCC bị thay thế khi hoàn tất")
++      return { processed: input.incoming.length, categories: categories.length, syncedAt: stamp, preview }
++    }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary" })
++    if (!result) throw new Error("Giao dịch đồng bộ NCC không trả kết quả")
++    return result
++  } finally { await session.endSession() }
++}
++
++/**
++ * P30: network read takes place outside the transaction. The complete catalog
++ * commit (including lease fence, categories, services and retirement) is atomic.
++ * Old workers can neither overwrite newer data nor release another lease.
+  */
+ export async function adminSyncSmmProvider(providerId: string) {
+   await connectDB()
+   const now = new Date()
+   const leaseToken = randomUUID()
+   const leaseUntil = new Date(now.getTime() + 15 * 60_000)
++  // Before even claiming a lease, demand the indexes and topology needed for
++  // a transaction; never fall back to unsafe incremental writes.
++  await assertSmmCatalogTransactionalIndexes()
+   const lease = await SmmProvider.findOneAndUpdate({
+     _id: idOrFail(providerId),
+     $or: [{ syncLeaseUntil: null }, { syncLeaseUntil: { $lte: now } }],
+   }, { $set: { syncLeaseUntil: leaseUntil, syncLeaseToken: leaseToken } }, { new: true }).select("+encryptedApiKey")
+   if (!lease) throw new TRPCError({ code: "CONFLICT", message: "Đang đồng bộ hoặc NCC không tồn tại" })
+   try {
+-    const result = parseUpstreamServices(await callSmmProvider(lease, "services"))
+-    const current = await SmmService.find({ providerId: lease._id, available: true }).select("externalId").lean()
+-    const preview = planSmmCatalogSnapshot(current.map(s => s.externalId), result.map(s => s.externalId))
+-    if (preview.blocked) throw new Error(preview.reason ?? "Danh mục thay đổi bất thường")
+-    // An expired worker must never continue changing a catalog under a newer lease.
+-    const ownsLeaseBeforeWrite = await SmmProvider.exists({
+-      _id: lease._id, syncLeaseToken: leaseToken, syncLeaseUntil: { $gt: new Date() },
+-    })
+-    if (!ownsLeaseBeforeWrite) throw new Error("Lease đồng bộ NCC đã hết hạn")
+-    const stamp = new Date()
+-    const categories = [...new Set(result.map(s => s.category))]
+-    for (const category of categories) {
+-      await SmmCategory.updateOne({ providerId: lease._id, externalName: category },
+-        { $setOnInsert: { providerId: lease._id, externalName: category, title: category, active: true } }, { upsert: true })
+-    }
+-    const categoryRows = await SmmCategory.find({ providerId: lease._id }).select("_id externalName").lean()
+-    const refs = new Map(categoryRows.map(c => [c.externalName, c._id]))
+-    const operations = result.map(s => ({ updateOne: {
+-      filter: { providerId: lease._id, externalId: s.externalId },
+-      update: {
+-        $set: { categoryId: refs.get(s.category), name: s.name, min: s.min, max: s.max,
+-          type: s.type, ratePerThousand: s.rate, canRefill: s.refill, canCancel: s.cancel,
+-          canDripfeed: s.dripfeed, available: true, lastSyncedAt: stamp },
+-        $setOnInsert: { providerId: lease._id, externalId: s.externalId, visible: false },
+-      }, upsert: true,
+-    } }))
+-    await SmmService.bulkWrite(operations, { ordered: false })
+-    const ownsLeaseBeforeRetirement = await SmmProvider.exists({
+-      _id: lease._id, syncLeaseToken: leaseToken, syncLeaseUntil: { $gt: new Date() },
+-    })
+-    if (!ownsLeaseBeforeRetirement) throw new Error("Lease NCC hết hạn trước khi vô hiệu hóa dịch vụ cũ")
+-    // Retire stale entries only after a complete successful write, never on a partial supplier reply.
+-    // The generation stamp keeps manually approved visibility unchanged.
+-    await SmmService.updateMany({ providerId: lease._id, available: true, lastSyncedAt: { $ne: stamp } },
+-      { $set: { available: false } })
+-    await SmmProvider.updateOne({ _id: lease._id, syncLeaseToken: leaseToken },
+-      { $set: { lastSyncedAt: stamp, lastSyncError: null } })
+-    return { processed: result.length, categories: categories.length, syncedAt: stamp, preview }
++    const incoming = parseUpstreamServices(await callSmmProvider(lease, "services"))
++    return await commitSmmCatalogSnapshot({ providerId: lease._id, leaseToken, incoming })
+   } catch (error) {
+-    // Error details never include supplier keys or raw response JSON.
++    // Never include API keys, URLs or upstream response payloads in metadata.
+     const safeReason = error instanceof Error && /Danh mục NCC thiếu/.test(error.message)
+-      ? error.message.slice(0, 300) : "Đồng bộ NCC thất bại; cần kiểm tra nguồn và thử lại"
++      ? error.message.slice(0, 300) : "Đồng bộ NCC thất bại; dữ liệu giữ nguyên, cần kiểm tra nguồn"
+     await SmmProvider.updateOne({ _id: lease._id, syncLeaseToken: leaseToken },
+       { $set: { lastSyncError: safeReason } })
+     throw error
+diff --git a/tests/smm-p22-catalog-snapshot.test.mjs b/tests/smm-p22-catalog-snapshot.test.mjs
+index bd01c02..d4b94bc 100644
+--- a/tests/smm-p22-catalog-snapshot.test.mjs
++++ b/tests/smm-p22-catalog-snapshot.test.mjs
+@@ -43,16 +43,19 @@ test("max service count and guard thresholds are bounded", () => {
+   assert.throws(() => planSmmCatalogSnapshot([], ["ok"], -1), /Giới hạn/)
+   assert.throws(() => planSmmCatalogSnapshot([], ["ok"], 10001), /Giới hạn/)
+ })
+-test("server checks snapshot again immediately before writes and does not retire on bulk failure", () => {
++test("P30 catalog sync rechecks snapshot inside atomic transaction", () => {
+   const source = read("src/services/smm/catalog.service.ts")
++  assert.match(source, /session\.withTransaction\(async \(\) =>/)
+   assert.match(source, /const preview = planSmmCatalogSnapshot\(current\.map/)
+   assert.match(source, /if \(preview\.blocked\) throw/)
+   const bulk = source.indexOf("await SmmService.bulkWrite(operations")
+-  const retire = source.indexOf("await SmmService.updateMany({ providerId: lease._id, available: true")
++  const retire = source.indexOf("await SmmService.updateMany({ providerId: input.providerId, available: true")
+   assert.ok(bulk > 0 && retire > bulk)
+-  assert.match(source, /syncLeaseToken: leaseToken/)
++  assert.match(source, /syncLeaseToken: input\.leaseToken/)
+   assert.match(source, /ownsLeaseBeforeWrite/)
+   assert.match(source, /ownsLeaseBeforeRetirement/)
++  assert.match(source, /ordered: true, session/)
++  assert.match(source, /\$setOnInsert: \{ providerId: input\.providerId, externalId: s\.externalId, visible: false \}/)
+ })
+ test("preview requires SMM admin permission and UI confirmation", () => {
+   const router = read("src/trpc/routers/admin-smm.router.ts")
+diff --git a/tests/smm-p30-catalog-atomic.test.mjs b/tests/smm-p30-catalog-atomic.test.mjs
+new file mode 100644
+index 0000000..1fa02e3
+--- /dev/null
++++ b/tests/smm-p30-catalog-atomic.test.mjs
+@@ -0,0 +1,93 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { smmCatalogQaRollbackProbeAllowed } from "../src/lib/smm/catalog-snapshot.ts"
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++
++const safe = { nodeEnv: "development", smmMode: "mock", checkoutFlag: "false",
++  qaAck: "STAGING_P30_ROLLBACK_IS_OK", stagingDbName: "vnhost_smm_staging", connectedDbName: "vnhost_smm_staging" }
++
++test("P30 rollback injection requires isolated and explicitly acknowledged staging", () => {
++  assert.equal(smmCatalogQaRollbackProbeAllowed(safe), true)
++  for (const changed of [
++    { nodeEnv: "production" }, { smmMode: "live" }, { checkoutFlag: "true" },
++    { qaAck: "false" }, { stagingDbName: "vnhost_production", connectedDbName: "vnhost_production" },
++    { connectedDbName: "vnhost_smm_prod" }, { stagingDbName: "vnhost_smm_staging_clone" },
++  ]) {
++    assert.equal(smmCatalogQaRollbackProbeAllowed({ ...safe, ...changed }), false, JSON.stringify(changed))
++  }
++})
++
++test("P30 never falls back to incremental catalog writes on a standalone database", () => {
++  const source = read("src/services/smm/catalog.service.ts")
++  assert.match(source, /if \(!hello\.setName\) throw/)
++  assert.match(source, /await assertSmmCatalogTransactionalIndexes\(\)/)
++  assert.match(source, /indexes\.some\(index => index\.unique === true/)
++  assert.match(source, /\["smm_categories", \["providerId", "externalName"\]\]/)
++  assert.match(source, /\["smm_services", \["providerId", "externalId"\]\]/)
++  assert.doesNotMatch(source, /Smm(?:Category|Service)\.createIndexes\(/)
++})
++
++test("P30 catalog transaction fences ownership before touching categories or services", () => {
++  const source = read("src/services/smm/catalog.service.ts")
++  const transaction = source.indexOf("session.withTransaction(async")
++  const fence = source.indexOf("const ownsLeaseBeforeWrite", transaction)
++  const categories = source.indexOf("await SmmCategory.updateOne", transaction)
++  const bulk = source.indexOf("await SmmService.bulkWrite", transaction)
++  const retire = source.indexOf("await SmmService.updateMany", transaction)
++  const finish = source.indexOf("const finished = await SmmProvider.updateOne", transaction)
++  assert.ok(transaction >= 0 && transaction < fence && fence < categories && categories < bulk && bulk < retire && retire < finish)
++  assert.match(source, /syncLeaseUntil: \{ \$gt: new Date\(\) \}/)
++  assert.match(source, /finished\.matchedCount !== 1/)
++})
++
++test("P30 writes and retirement all use the same session with majority commit", () => {
++  const source = read("src/services/smm/catalog.service.ts")
++  assert.match(source, /\{ upsert: true, session \}/)
++  assert.match(source, /bulkWrite\(operations, \{ ordered: true, session \}\)/)
++  assert.match(source, /externalId: \{ \$nin: input\.incoming\.map\(s => s\.externalId\) \}/)
++  assert.match(source, /writeConcern: \{ w: "majority" \}/)
++  assert.match(source, /readConcern: \{ level: "snapshot" \}/)
++  assert.match(source, /finally \{ await session\.endSession\(\) \}/)
++})
++
++test("P30 forced rollback is reached only after services are written and before retirement", () => {
++  const source = read("src/services/smm/catalog.service.ts")
++  const bulk = source.indexOf("await SmmService.bulkWrite(operations")
++  const fail = source.indexOf('if (input.qaAbortAfterServicesWrite) throw new Error("P30_FORCED_CATALOG_ROLLBACK")')
++  const retire = source.indexOf("await SmmService.updateMany")
++  assert.ok(bulk >= 0 && bulk < fail && fail < retire)
++  assert.match(source, /input\.qaAbortAfterServicesWrite && !smmCatalogQaRollbackProbeAllowed/)
++  assert.doesNotMatch(source, /adminSyncSmmProvider\([^)]*,[^)]*,/)
++})
++
++test("P30 retirement does not depend on same-millisecond Date timestamps", () => {
++  const source = read("src/services/smm/catalog.service.ts")
++  assert.match(source, /Compare supplier IDs, not timestamps/)
++  assert.match(source, /externalId: \{ \$nin: input\.incoming\.map\(s => s\.externalId\) \}/)
++  assert.doesNotMatch(source, /lastSyncedAt: \{ \$ne: stamp \}/)
++})
++
++test("P30 staging smoke requires explicit gates, synthetic provider and scoped cleanup", () => {
++  const source = read("scripts/smm-p30-catalog-atomic-smoke.ts")
++  assert.match(source, /SMM_P30_CATALOG_SMOKE_ACK/)
++  assert.match(source, /STAGING_P30_FIXTURE_WRITES_ARE_OK/)
++  assert.match(source, /smmCatalogQaRollbackProbeAllowed/)
++  assert.match(source, /\.invalid\/api\/v2/)
++  assert.match(source, /enabled: false/)
++  assert.match(source, /await SmmService\.deleteMany\(\{ providerId \}\)/)
++  assert.match(source, /await SmmCategory\.deleteMany\(\{ providerId \}\)/)
++  assert.match(source, /await SmmProvider\.deleteOne\(\{ _id: providerId \}\)/)
++  assert.doesNotMatch(source, /callSmmProvider\(/)
++  assert.doesNotMatch(source, /SmmWalletOperation|User\.(?:find|update)/)
++})
++
++test("P30 staging smoke checks rollback, visibility, drop guard and stale token", () => {
++  const source = read("scripts/smm-p30-catalog-atomic-smoke.ts")
++  assert.match(source, /qaAbortAfterServicesWrite: true/)
++  assert.match(source, /Transaction failure persisted a partial/)
++  assert.match(source, /fresh\?\.visible === false/)
++  assert.match(source, /old\?\.available === false/)
++  assert.match(source, /truncated supplier catalog/)
++  assert.match(source, /stale lease token/)
++})

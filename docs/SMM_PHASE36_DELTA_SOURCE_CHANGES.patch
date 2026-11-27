@@ -1,0 +1,428 @@
+diff --git a/.env.example b/.env.example
+index 841dded..bb6f2cc 100644
+--- a/.env.example
++++ b/.env.example
+@@ -126,3 +126,9 @@ SMM_P33_EVIDENCE_SMOKE_ACK=false
+ SMM_P34_WORKER_AUDIT_LIMIT=25
+ SMM_P34_WORKER_AFTER_ID=
+ SMM_P34_MANUAL_QUARANTINE_ACK=false
++
++# P36: EXTRA staging QA smoke acknowledgements (default OFF). These are not
++# credentials and MUST NEVER be enabled in production. The P36 test writes
++# synthetic money/order journals only to the explicitly isolated staging DB.
++SMM_P36_RACE_ACK=false
++SMM_P36_SETTLEMENT_ROLLBACK_ACK=false
+diff --git a/package.json b/package.json
+index 331c9ae..2474ffe 100644
+--- a/package.json
++++ b/package.json
+@@ -32,7 +32,8 @@
+     "smm:audit:aftercare:staging": "tsx scripts/smm-p29-aftercare-audit.ts",
+     "smm:smoke:catalog:staging": "tsx scripts/smm-p30-catalog-atomic-smoke.ts",
+     "smm:smoke:dispatch-evidence:staging": "tsx scripts/smm-p33-dispatch-evidence-smoke.ts",
+-    "smm:worker:recovery:staging": "tsx scripts/smm-p34-stale-worker-recovery.ts"
++    "smm:worker:recovery:staging": "tsx scripts/smm-p34-stale-worker-recovery.ts",
++    "smm:smoke:review-race:staging": "tsx scripts/smm-p36-unknown-review-race-rollback-smoke.ts"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+diff --git a/scripts/smm-p36-unknown-review-race-rollback-smoke.ts b/scripts/smm-p36-unknown-review-race-rollback-smoke.ts
+new file mode 100644
+index 0000000..d7975c2
+--- /dev/null
++++ b/scripts/smm-p36-unknown-review-race-rollback-smoke.ts
+@@ -0,0 +1,167 @@
++/**
++ * P36: REAL isolated staging replica-set probe for UNKNOWN dual-review races.
++ * This script intentionally WRITES QA wallets, orders and journals in the named
++ * staging database; records are retained as audit evidence. No NCC HTTP.
++ *
++ * NODE_ENV=development SMM_MODE=mock SMM_CHECKOUT_ENABLED=false \
++ * SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_staging MONGODB_URI=... \
++ * SMM_P36_RACE_ACK=STAGING_P36_RACE_WRITES_ARE_OK \
++ * SMM_P36_SETTLEMENT_ROLLBACK_ACK=STAGING_P36_SETTLEMENT_ROLLBACK_IS_OK \
++ * npm run smm:smoke:review-race:staging -- --execute USER_ID SERVICE_ID PROPOSER_ID APPROVER_B_ID APPROVER_C_ID
++ */
++import { randomUUID } from "node:crypto"
++import mongoose from "mongoose"
++import { qaReserveSmmOrder } from "../src/services/smm/staging-finance.service"
++import { assertDispatchQaGate, qaPrepareSmmDispatch } from "../src/services/smm/dispatch-qa.service"
++import { qaApplySyntheticSmmAddReply } from "../src/services/smm/mock-add-qa.service"
++import { qaApproveUnknownSmmResolution, qaProposeUnknownSmmResolution } from "../src/services/smm/unknown-review-qa.service"
++import { SmmOrder } from "../src/models/smm-order.model"
++import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
++import { SmmDispatchAttempt } from "../src/models/smm-dispatch-attempt.model"
++import { SmmDispatchReview } from "../src/models/smm-dispatch-review.model"
++import { User } from "../src/models/user.model"
++import { LogBalance } from "../src/models/log.model"
++import { auditSmmQaLedger } from "../src/lib/smm/staging-ledger-audit"
++
++function check(value: unknown, message: string): asserts value {
++  if (!value) throw new Error(message)
++}
++function same<T>(actual: T, expected: T, label: string) {
++  check(JSON.stringify(actual) === JSON.stringify(expected), `${label}: unexpected mutation`)
++}
++function isExpectedCompetingApprovalError(reason: unknown): boolean {
++  const e = reason as { code?: number; message?: string; hasErrorLabel?: (label: string) => boolean }
++  return e?.code === 112 || e?.code === 251 || e?.hasErrorLabel?.("TransientTransactionError") === true ||
++    /Đã có người duyệt khác|write.?conflict|NoSuchTransaction|transaction aborted/i.test(e?.message ?? "")
++}
++
++async function walletSnapshot(userId: string, orderId: string) {
++  const user = await User.findById(userId).select("money reservedMoney balanceReservations").lean()
++  check(user, "QA user wallet missing")
++  const reservation = (user.balanceReservations as Record<string, { amount: number; status: string }> | undefined)?.[orderId]
++  check(reservation, "QA order reservation missing")
++  return { money: user.money, reservedMoney: user.reservedMoney,
++    reservation: { amount: reservation.amount, status: reservation.status } }
++}
++
++async function verifyCompleteLedger(orderId: string, userId: string) {
++  const [order, ops, attempt, review, wallet] = await Promise.all([
++    SmmOrder.findById(orderId).lean(),
++    SmmWalletOperation.find({ orderId }).lean(),
++    SmmDispatchAttempt.findOne({ orderId }).lean(),
++    SmmDispatchReview.findOne({ orderId }).lean(),
++    walletSnapshot(userId, orderId),
++  ])
++  check(order && order.qaSandbox && String(order.userId) === userId.toLowerCase(), "QA order owner mismatch")
++  check(attempt && review && !attempt.supplierRequestSent, "QA intent/review missing or supplier sent")
++  const errors = auditSmmQaLedger(order, ops, wallet.reservation, attempt, review)
++  check(errors.length === 0, `P36 journal audit failed: ${errors.join(",")}`)
++  return { order, ops, attempt, review, wallet }
++}
++
++async function runScenario(userId: string, serviceId: string, proposerId: string,
++  approverB: string, approverC: string, decision: "ACCEPTED" | "REJECTED") {
++  const uid = randomUUID().replaceAll("-", "").toUpperCase()
++  const reserve = await qaReserveSmmOrder({ userId, serviceId,
++    targetLink: "https://example.com/p36-staging-fixture", quantity: 100,
++    clientIdempotencyKey: `p36-${uid.toLowerCase()}` })
++  const prepared = await qaPrepareSmmDispatch(userId, reserve.orderId)
++  const synthetic = await qaApplySyntheticSmmAddReply({ userId, orderId: reserve.orderId,
++    attemptToken: prepared.attemptToken, scenario: "TIMEOUT" })
++  check(synthetic.classification === "UNKNOWN" && !synthetic.providerCallMade,
++    "P36 fixture must never contact supplier")
++  const proposal = { orderId: reserve.orderId, adminId: proposerId, decision,
++    evidenceRef: `QA-P36_${uid}` }
++  await qaProposeUnknownSmmResolution(proposal)
++  const prior = await verifyCompleteLedger(reserve.orderId, userId)
++  check(prior.order.status === "UNKNOWN_UPSTREAM" && prior.review.state === "PENDING" &&
++    prior.wallet.reservation.status === "reserved", "Fixture not awaiting review")
++  const logKey = `SMM QA DUAL-REVIEW CAPTURE ${reserve.orderId}`
++  const beforeLogCount = await LogBalance.countDocuments({ userId, content: logKey })
++  // The exception fires AFTER wallet update, CAPTURE/RELEASE journal insert,
++  // order state, send-intent and review writes. All MUST roll back together.
++  let rolledBack = false
++  try {
++    await qaApproveUnknownSmmResolution({ ...proposal, adminId: approverB,
++      qaAbortAfterSettlementWrites: true })
++  } catch (error) {
++    rolledBack = error instanceof Error && error.message.includes("P36_FORCED_ROLLBACK_AFTER_SETTLEMENT_WRITES")
++  }
++  check(rolledBack, "P36 synthetic settlement rollback did not execute")
++  const aborted = await verifyCompleteLedger(reserve.orderId, userId)
++  same(aborted.wallet, prior.wallet, "rollback wallet and reservation")
++  same(aborted.ops.map(r => [r.kind, r.amountVnd, r.status, r.businessKey]).sort(),
++    prior.ops.map(r => [r.kind, r.amountVnd, r.status, r.businessKey]).sort(), "rollback ledger")
++  check(aborted.order.status === "UNKNOWN_UPSTREAM" && aborted.order.chargedVnd === 0 &&
++    aborted.attempt.phase === "UNKNOWN" && aborted.review.state === "PENDING" &&
++    aborted.review.approvedBy == null &&
++    await LogBalance.countDocuments({ userId, content: logKey }) === beforeLogCount,
++    "A settlement write survived P36 forced transaction rollback")
++
++  // Two DIFFERENT eligible admins now compete. There must be ONE winner;
++  // the loser must not settle again or become the authorized approver.
++  const outcomes = await Promise.allSettled([
++    qaApproveUnknownSmmResolution({ ...proposal, adminId: approverB }),
++    qaApproveUnknownSmmResolution({ ...proposal, adminId: approverC }),
++  ])
++  check(outcomes.filter(result => result.status === "fulfilled").length === 1,
++    "Two competing approvers did not select exactly one winner")
++  check(outcomes.every(result => result.status === "fulfilled" ||
++    isExpectedCompetingApprovalError(result.reason)), "Unexpected competing approval failure")
++  const winnerId = outcomes[0].status === "fulfilled" ? approverB : approverC
++  const loserId = winnerId === approverB ? approverC : approverB
++  const final = await verifyCompleteLedger(reserve.orderId, userId)
++  check(final.review.state === "APPROVED" && String(final.review.approvedBy) === winnerId.toLowerCase(),
++    "Review approvedBy is not unique race winner")
++  check(final.ops.filter(row => row.kind === "RESERVE").length === 1 &&
++    final.ops.filter(row => row.kind === (decision === "ACCEPTED" ? "CAPTURE" : "RELEASE")).length === 1 &&
++    final.ops.length === 2, "Two concurrent approvals wrote duplicate finance entries")
++  check(final.wallet.money === prior.wallet.money - (decision === "ACCEPTED" ? reserve.reservedVnd : 0) &&
++    final.wallet.reservedMoney === prior.wallet.reservedMoney - reserve.reservedVnd &&
++    final.wallet.reservation.status === (decision === "ACCEPTED" ? "consumed" : "released"),
++    "Winner did not settle wallet exactly once")
++  check(await LogBalance.countDocuments({ userId, content: logKey }) ===
++    beforeLogCount + (decision === "ACCEPTED" ? 1 : 0), "Capture log count mismatch")
++  const replay = await qaApproveUnknownSmmResolution({ ...proposal, adminId: winnerId })
++  check(replay.idempotent && replay.state === "APPROVED", "Winning approver retry not idempotent")
++  let loserRejected = false
++  try { await qaApproveUnknownSmmResolution({ ...proposal, adminId: loserId }) }
++  catch { loserRejected = true }
++  check(loserRejected, "Losing administrator was allowed to approve already-settled order")
++  return { decision, orderId: reserve.orderId, rollbackComplete: true,
++    competingApproversExactlyOneWinner: true, ledgerAudited: true, supplierCalls: 0 }
++}
++
++async function main() {
++  // Both explicit acknowledgements and --execute BEFORE DB connection.
++  if (process.argv[2] !== "--execute" ||
++      process.env.SMM_P36_RACE_ACK !== "STAGING_P36_RACE_WRITES_ARE_OK" ||
++      process.env.SMM_P36_SETTLEMENT_ROLLBACK_ACK !== "STAGING_P36_SETTLEMENT_ROLLBACK_IS_OK") {
++    console.log("P36 staging smoke locked; no MongoDB connection made.")
++    return
++  }
++  check(process.env.NODE_ENV === "development" && process.env.SMM_MODE === "mock" &&
++    process.env.SMM_CHECKOUT_ENABLED === "false" &&
++    process.env.SMM_FINANCE_QA_ENABLED === "STAGING_ONLY_I_ACCEPT" &&
++    process.env.SMM_DISPATCH_QA_ENABLED === "STAGING_ONLY_I_ACCEPT" &&
++    process.env.SMM_UNKNOWN_REVIEW_QA_ENABLED === "STAGING_ONLY_I_ACCEPT",
++    "P36 requires isolated mock staging flags with checkout disabled")
++  const [userId, serviceId, proposerId, approverB, approverC, ...extra] = process.argv.slice(3)
++  check(extra.length === 0 && [userId, serviceId, proposerId, approverB, approverC]
++    .every(value => /^[a-f\d]{24}$/i.test(value ?? "")), "Five staging fixture MongoDB IDs are required")
++  check(new Set([proposerId, approverB, approverC].map(value => value.toLowerCase())).size === 3,
++    "P36 requires three different VNHOST staging administrators")
++  await assertDispatchQaGate()
++  const tests = [
++    await runScenario(userId, serviceId, proposerId, approverB, approverC, "ACCEPTED"),
++    await runScenario(userId, serviceId, proposerId, approverB, approverC, "REJECTED"),
++  ]
++  console.log(JSON.stringify({ qaOnly: true, providerCallsMade: 0, tests, passed: tests.length === 2 }, null, 2))
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : "P36 staging probe failed")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+diff --git a/src/lib/smm/unknown-review-index-fence.ts b/src/lib/smm/unknown-review-index-fence.ts
+new file mode 100644
+index 0000000..64f432d
+--- /dev/null
++++ b/src/lib/smm/unknown-review-index-fence.ts
+@@ -0,0 +1,47 @@
++/**
++ * P36: fail-closed check of ACTUAL MongoDB indexes required for concurrent
++ * staging UNKNOWN reviews. Mongoose schema declarations are not evidence that
++ * a unique index exists on the connected database. Pure helper; no I/O.
++ */
++export type SmmQaMongoIndex = {
++  key?: Record<string, number>
++  unique?: boolean
++  sparse?: boolean
++  partialFilterExpression?: unknown
++}
++
++export type SmmQaReviewIndexSnapshot = {
++  reviews: readonly SmmQaMongoIndex[]
++  attempts: readonly SmmQaMongoIndex[]
++  walletOperations: readonly SmmQaMongoIndex[]
++}
++
++export function smmQaHasFullUniqueIndex(
++  indexes: readonly SmmQaMongoIndex[],
++  requiredKeys: readonly string[],
++): boolean {
++  return indexes.some(index => {
++    const key = index.key
++    return index.unique === true && index.sparse !== true &&
++      index.partialFilterExpression == null && key != null &&
++      Object.keys(key).length === requiredKeys.length &&
++      requiredKeys.every((field, pos) =>
++        Object.keys(key)[pos] === field && key[field] === 1)
++  })
++}
++
++/** The first absent index is reported; NEVER create indexes during review. */
++export function smmQaUnknownReviewMissingIndex(snapshot: SmmQaReviewIndexSnapshot): string | null {
++  const required: Array<[keyof SmmQaReviewIndexSnapshot, string[]]> = [
++    ["reviews", ["orderId"]],
++    ["attempts", ["orderId"]],
++    ["attempts", ["attemptToken"]],
++    ["walletOperations", ["businessKey"]],
++  ]
++  for (const [collection, keys] of required) {
++    if (!smmQaHasFullUniqueIndex(snapshot[collection], keys)) {
++      return `${collection}.${keys.join("+")}`
++    }
++  }
++  return null
++}
+diff --git a/src/services/smm/unknown-review-qa.service.ts b/src/services/smm/unknown-review-qa.service.ts
+index 0769524..3d604fd 100644
+--- a/src/services/smm/unknown-review-qa.service.ts
++++ b/src/services/smm/unknown-review-qa.service.ts
+@@ -14,6 +14,7 @@ import { LogBalance } from "@/models/log.model"
+ import { assertDispatchQaGate } from "./dispatch-qa.service"
+ import { smmDispatchQaAllowed } from "@/lib/smm/dispatch-qa"
+ import { smmUnknownHeldLedgerIntact, smmUnknownApprovedLedgerIntact } from "@/lib/smm/unknown-review-ledger-fence"
++import { smmQaUnknownReviewMissingIndex } from "@/lib/smm/unknown-review-index-fence"
+ import {
+   smmUnknownReviewQaAllowed, smmValidateUnknownReviewEvidence,
+   smmCanReviewUnknown, smmCanApproveUnknownReview,
+@@ -50,10 +51,17 @@ async function assertUnknownReviewQaGate(): Promise<void> {
+     }),
+     reviewFlag: process.env.SMM_UNKNOWN_REVIEW_QA_ENABLED,
+   })) throw new Error("Cấu hình đối soát QA không hợp lệ")
+-  const indexes = await db.collection("smm_dispatch_reviews").listIndexes().toArray()
+-  if (!indexes.some(index => index.unique && Object.keys(index.key).length === 1 && index.key.orderId === 1)) {
+-    throw new Error("Thiếu unique index smm_dispatch_reviews.orderId")
+-  }
++  // P36: require real, non-partial unique indexes before ANY approval writes.
++  // A missing/partial index would permit concurrent reviewers or duplicate
++  // ledger keys on an incorrectly provisioned staging replica set.
++  // This preflight is read-only and must not auto-create indexes.
++  const [reviews, attempts, walletOperations] = await Promise.all([
++    db.collection("smm_dispatch_reviews").listIndexes().toArray(),
++    db.collection("smm_dispatch_attempts").listIndexes().toArray(),
++    db.collection("smm_wallet_operations").listIndexes().toArray(),
++  ])
++  const missing = smmQaUnknownReviewMissingIndex({ reviews, attempts, walletOperations })
++  if (missing) throw new Error(`Thiếu unique index QA two-admin: ${missing}`)
+ }
+ 
+ async function transaction<T>(fn: (session: ClientSession) => Promise<T>): Promise<T> {
+@@ -136,6 +144,8 @@ export interface QaUnknownReviewInput {
+   orderId: string
+   decision: SmmQaReviewDecision
+   evidenceRef: string
++  /** P36: synthetic rollback probe, internal staging script only. */
++  qaAbortAfterSettlementWrites?: boolean
+ }
+ 
+ /** First admin creates an immutable proposal; a duplicate returns the same result. */
+@@ -171,6 +181,13 @@ export async function qaProposeUnknownSmmResolution(input: QaUnknownReviewInput)
+  */
+ export async function qaApproveUnknownSmmResolution(input: QaUnknownReviewInput) {
+   smmValidateUnknownReviewEvidence(input.decision, input.evidenceRef)
++  // Even if called directly, fault injection is unusable without a separate
++  // P36 staging acknowledgement. The transaction gate is checked again below.
++  if (input.qaAbortAfterSettlementWrites &&
++      (process.env.NODE_ENV !== "development" ||
++       process.env.SMM_P36_SETTLEMENT_ROLLBACK_ACK !== "STAGING_P36_SETTLEMENT_ROLLBACK_IS_OK")) {
++    throw new Error("P36 rollback probe chưa được xác nhận")
++  }
+   const adminId = oid(input.adminId)
+   const orderId = oid(input.orderId)
+   return transaction(async session => {
+@@ -283,6 +300,11 @@ export async function qaApproveUnknownSmmResolution(input: QaUnknownReviewInput)
+     review.approvedBy = adminId
+     review.resolvedAt = new Date()
+     await review.save({ session })
++    // P36: abort AFTER updating User, wallet journal, order, intent and review.
++    // A real replica set must roll back ALL these writes, not just the ledger.
++    if (input.qaAbortAfterSettlementWrites) {
++      throw new Error("P36_FORCED_ROLLBACK_AFTER_SETTLEMENT_WRITES")
++    }
+     return { orderId: String(orderId), state: "APPROVED" as const,
+       status: order.status, idempotent: false, supplierRequestSent: false as const }
+   })
+diff --git a/tests/smm-p36-unknown-review-race.test.mjs b/tests/smm-p36-unknown-review-race.test.mjs
+new file mode 100644
+index 0000000..2c5e978
+--- /dev/null
++++ b/tests/smm-p36-unknown-review-race.test.mjs
+@@ -0,0 +1,99 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  smmQaHasFullUniqueIndex,
++  smmQaUnknownReviewMissingIndex,
++} from '../src/lib/smm/unknown-review-index-fence.ts'
++
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
++const idx = (...keys) => ({ key: Object.fromEntries(keys.map(k => [k,1])), unique: true })
++const complete = {
++  reviews: [idx('orderId')],
++  attempts: [idx('orderId'), idx('attemptToken')],
++  walletOperations: [idx('businessKey')],
++}
++const service = read('src/services/smm/unknown-review-qa.service.ts')
++const smoke = read('scripts/smm-p36-unknown-review-race-rollback-smoke.ts')
++
++test('P36: full unique index fence accepts actual review, intent and journal indexes', () => {
++  assert.equal(smmQaUnknownReviewMissingIndex(complete), null)
++  assert.equal(smmQaHasFullUniqueIndex([idx('userId','clientIdempotencyKey')],
++    ['userId','clientIdempotencyKey']), true)
++})
++test('P36: no index or a non-unique index cannot authorize a two-admin settlement', () => {
++  for (const section of ['reviews','attempts','walletOperations']) {
++    assert.notEqual(smmQaUnknownReviewMissingIndex({...complete, [section]: []}), null)
++  }
++  assert.equal(smmQaHasFullUniqueIndex([{key:{orderId:1}}], ['orderId']), false)
++})
++test('P36: partial and sparse unique indexes do not protect ALL order journals', () => {
++  for (const bad of [
++    {...idx('orderId'), sparse:true},
++    {...idx('orderId'), partialFilterExpression:{ state:'PENDING' }},
++  ]) assert.equal(smmQaHasFullUniqueIndex([bad], ['orderId']), false)
++})
++test('P36: wrong direction, extra fields or reversed compound keys fail closed', () => {
++  for (const key of [{orderId:-1},{orderId:1, state:1},{state:1,orderId:1}]) {
++    assert.equal(smmQaHasFullUniqueIndex([{key,unique:true}], ['orderId']), false)
++  }
++  assert.equal(smmQaHasFullUniqueIndex([idx('clientIdempotencyKey','userId')],
++    ['userId','clientIdempotencyKey']), false)
++})
++test('P36: each missing required actual index is identified independently', () => {
++  assert.equal(smmQaUnknownReviewMissingIndex({...complete, reviews:[]}), 'reviews.orderId')
++  assert.equal(smmQaUnknownReviewMissingIndex({...complete, attempts:[idx('orderId')]}), 'attempts.attemptToken')
++  assert.equal(smmQaUnknownReviewMissingIndex({...complete, walletOperations:[]}), 'walletOperations.businessKey')
++})
++test('P36: approval preflight reads actual database indexes without creating any', () => {
++  assert.match(service, /smmQaUnknownReviewMissingIndex\(\{ reviews, attempts, walletOperations \}\)/)
++  assert.match(service, /db\.collection\("smm_dispatch_reviews"\)\.listIndexes\(\)/)
++  assert.match(service, /db\.collection\("smm_dispatch_attempts"\)\.listIndexes\(\)/)
++  assert.match(service, /db\.collection\("smm_wallet_operations"\)\.listIndexes\(\)/)
++  assert.doesNotMatch(service, /createIndex\(|syncIndexes\(|ensureIndexes\(/)
++})
++test('P36: forced settlement rollback is guarded by separate development-only ACK', () => {
++  assert.match(service, /input\.qaAbortAfterSettlementWrites &&[\s\S]*NODE_ENV !== "development"/)
++  assert.match(service, /SMM_P36_SETTLEMENT_ROLLBACK_ACK !== "STAGING_P36_SETTLEMENT_ROLLBACK_IS_OK"/)
++  assert.match(service, /P36_FORCED_ROLLBACK_AFTER_SETTLEMENT_WRITES/)
++  assert.ok(service.indexOf('await review.save({ session })') <
++    service.indexOf('throw new Error("P36_FORCED_ROLLBACK_AFTER_SETTLEMENT_WRITES")'))
++  assert.match(service, /session\.withTransaction\(/)
++})
++test('P36: smoke tests two distinct approvers on both decisions', () => {
++  assert.match(smoke, /qaApproveUnknownSmmResolution\(\{ \.\.\.proposal, adminId: approverB \}\)/)
++  assert.match(smoke, /qaApproveUnknownSmmResolution\(\{ \.\.\.proposal, adminId: approverC \}\)/)
++  assert.match(smoke, /Promise\.allSettled\(/)
++  assert.match(smoke, /competingApproversExactlyOneWinner: true/)
++  assert.match(smoke, /"ACCEPTED"\)/)
++  assert.match(smoke, /"REJECTED"\)/)
++})
++test('P36: smoke proves fault rollback of wallet, journal, order, intent and review', () => {
++  assert.match(smoke, /qaAbortAfterSettlementWrites: true/)
++  assert.match(smoke, /same\(aborted\.wallet, prior\.wallet/)
++  assert.match(smoke, /same\(aborted\.ops\.map/)
++  assert.match(smoke, /aborted\.attempt\.phase === "UNKNOWN"/)
++  assert.match(smoke, /aborted\.review\.state === "PENDING"/)
++  assert.match(smoke, /LogBalance\.countDocuments/)
++  assert.match(smoke, /auditSmmQaLedger\(/)
++})
++test('P36: no script connects before explicit staging flags and five fixture IDs', () => {
++  assert.ok(smoke.indexOf('SMM_P36_RACE_ACK') < smoke.indexOf('await assertDispatchQaGate()'))
++  assert.match(smoke, /process\.argv\[2\] !== "--execute"/)
++  assert.match(smoke, /SMM_CHECKOUT_ENABLED === "false"/)
++  assert.match(smoke, /new Set\(\[proposerId, approverB, approverC\]/)
++  assert.match(smoke, /size === 3/)
++  assert.match(smoke, /supplierCalls: 0/)
++})
++test('P36: no public route, NCC client or default checkout change', () => {
++  const pkg = JSON.parse(read('package.json'))
++  assert.equal(pkg.scripts['smm:smoke:review-race:staging'],
++    'tsx scripts/smm-p36-unknown-review-race-rollback-smoke.ts')
++  assert.match(read('.env.example'), /SMM_CHECKOUT_ENABLED=false/)
++  assert.match(read('.env.example'), /SMM_UNKNOWN_REVIEW_QA_ENABLED=false/)
++  for (const p of ['src/trpc/routers/smm.router.ts','src/trpc/routers/admin-smm.router.ts',
++    'src/app/api/v2/route.ts']) {
++    assert.doesNotMatch(read(p), /qaAbortAfterSettlementWrites|P36_FORCED_ROLLBACK/)
++  }
++  assert.doesNotMatch(smoke, /callSmmProvider|fetch\(|axios\.|https\.request/)
++})

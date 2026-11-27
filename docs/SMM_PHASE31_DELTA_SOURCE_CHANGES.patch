@@ -1,0 +1,321 @@
+diff --git a/scripts/smm-finance-staging-audit.ts b/scripts/smm-finance-staging-audit.ts
+index 8d8e918..57f9630 100644
+--- a/scripts/smm-finance-staging-audit.ts
++++ b/scripts/smm-finance-staging-audit.ts
+@@ -5,26 +5,40 @@ import { SmmOrder } from "../src/models/smm-order.model"
+ import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
+ import { User } from "../src/models/user.model"
+ import { auditSmmQaLedger } from "../src/lib/smm/staging-ledger-audit"
++import { smmFinanceQaAllowed } from "../src/lib/smm/staging-finance"
+ 
+ async function main() {
+-  if (process.env.NODE_ENV === "production" || process.env.SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY" ||
++  if (process.env.NODE_ENV !== "development" || process.env.SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY" ||
+       !process.env.SMM_FINANCE_STAGING_DB_NAME || !process.env.MONGODB_URI) {
+     throw new Error("Yêu cầu MONGODB_URI staging, SMM_DB_PREFLIGHT_ACK=STAGING_READ_ONLY, không production")
+   }
++  mongoose.set("autoIndex", false)
++  mongoose.set("autoCreate", false)
+   await connectDB()
+   const name = mongoose.connection.db?.databaseName ?? ""
+-  if (name !== process.env.SMM_FINANCE_STAGING_DB_NAME ||
+-      !/(?:^|[_-])(staging|sandbox|test|qa)(?:$|[_-])/i.test(name)) throw new Error("Đang trỏ sai database staging")
++  if (!smmFinanceQaAllowed({
++    nodeEnv: process.env.NODE_ENV, smmMode: process.env.SMM_MODE,
++    financeFlag: process.env.SMM_FINANCE_QA_ENABLED,
++    checkoutFlag: process.env.SMM_CHECKOUT_ENABLED,
++    stagingDbName: process.env.SMM_FINANCE_STAGING_DB_NAME,
++    connectedDbName: name,
++  })) throw new Error("Đang trỏ sai database staging hoặc QA không an toàn")
++  const topology = await mongoose.connection.db?.admin().command({ hello: 1 })
++  if (!topology?.setName) throw new Error("Kiểm toán yêu cầu MongoDB replica set staging")
+   const rows = await SmmOrder.find({ qaSandbox: true }).sort({ createdAt: -1 }).limit(1000).lean()
+   let mismatches = 0
+   for (const row of rows) {
+-    const ops = await SmmWalletOperation.find({ orderId: row._id }).select("kind amountVnd status").lean()
++    const ops = await SmmWalletOperation.find({ orderId: row._id })
++      .select("kind amountVnd status orderId userId businessKey").limit(31).lean()
+     const user = await User.findById(row.userId).select("balanceReservations").lean()
+     const entry = user?.balanceReservations?.[String(row._id)] ?? null
+     const errors = auditSmmQaLedger({ status: row.status, reservedVnd: row.reservedVnd,
+       chargedVnd: row.chargedVnd, refundedVnd: row.refundedVnd, qaSandbox: row.qaSandbox },
+-      ops.map(op => ({ kind: op.kind, amountVnd: op.amountVnd, status: op.status })),
+-      entry ? { amount: entry.amount, status: entry.status } : null)
++      ops.map(op => ({ kind: op.kind, amountVnd: op.amountVnd, status: op.status,
++        orderId: String(op.orderId), userId: String(op.userId), businessKey: op.businessKey })),
++      entry ? { amount: entry.amount, status: entry.status } : null,
++      null, null, { orderId: String(row._id), userId: String(row.userId) })
++    if (ops.length === 31) errors.push("JOURNAL_TOO_MANY_ROWS")
+     if (errors.length) { mismatches++; console.error(`${String(row._id)}: ${errors.join(",")}`) }
+   }
+   console.log(`Audited ${rows.length} latest sandbox orders: ${mismatches} mismatches; no writes performed.`)
+diff --git a/scripts/smm-p23-staging-ledger-preflight.ts b/scripts/smm-p23-staging-ledger-preflight.ts
+index 2d36d30..77f71d0 100644
+--- a/scripts/smm-p23-staging-ledger-preflight.ts
++++ b/scripts/smm-p23-staging-ledger-preflight.ts
+@@ -26,6 +26,9 @@ async function main(): Promise<void> {
+   }
+   const after = process.env.SMM_AUDIT_AFTER_ID || ""
+   if (after && !/^[a-f\d]{24}$/i.test(after)) throw new Error("SMM_AUDIT_AFTER_ID không hợp lệ")
++  // Loading Mongoose models must not create collections/indexes during an audit.
++  mongoose.set("autoIndex", false)
++  mongoose.set("autoCreate", false)
+   await connectDB()
+   const db = mongoose.connection.db
+   if (!db || !smmFinanceQaAllowed({
+@@ -38,6 +41,19 @@ async function main(): Promise<void> {
+   })) throw new Error("Cấu hình QA không an toàn hoặc đang kết nối sai database staging")
+   const topology = await db.admin().command({ hello: 1 })
+   if (!topology.setName) throw new Error("Kiểm toán snapshot yêu cầu MongoDB replica set staging")
++  // Inspect uniqueness guarantees without fixing any index in this read-only command.
++  for (const spec of [
++    { collection: "smm_orders", keys: ["userId", "clientIdempotencyKey"] },
++    { collection: "smm_wallet_operations", keys: ["businessKey"] },
++    { collection: "smm_dispatch_attempts", keys: ["orderId"] },
++    { collection: "smm_dispatch_reviews", keys: ["orderId"] },
++  ]) {
++    const indexes = await db.collection(spec.collection).listIndexes().toArray()
++    const found = indexes.some(idx => idx.unique === true &&
++      Object.keys(idx.key).length === spec.keys.length &&
++      spec.keys.every((key, position) => Object.keys(idx.key)[position] === key && idx.key[key] === 1))
++    if (!found) throw new Error(`Thiếu unique index QA: ${spec.collection}(${spec.keys.join(",")})`)
++  }
+ 
+   const session = await mongoose.startSession()
+   try {
+@@ -51,18 +67,36 @@ async function main(): Promise<void> {
+       for (const order of scanned) {
+         // MongoDB sessions must not run parallel operations in the same transaction.
+         const operations = await SmmWalletOperation.find({ orderId: order._id }).session(session)
+-          .select("kind amountVnd status").lean()
++          .select("kind amountVnd status orderId userId businessKey").limit(31).lean()
+         const attempt = await SmmDispatchAttempt.findOne({ orderId: order._id }).session(session)
+-          .select("phase supplierRequestSent").lean()
++          .select("phase supplierRequestSent workerState workerClaimToken workerClaimedAt attemptToken orderId userId providerId").lean()
+         const review = await SmmDispatchReview.findOne({ orderId: order._id }).session(session)
+-          .select("state decision").lean()
++          .select("state decision proposedBy approvedBy attemptToken orderId").lean()
+         const key = String(order._id)
+         const wallet = await User.collection.findOne({ _id: order.userId }, {
+           projection: { money: 1, reservedMoney: 1, [`balanceReservations.${key}`]: 1 }, session,
+         })
+         const reservations = wallet?.balanceReservations as Record<string, { amount: number; status: string }> | undefined
+         const reservation: QaAuditReservation = reservations?.[key] ?? null
+-        const errors = auditSmmQaLedger(order, operations, reservation, attempt, review)
++        const identity = { orderId: key, userId: String(order.userId), providerId: String(order.providerId) }
++        const journal = operations.map(op => ({
++          kind: op.kind, amountVnd: op.amountVnd, status: op.status,
++          orderId: String(op.orderId), userId: String(op.userId), businessKey: op.businessKey,
++        }))
++        const dispatch = attempt ? {
++          phase: attempt.phase, supplierRequestSent: attempt.supplierRequestSent,
++          workerState: attempt.workerState, workerClaimToken: attempt.workerClaimToken,
++          workerClaimedAt: attempt.workerClaimedAt, attemptToken: attempt.attemptToken,
++          orderId: String(attempt.orderId), userId: String(attempt.userId), providerId: String(attempt.providerId),
++        } : null
++        const approval = review ? {
++          state: review.state, decision: review.decision, attemptToken: review.attemptToken,
++          orderId: String(review.orderId),
++          proposedBy: String(review.proposedBy),
++          approvedBy: review.approvedBy ? String(review.approvedBy) : null,
++        } : null
++        const errors = auditSmmQaLedger(order, journal, reservation, dispatch, approval, identity)
++        if (operations.length === 31) errors.push("JOURNAL_TOO_MANY_ROWS")
+         if (!wallet) errors.push("MISSING_WALLET_OWNER")
+         else if (!Number.isSafeInteger(wallet.money) || !Number.isSafeInteger(wallet.reservedMoney) ||
+           wallet.money < 0 || wallet.reservedMoney < 0 || wallet.reservedMoney > wallet.money) {
+diff --git a/src/lib/smm/staging-ledger-audit.ts b/src/lib/smm/staging-ledger-audit.ts
+index d87c725..c3272c8 100644
+--- a/src/lib/smm/staging-ledger-audit.ts
++++ b/src/lib/smm/staging-ledger-audit.ts
+@@ -6,7 +6,12 @@ export type QaAuditOrder = {
+   refundedVnd: number
+   qaSandbox: boolean
+ }
+-export type QaAuditOp = { kind: string; amountVnd: number; status: string }
++export type QaAuditOp = {
++  kind: string; amountVnd: number; status: string
++  /** Mandatory for a database-backed audit (older pure fixtures may omit these). */
++  orderId?: string; userId?: string; businessKey?: string
++}
++export type QaAuditIdentity = { orderId: string; userId: string; providerId?: string }
+ export type QaAuditReservation = { amount: number; status: string } | null
+ export type QaAuditDispatch = {
+   phase: string
+@@ -14,17 +19,26 @@ export type QaAuditDispatch = {
+   workerState?: "PENDING" | "CLAIMED" | "DONE" | "REVIEW_REQUIRED"
+   workerClaimToken?: string | null
+   workerClaimedAt?: Date | null
++  attemptToken?: string
++  orderId?: string; userId?: string; providerId?: string
++} | null
++export type QaAuditReview = {
++  state: string; decision: string; attemptToken?: string
++  proposedBy?: string; approvedBy?: string | null; orderId?: string
+ } | null
+-export type QaAuditReview = { state: string; decision: string } | null
+ 
+ /** An empty error list means operation journal matches the order and wallet reservation. */
+ export function auditSmmQaLedger(
+   order: QaAuditOrder, operations: readonly QaAuditOp[], reservation: QaAuditReservation,
+-  attempt: QaAuditDispatch = null, review: QaAuditReview = null
++  attempt: QaAuditDispatch = null, review: QaAuditReview = null,
++  /** Fail-closed row ownership verification for MongoDB staging auditors. */
++  identity?: QaAuditIdentity
+ ): string[] {
+   const errors: string[] = []
+   const issue = (code: string) => errors.push(code)
+   if (!order.qaSandbox) issue("NOT_QA_ORDER")
++  if (identity && (!/^[a-f0-9]{24}$/i.test(identity.orderId) ||
++      !/^[a-f0-9]{24}$/i.test(identity.userId))) issue("INVALID_AUDIT_IDENTITY")
+   const { reservedVnd: reserved, chargedVnd: charged, refundedVnd: refunded } = order
+   if (![reserved, charged, refunded].every(x => Number.isSafeInteger(x) && x >= 0) || reserved === 0 ||
+     charged > reserved || refunded > charged) issue("INVALID_AMOUNTS")
+@@ -33,6 +47,14 @@ export function auditSmmQaLedger(
+     if (!byKind.has(op.kind)) byKind.set(op.kind, [])
+     byKind.get(op.kind)?.push(op)
+     if (op.status !== "APPLIED" || !Number.isSafeInteger(op.amountVnd) || op.amountVnd < 1) issue("INVALID_JOURNAL_ROW")
++    if (identity) {
++      if (op.orderId !== identity.orderId) issue("JOURNAL_ORDER_OWNER_MISMATCH")
++      if (op.userId !== identity.userId) issue("JOURNAL_USER_OWNER_MISMATCH")
++      // The one terminal QA refund key is different from ordinary action keys.
++      // Reject absent keys, foreign keys, and same-kind rows with a wrong suffix.
++      const expectedKey = `smm:${identity.orderId}:${op.kind === "REFUND" ? "REFUND:terminal" : op.kind}`
++      if (op.businessKey !== expectedKey) issue("JOURNAL_BUSINESS_KEY_MISMATCH")
++    }
+   }
+   function one(kind: string, amount: number, shouldExist: boolean) {
+     const rows = byKind.get(kind) || []
+@@ -85,6 +107,12 @@ export function auditSmmQaLedger(
+   const phase = expectedPhase[order.status]
+   if (phase && (!attempt || attempt.phase !== phase)) issue("DISPATCH_PHASE_MISMATCH")
+   if (attempt) {
++    if (identity) {
++      if (attempt.orderId !== identity.orderId || attempt.userId !== identity.userId ||
++        (identity.providerId && attempt.providerId !== identity.providerId)) {
++        issue("DISPATCH_OWNER_MISMATCH")
++      }
++    }
+     // Staging send-intents must never have caused supplier HTTP side effects.
+     if (attempt.supplierRequestSent !== false) issue("UNSAFE_SUPPLIER_SIDE_EFFECT")
+     // P27 worker claims are immutable; flag inconsistent state even when the
+@@ -118,6 +146,21 @@ export function auditSmmQaLedger(
+       attempt.phase !== "ACCEPTED") issue("DISPATCH_PHASE_MISMATCH")
+   }
+   if (review) {
++    if (identity) {
++      if (review.orderId !== identity.orderId) issue("REVIEW_ORDER_MISMATCH")
++      // A real staging review must belong to this exact immutable send-intent.
++      if (!attempt?.attemptToken || review.attemptToken !== attempt.attemptToken) {
++        issue("REVIEW_ATTEMPT_TOKEN_MISMATCH")
++      }
++      if (!review.proposedBy || !/^[a-f0-9]{24}$/i.test(review.proposedBy)) {
++        issue("REVIEW_PROPOSER_MISSING")
++      }
++      if (review.state === "APPROVED" && (!review.approvedBy ||
++        review.approvedBy === review.proposedBy || !/^[a-f0-9]{24}$/i.test(review.approvedBy))) {
++        issue("REVIEW_TWO_ADMIN_MISMATCH")
++      }
++      if (review.state === "PENDING" && review.approvedBy) issue("REVIEW_PENDING_HAS_APPROVER")
++    }
+     if (review.state === "PENDING") {
+       if (order.status !== "UNKNOWN_UPSTREAM" || !attempt || attempt.phase !== "UNKNOWN") {
+         issue("REVIEW_PENDING_MISMATCH")
+diff --git a/tests/smm-p31-ledger-evidence.test.mjs b/tests/smm-p31-ledger-evidence.test.mjs
+new file mode 100644
+index 0000000..3257464
+--- /dev/null
++++ b/tests/smm-p31-ledger-evidence.test.mjs
+@@ -0,0 +1,92 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { auditSmmQaLedger } from '../src/lib/smm/staging-ledger-audit.ts'
++
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
++const oid = '111111111111111111111111'
++const uid = '222222222222222222222222'
++const pid = '333333333333333333333333'
++const admin1 = '444444444444444444444444'
++const admin2 = '555555555555555555555555'
++const identity = { orderId: oid, userId: uid, providerId: pid }
++const order = { qaSandbox: true, status: 'PROCESSING', reservedVnd: 500, chargedVnd: 500, refundedVnd: 0 }
++const row = (kind, amountVnd = 500) => ({ kind, amountVnd, status: 'APPLIED', orderId: oid,
++  userId: uid, businessKey: `smm:${oid}:${kind === 'REFUND' ? 'REFUND:terminal' : kind}` })
++const attempt = { orderId: oid, userId: uid, providerId: pid, phase: 'ACCEPTED',
++  attemptToken: 'immutable-attempt', workerState: 'DONE', supplierRequestSent: false }
++const approval = { orderId: oid, state: 'APPROVED', decision: 'ACCEPTED',
++  attemptToken: attempt.attemptToken, proposedBy: admin1, approvedBy: admin2 }
++const snapshot = (ops = [row('RESERVE'),row('CAPTURE')], send = attempt, review = approval) =>
++  auditSmmQaLedger(order, ops, { amount: 500, status: 'consumed' }, send, review, identity)
++
++test('P31 valid immutable QA journal + two separate administrators passes strict audit', () => {
++  assert.deepEqual(snapshot(), [])
++})
++test('P31 rejects a reserve journal row borrowed from another order', () => {
++  const errors = snapshot([{...row('RESERVE'),orderId:admin1},row('CAPTURE')])
++  assert.ok(errors.includes('JOURNAL_ORDER_OWNER_MISMATCH'))
++})
++test('P31 rejects a CAPTURE row from a different wallet owner', () => {
++  assert.ok(snapshot([row('RESERVE'), {...row('CAPTURE'),userId:admin1}])
++    .includes('JOURNAL_USER_OWNER_MISMATCH'))
++})
++test('P31 detects corrupt or absent immutable business keys, including a fake refund', () => {
++  assert.ok(snapshot([row('RESERVE'), {...row('CAPTURE'),businessKey:`smm:${oid}:REFUND:terminal`}])
++    .includes('JOURNAL_BUSINESS_KEY_MISMATCH'))
++  assert.ok(snapshot([row('RESERVE'), {...row('CAPTURE'),businessKey:undefined}])
++    .includes('JOURNAL_BUSINESS_KEY_MISMATCH'))
++  const canceled = { ...order, status: 'CANCELED', refundedVnd: 500 }
++  const ops = [row('RESERVE'),row('CAPTURE'),{...row('REFUND'),businessKey:`smm:${oid}:REFUND:other`}]
++  assert.ok(auditSmmQaLedger(canceled,ops,{amount:500,status:'consumed'},attempt,approval,identity)
++    .includes('JOURNAL_BUSINESS_KEY_MISMATCH'))
++})
++test('P31 rejects mismatched supplier intent ownership and missing identity', () => {
++  assert.ok(snapshot(undefined,{...attempt,providerId:admin1}).includes('DISPATCH_OWNER_MISMATCH'))
++  assert.ok(snapshot(undefined,{...attempt,orderId:admin1}).includes('DISPATCH_OWNER_MISMATCH'))
++  assert.ok(snapshot(undefined,{...attempt,userId:admin1}).includes('DISPATCH_OWNER_MISMATCH'))
++  assert.ok(snapshot(undefined,attempt,approval).length===0)
++  const missing = snapshot(undefined,attempt,{...approval,orderId:undefined})
++  assert.ok(missing.includes('REVIEW_ORDER_MISMATCH'))
++})
++test('P31 rejects a review tied to a different worker attempt, or self-approval', () => {
++  assert.ok(snapshot(undefined,attempt,{...approval,attemptToken:'other'})
++    .includes('REVIEW_ATTEMPT_TOKEN_MISMATCH'))
++  assert.ok(snapshot(undefined,attempt,{...approval,approvedBy:admin1})
++    .includes('REVIEW_TWO_ADMIN_MISMATCH'))
++  assert.ok(snapshot(undefined,attempt,{...approval,approvedBy:null})
++    .includes('REVIEW_TWO_ADMIN_MISMATCH'))
++  assert.ok(snapshot(undefined,attempt,{...approval,proposedBy:undefined})
++    .includes('REVIEW_PROPOSER_MISSING'))
++})
++test('P31 pending review must have proposer but not approver', () => {
++  const waiting = {...order,status:'UNKNOWN_UPSTREAM',chargedVnd:0}
++  const held = {amount:500,status:'reserved'}
++  const unknown = {...attempt,phase:'UNKNOWN',workerState:'REVIEW_REQUIRED'}
++  const pending = {...approval,state:'PENDING',approvedBy:null}
++  assert.deepEqual(auditSmmQaLedger(waiting,[row('RESERVE')],held,unknown,pending,identity),[])
++  assert.ok(auditSmmQaLedger(waiting,[row('RESERVE')],held,unknown,
++    {...pending,approvedBy:admin2},identity).includes('REVIEW_PENDING_HAS_APPROVER'))
++})
++test('P31 read-only staging preflight explicitly selects evidence, fences missing indexes, and disables auto-indexing', () => {
++  const source = read('scripts/smm-p23-staging-ledger-preflight.ts')
++  assert.match(source,/mongoose\.set\("autoIndex", false\)/)
++  assert.match(source,/mongoose\.set\("autoCreate", false\)/)
++  assert.match(source,/listIndexes\(\)/)
++  assert.match(source,/"businessKey"/)
++  assert.match(source,/select\("kind amountVnd status orderId userId businessKey"\)/)
++  assert.match(source,/workerClaimToken workerClaimedAt attemptToken orderId userId providerId/)
++  assert.match(source,/proposedBy approvedBy attemptToken orderId/)
++  assert.match(source,/auditSmmQaLedger\(order, journal, reservation, dispatch, approval, identity\)/)
++  assert.match(source,/JOURNAL_TOO_MANY_ROWS/)
++  assert.doesNotMatch(source, /\.updateMany\(|\.updateOne\(|\.bulkWrite\(|\.createIndex\(|\.insertMany\(|callSmmProvider/)
++})
++test('P31 old quick finance auditor also checks immutable row evidence and refuses production', () => {
++  const source = read('scripts/smm-finance-staging-audit.ts')
++  assert.match(source,/smmFinanceQaAllowed/)
++  assert.match(source,/mongoose\.set\("autoIndex", false\)/)
++  assert.match(source,/select\("kind amountVnd status orderId userId businessKey"\)/)
++  assert.match(source,/JOURNAL_TOO_MANY_ROWS/)
++  assert.match(source,/nodeEnv: process\.env\.NODE_ENV/)
++  assert.doesNotMatch(source, /\.updateMany\(|\.updateOne\(|\.bulkWrite\(|\.createIndex\(/)
++})

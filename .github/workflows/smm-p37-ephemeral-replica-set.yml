@@ -1,0 +1,147 @@
+name: SMM P41 - isolated transaction, balance-history and full CI verification gate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/services/smm/**'
+      - 'src/lib/smm/**'
+      - 'src/app/api/v2/route.ts'
+      - 'src/app/smm/**'
+      - 'src/models/smm-*.ts'
+      - 'scripts/smm-p*.ts'
+      - 'tests/smm-*.test.mjs'
+      - 'package*.json'
+      - '.github/workflows/smm-p37-ephemeral-replica-set.yml'
+permissions:
+  contents: read
+jobs:
+  synthetic-mongo-transactions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CI: 'true'
+      NODE_ENV: development
+      NEXT_TELEMETRY_DISABLED: '1'
+      SMM_MODE: mock
+      SMM_CHECKOUT_ENABLED: 'false'
+      SMM_FINANCE_QA_ENABLED: STAGING_ONLY_I_ACCEPT
+      SMM_DISPATCH_QA_ENABLED: STAGING_ONLY_I_ACCEPT
+      SMM_UNKNOWN_REVIEW_QA_ENABLED: STAGING_ONLY_I_ACCEPT
+      SMM_NOTIFICATION_DELIVERY_ENABLED: 'false'
+      SMM_FINANCE_STAGING_DB_NAME: vnhost_smm_ci_staging
+      MONGODB_URI: 'mongodb://127.0.0.1:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true'
+      SMM_P37_CI_ACK: EPHEMERAL_P37_MONGO_WRITES_ARE_OK
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Safety gate before installing
+        run: node scripts/repo-upload-preflight.mjs
+      - name: Install locked packages
+        run: npm ci --include=dev
+      - name: Execute deterministic SMM unit tests
+        run: npm run test:smm:offline
+      - name: Launch isolated ephemeral MongoDB replica set
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name smm-p37-ephemeral --publish 127.0.0.1:27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          ready=0
+          for i in $(seq 1 60); do
+            if docker exec smm-p37-ephemeral mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' 2>/dev/null | grep -q '^1$'; then ready=1; break; fi
+            sleep 2
+          done
+          test "$ready" -eq 1
+          docker exec smm-p37-ephemeral mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+          ready=0
+          for i in $(seq 1 60); do
+            if docker exec smm-p37-ephemeral mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -q '^true$'; then ready=1; break; fi
+            sleep 2
+          done
+          test "$ready" -eq 1
+      - name: Run actual MongoDB transaction and SMM ledger staging audit
+        run: npm run smm:ci:staging
+      - name: P45.5 live-aftercare approval/rollback on isolated MongoDB (NO supplier HTTP)
+        env:
+          NODE_ENV: production
+          SMM_MODE: live
+          SMM_CHECKOUT_ENABLED: 'true'
+          SMM_LIVE_SEND_ENABLED: 'true'
+          SMM_LIVE_AFTERCARE_ENABLED: 'true'
+          SMM_AFTERCARE_REQUESTS_ENABLED: 'true'
+          SMM_PROVIDER_HOST_ALLOWLIST: 'ci.supplier.invalid'
+          SMM_LIVE_WORKER_SECRET: 'ci-only-replica-set-test-credential-not-production-0123456789'
+          MONGODB_URI: 'mongodb://127.0.0.1:27017/vnhost_smm_p45_aftercare_ci?replicaSet=rs0&directConnection=true'
+          SMM_P45_LIVE_AFTERCARE_CI_ACK: 'ISOLATED_P45_AFTERCARE_RS0_CI_ONLY'
+        run: npm run smm:ci:live-aftercare
+      - name: P45.7 isolated live checkout/reseller budget/VNHOST wallet race (NO supplier HTTP)
+        env:
+          NODE_ENV: production
+          SMM_MODE: live
+          SMM_CHECKOUT_ENABLED: 'true'
+          SMM_LIVE_SEND_ENABLED: 'true'
+          SMM_PROVIDER_HOST_ALLOWLIST: 'ci-only.invalid'
+          SMM_LIVE_WORKER_SECRET: 'ci-wallet-fixture-token-not-for-production-123456789'
+          MONGODB_URI: 'mongodb://127.0.0.1:27017/vnhost_smm_p45_wallet_ci?replicaSet=rs0&directConnection=true'
+          SMM_P45_WALLET_INTEROP_CI_ACK: 'ISOLATED_P45_WALLET_RS0_CI_ONLY'
+        run: npm run smm:ci:wallet-interop
+      - name: Upload isolated transaction receipt
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smm-p40-ephemeral-mongo-receipt
+          path: /home/runner/work/_temp/smm-p40-mongo-ci-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Print MongoDB logs on failure
+        if: failure()
+        run: docker logs --tail 150 smm-p37-ephemeral || true
+      - name: Remove isolated MongoDB
+        if: always()
+        run: docker rm -f smm-p37-ephemeral || true
+
+  application-typecheck-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: '1'
+      SMM_MODE: mock
+      SMM_CHECKOUT_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Reject credentials
+        run: npm run repo:preflight
+      - name: Install locked dependencies (include dev tools)
+        run: npm ci --include=dev
+      - name: Generate Next.js types for fresh checkout
+        run: npx next typegen
+      - name: Validate full TypeScript
+        run: npm run typecheck
+      - name: Validate full Next.js production build (SMM checkout remains off)
+        run: npm run build
+  verified-synthetic-ci-gate:
+    needs: [synthetic-mongo-transactions, application-typecheck-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Download receipt from exactly this workflow run
+        uses: actions/download-artifact@v4
+        with:
+          name: smm-p40-ephemeral-mongo-receipt
+          path: ./ci-receipt
+      - name: Verify receipt provenance, negative controls, and financial QA
+        env:
+          CI: 'true'
+        run: node --experimental-strip-types scripts/smm-p41-verify-ci-receipt.mjs ./ci-receipt/smm-p40-mongo-ci-receipt.json

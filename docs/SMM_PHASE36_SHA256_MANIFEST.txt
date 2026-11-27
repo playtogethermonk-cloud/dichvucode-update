@@ -1,0 +1,7 @@
+# P36 source delta SHA256 (not the ZIP self-hash)
+58b9f3866c65911ed74eecdcceece3dc1cb973976a51f22f2909a7a9f1ee335c  .env.example
+a8fb98393007188cdaa043a8995ecc73e577936c15b8ae26050802098356a974  package.json
+e9556e2607ff7ce51e7047628adc066db72048a6131d3218f77406aa6647e87e  scripts/smm-p36-unknown-review-race-rollback-smoke.ts
+1e85a2bd859cb31e66de1bbce6f348c8d74ebdaf5c6d725bfd59b21cafa7a8bb  src/lib/smm/unknown-review-index-fence.ts
+ebf824617329072ca68ea99e281c5591842dc4faddeaa705f1b98b1a1f2d2fd3  src/services/smm/unknown-review-qa.service.ts
+6d748c84a0a555aaedbfbf97940992dd82d1cbf28219cd2b36a9014e57cd46df  tests/smm-p36-unknown-review-race.test.mjs

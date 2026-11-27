@@ -1,0 +1,1137 @@
+--- a/.env.example
++++ b/.env.example
+@@ -74,3 +74,17 @@
+ 
+ # Admin SMM finance read-only report (profit is indicative, not provider-reconciled)
+ SMM_REPORTS_ENABLED=false
++
++# SMM P19: delegated SMM-only RBAC (only VNHOST admin=1 accounts).
++# Existing admins without a role assignment retain owner-equivalent SMM access.
++# No feature flag: per-operation server permission checks are always enforced.
++
++# SMM manual review API: STAGING ONLY, never writes wallet/order state.
++SMM_MANUAL_API_ENABLED=false
++SMM_MANUAL_API_STAGING_DB_NAME=
++SMM_MANUAL_API_SECRET=
++
++# SMMPANEL2 catalog migration: sanitized categories/services into QA quarantine ONLY.
++# Requires NODE_ENV=development, SMM_MODE=mock, checkout=false, isolated replica-set DB.
++SMM_LEGACY_IMPORT_QA_ENABLED=false
++SMM_LEGACY_IMPORT_STAGING_DB_NAME=
+--- /dev/null
++++ b/SMM_P19_RELEASE_NOTES.md
+@@ -0,0 +1,9 @@
++# P19 — Đợt 2/4: X04, A12, A10
++
++- **X04:** RBAC chi tiết trong admin SMM, vẫn yêu cầu admin=1; gán vai trò trong `/adminPanel/smm/access`.
++- **A12:** API review QA-only `/api/internal/smm/manual-orders` dùng Bearer secret, không đổi trạng thái hoặc tài chính.
++- **A10:** công cụ xem trước SQL SMMPANEL2, đưa danh mục/dịch vụ vào vùng chờ duyệt MongoDB staging riêng, không import tài khoản/ví/token.
++- Kiểm thử: **114/114 SMM**, **175/175 Marketplace**, **3/3 parser SQL**, quét cú pháp **1.083 file**, TypeScript thuần đạt.
++- Tiến độ: **0/29 nghiệm thu**, **24/29 có mã một phần**, **5/29 chưa triển khai**. Riêng 11 mục ở P17: 6/11 đã bắt đầu có mã, 5/11 chưa làm.
++- Không đưa lên production; mọi API QA/import staging đều tắt mặc định.
++- Xem `docs/SMM_IMPLEMENTATION_PHASE19_PROGRESS.md` và `docs/SMM_P19_STATUS_29.md`.
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE19_PROGRESS.md
+@@ -0,0 +1,55 @@
++# VNHOST V4.5.4 + SMM — P19 (Đợt 2/4 trong 11 chức năng chưa có mã ở P17)
++
++**Ngày:** 2026-11-22 · **Nguồn nền:** P18 đã có trong worktree; 3 hạng mục mới P19: X04, A12, A10.
++
++## Công việc đã có mã trong P19
++
++### X04 — phân quyền Admin SMM
++
++- Bổ sung `SmmAdminAssignment` với vai trò OWNER (ngầm định với admin cũ chưa gán), MANAGER, OPERATIONS, SUPPORT, AUDITOR; quyền theo thao tác catalog/pricing/orders/aftercare/reports/access/import.
++- Các procedure của `adminSmmRouter` kiểm tra permission ở **server**, ngoài điều kiện `admin === 1` VNHOST hiện hữu. Không cấp quyền admin cho người dùng thường.
++- Trang `/adminPanel/smm/access` cho OWNER gán vai trò hẹp hơn cho admin khác; không cho tự gán, không cấp OWNER qua giao diện.
++- **Giới hạn:** RBAC mới áp dụng cho module admin SMM; chưa thay toàn bộ admin VNHOST, chưa thử trên MongoDB thật, chưa có cơ chế vận hành đa-root/thu hồi khẩn cấp. Tài khoản admin cũ **không được gán** vẫn có quyền OWNER SMM tương đương hành vi cũ để tránh khóa vận hành.
++
++### A12 — API quản trị xử lý đơn thủ công (staging / chỉ yêu cầu rà soát)
++
++- Endpoint `GET/POST /api/internal/smm/manual-orders` nhận Bearer secret riêng tối thiểu 32 ký tự.
++- GET đọc tối đa 30 đơn **`qaSandbox:true`**; POST chỉ tạo bản ghi `FLAG_FOR_REVIEW` bất biến, idempotent theo `(orderId, requestId)`; không thay đổi status đơn, số dư, NCC hay đơn production.
++- Bắt buộc `NODE_ENV=development`, `SMM_MODE=mock`, `SMM_CHECKOUT_ENABLED=false`, `SMM_MANUAL_API_ENABLED=STAGING_ONLY_I_ACCEPT`, tên MongoDB chứa hậu tố staging/test/qa và khớp kết nối thực, riêng `SMM_MANUAL_API_SECRET`.
++- **Giới hạn:** chưa có API lấy/cập nhật đơn production, chưa có service-account RBAC/đối tác, chưa nghiệm thu transaction/index staging. Chỉ có mức mã một phần.
++
++### A10 — chuyển dữ liệu SMMPANEL2 chọn lọc vào vùng chờ duyệt
++
++- `scripts/smm-legacy-sanitize.py`: đọc riêng `smmv2.sql` từ `smmpanel2.zip` hoặc file SQL, phân tích các INSERT `categories`/`services` bằng parser không thực thi; chỉ cho phép trường cần thiết; xóa HTML/control chars; không đưa user/đơn/tiền/tokens/secret vào JSON.
++- Kiểm tra nguồn kèm P19 với `--supplier-id 1`: **97 danh mục, 691 dịch vụ nguồn, 90 danh mục + 675 dịch vụ hợp lệ và 16 bản ghi loại**. Đây là một nhóm NCC cụ thể trong bản SQL, không khẳng định toàn bộ dữ liệu của tất cả NCC đã được nhập.
++- `scripts/smm-legacy-import-staging.ts`: `--dry-run` không kết nối DB; `--apply`/`--rollback` chỉ với cổng staging được xác nhận, MongoDB replica set và unique index, lưu vào **`smm_legacy_staged_rows`** với trạng thái REVIEW, không đẩy lên `smm_services` hay ví.
++- **Giới hạn:** chưa chạy `--apply`/`--rollback` trên MongoDB staging thật, chưa thiết kế quy trình duyệt và chuyển dữ liệu đã kiểm định sang catalog bán hàng, chưa import lịch sử người dùng/đơn hoặc cân đối số dư.
++
++## Kiểm thử thực hiện
++
++- `node --experimental-strip-types --import ./scripts/smm-native-ts-loader.mjs --test tests/smm-*.test.mjs`: **114/114 đạt** (gồm 13 ca P19).
++- `node --test tests/marketplace-*.test.mjs`: **175/175 đạt**.
++- `node scripts/marketplace-static-smoke.cjs`: đạt.
++- `node scripts/marketplace-parse-check.cjs`: **1.083** TS/TSX parse, 0 lỗi.
++- `python -m unittest discover -s tests -p test_smm_legacy_sanitize.py -v`: **3/3 đạt**.
++- `tsc --noEmit --skipLibCheck --strict --target es2020 --module esnext --moduleResolution bundler src/lib/smm/core.ts src/lib/smm/admin-rbac.ts src/lib/smm/legacy-import.ts`: đạt.
++- **Chưa xác nhận:** `npm ci`, `npm run typecheck`, `npm run build` toàn dự án, replica set thật, NCC staging, phân quyền runtime trên DB thực tế, import staging thật.
++
++## Tiến độ 29 chức năng sau P19
++
++| Trạng thái | Số lượng | Nhóm |
++|---|---:|---|
++| Hoàn thành & nghiệm thu đầy đủ | **0/29** | Chưa có |
++| Có mã một phần, chưa nghiệm thu | **24/29** | C01–C10, A01–A10, A12, X02–X04 |
++| Chưa triển khai theo đúng yêu cầu | **5/29** | A11, X05, X06, X07, X08 |
++
++Riêng 11 chức năng chưa có mã ở P17: **6/11 đã bắt đầu có mã (3 ở P18 + 3 ở P19), 5/11 chưa bắt đầu**.
++
++**Đợt 3/4 tiếp theo:** X05, X06, X07. **Đợt 4/4:** A11, X08.
++
++## Ranh giới an toàn
++
++- Không kết nối nhà cung cấp để gửi lệnh đặt đơn/hủy/refill. Không mở checkout production và không nhập dữ liệu ví từ SQL cũ.
++- Những bản ghi staging A10 không thể xuất hiện trong catalog SMM đang bán.
++- Không đóng gói `.env`, khóa bí mật, dữ liệu đã trích xuất từ SQL hoặc mã nguồn PHP SMMPANEL2.
++- P19 là bản source để tiếp tục phát triển, không phải release được nghiệm thu vận hành. Cần kiểm tra thông tin bí mật và các dependencies trong môi trường triển khai riêng.
+--- /dev/null
++++ b/docs/SMM_P19_STATUS_29.md
+@@ -0,0 +1,54 @@
++# Bảng kiểm 29 chức năng SMMPANEL2 → VNHOST V4.5.4 (P19 · Đợt 2/4)
++
++**Ngày:** 2026-11-22. Tiêu chí "hoàn thành" đòi hỏi triển khai đầy đủ và kiểm thử staging/production, không chỉ có file mã.
++
++| Trạng thái | Số lượng | Mã chức năng |
++|---|---:|---|
++| **Đã nghiệm thu đầy đủ** | **0** | — |
++| **Có mã một phần** | **24** | C01–C10, A01–A10, A12, X02–X04 |
++| **Chưa triển khai** | **5** | A11, X05–X08 |
++| **Tổng phạm vi** | **29** | C01–C10, A01–A12, X02–X08 |
++
++Đã bắt đầu **6/11** mục thuộc nhóm 11 chức năng thiếu tại P17 (đợt 1 = C10/A09/X03, đợt 2 = X04/A12/A10). **5/11** còn chưa bắt đầu. **29/29** còn cần hoàn thiện/kiểm thử để nghiệm thu.
++
++## Danh sách đối chiếu từng chức năng
++
++| Mã | Chức năng | Trạng thái P19 | Dấu vết mã nguồn | Chưa hoàn thành / điều kiện nghiệm thu |
++|---|---|---|---|---|
++| C01 | NCC SMMv2 | Một phần | `src/services/smm/provider-client.ts`; `src/models/smm-provider.model.ts` | Staging NCC, quản lý secret/khóa trong triển khai thực |
++| C02 | Đồng bộ danh mục và dịch vụ | Một phần | `src/services/smm/catalog.service.ts` | Test đồng bộ lỗi/nâng cấp, phân trang/diff và độ tin cậy NCC |
++| C03 | Giá và lợi nhuận | Một phần | `src/services/smm/pricing.service.ts`; `src/lib/smm/core.ts` | Snapshot ở giao dịch mua thật, đối chiếu chi phí |
++| C04 | Giao diện đặt đơn SMM | Một phần | `src/app/smm/page.tsx` | Mẫu đơn động và checkout thật chưa mở |
++| C05 | Thanh toán ví VNHOST | Một phần | `src/services/smm/staging-finance.service.ts`; `smm-wallet-operation.model.ts` | Chỉ QA; thiếu checkout production và DB transaction staging |
++| C06 | Trạng thái và hoàn tiền | Một phần | `src/services/smm/reconciliation.service.ts`; `status-scheduler.service.ts` | Chưa hoàn tiền tự động production, chưa tích hợp NCC đầu-cuối |
++| C07 | Hủy đơn và Refill | Một phần | `src/services/smm/aftercare.service.ts` | Mới yêu cầu nội bộ, chưa gọi cancel/refill NCC |
++| C08 | Quản trị đơn SMM | Một phần | `src/trpc/routers/admin-smm.router.ts`; `src/app/adminPanel/smm/` | Thiếu workflow admin đầy đủ và RBAC riêng |
++| C09 | API SMMv2 khách/đại lý | Một phần | `src/app/api/v2/route.ts`; `src/services/smm/api-key.service.ts` | Chỉ đọc; chưa có `add/cancel/refill` thực |
++| C10 | Báo cáo lợi nhuận, doanh thu | Một phần **(P18)** | `src/lib/smm/report.ts`; `src/services/smm/report.service.ts`; `/adminPanel/smm/reports` | Có báo cáo QA/production riêng, doanh thu sổ ví, giá vốn ước tính; chưa có chi phí NCC thực và chưa kiểm thử database |
++| A01 | Đặt lịch chạy đơn | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, chưa có scheduler chạy thật |
++| A02 | Dripfeed | Một phần | `src/services/smm/batch-preview.service.ts` | Mới xem trước, thiếu batch worker/settlement |
++| A03 | Nhiều link / bulk | Một phần | `/smm/plan` | Chưa tạo nhiều đơn hoặc giữ ngân sách production |
++| A04 | AI hỗ trợ tạo bình luận | Một phần **(P17)** | `src/services/smm/assistant.service.ts`; `/smm/assistant` | Đã có bản nháp 1–5 câu; chưa kiểm thử provider AI staging / kiểm duyệt thực |
++| A05 | Giá VIP/CTV/đại lý | Một phần | `src/models/smm-customer-tier.model.ts`; `pricing.service.ts` | Chưa kiểm chứng checkout, chống biến đổi snapshot |
++| A06 | AI Chat tư vấn SMM | Một phần **(P17)** | `src/lib/smm/ai-assistant.ts`; `/smm/assistant` | Đọc catalog công khai, chưa test AI provider thực / chính xác dữ liệu |
++| A07 | Email/Telegram đơn SMM | Một phần | `src/services/smm/notification.service.ts` | Chưa nối sự kiện production/runner gửi thật |
++| A08 | Coupon, affiliate, khuyến mãi | Một phần | `src/services/smm/catalog.service.ts` (preview coupon) | Thiếu consume/refund coupon và affiliate khi đơn thật |
++| A09 | Ticket quick replies/note/translate | Một phần **(P18)** | `src/models/ticket-admin-tool.model.ts`; `src/components/tickets/AdminTicketHelpers.tsx`; `adminTicket` router | Mẫu, ghi chú nội bộ và dịch bản nháp (opt-in); chưa nghiệm thu MongoDB/AI hoặc RBAC chi tiết |
++| A10 | Import SMMPANEL2 chọn lọc | Một phần **(P19)** | `scripts/smm-legacy-sanitize.py`; `scripts/smm-legacy-import-staging.ts`; `smm-legacy-staged-row.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| A11 | Child Panel | Chưa triển khai | Chưa có `SmmTenant` | Provisioning, phân vùng tenant/DNS/SSL |
++| A12 | API quản trị xử lý đơn thủ công | Một phần **(P19)** | `src/app/api/internal/smm/manual-orders/route.ts`; `smm-manual-review-event.model.ts` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X02 | Đa tiền tệ | Một phần | `src/services/smm/currency.service.ts`; `smm-display-rate.model.ts` | Chỉ tỷ giá hiển thị SMM, chưa hỗ trợ toàn site |
++| X03 | Đa ngôn ngữ | Một phần **(P18)** | `src/lib/smm/i18n.ts`; `src/components/smm/SmmLocaleProvider.tsx`; `src/app/smm/layout.tsx` | Việt/Anh cho danh mục, batch, AI SMM; chưa phủ toàn bộ VNHOST/admin, SEO/route locale |
++| X04 | Phân quyền admin chi tiết | Một phần **(P19)** | `src/services/smm/admin-rbac.service.ts`; `src/app/adminPanel/smm/access` | Chưa nghiệm thu MongoDB/production; phạm vi QA hoặc SMM riêng |
++| X05 | Quản lý phiên nâng cao | Chưa triển khai | VNHOST có JWT/2FA nền | Session registry, thu hồi/step-up bảo mật |
++| X06 | Menu/theme động | Chưa triển khai | Có menu cố định VNHOST, chưa có cấu hình runtime | Allowlist route, RBAC, không phá menu cũ |
++| X07 | Dọn log/UTM | Chưa triển khai | Chưa có retention+UTM riêng SMM | Dọn dữ liệu tạm không xóa ledger, quyền riêng tư |
++| X08 | Admin hỗ trợ phiên khách | Chưa triển khai | Chưa có ủy quyền phiên hỗ trợ | Chỉ xem, TTL, user consent, audit, chặn thanh toán |
++
++## Nội dung P19
++
++- **X04**: RBAC SMM có quyền và vai trò theo thao tác, nhưng chỉ trên tài khoản đã có `admin=1` và trong admin SMM. Admin cũ chưa gán vai trò vẫn mặc định OWNER. Chưa nghiệm thu DB.
++- **A12**: API xem đơn QA và tạo cờ rà soát thủ công, KHÔNG cập nhật đơn production hoặc tiền. Chưa có API xử lý hoàn chỉnh cho đơn thật.
++- **A10**: SQL sanitizer allowlist và staging quarantine. Chưa nhập dữ liệu staging thật; chưa đưa vào catalog.
++
++**Đợt 3 kế tiếp:** X05/X06/X07. **Đợt 4:** A11/X08. Các chức năng C05/C06/C07 thực tế vẫn phải tích hợp NCC và nghiệm thu MongoDB trước production.
+--- /dev/null
++++ b/docs/SMM_PHASE19_CHANGED_FILES.md
+@@ -0,0 +1,32 @@
++# P19 – Danh sách nguồn thay đổi so với P18
++
++## Sửa file hiện hữu
++
++- `.env.example` – thêm các công tắc và tên DB staging, mặc định tắt.
++- `src/trpc/routers/admin-smm.router.ts` – phân quyền theo procedure, gán vai trò.
++- `src/app/adminPanel/smm/page.tsx` – liên kết quản lý quyền SMM.
++
++## Tạo mới
++
++- `src/lib/smm/admin-rbac.ts`
++- `src/models/smm-admin-assignment.model.ts`
++- `src/services/smm/admin-rbac.service.ts`
++- `src/app/adminPanel/smm/access/page.tsx`
++- `src/lib/smm/manual-api.ts`
++- `src/models/smm-manual-review-event.model.ts`
++- `src/services/smm/manual-api.service.ts`
++- `src/app/api/internal/smm/manual-orders/route.ts`
++- `src/lib/smm/legacy-import.ts`
++- `src/models/smm-legacy-staged-row.model.ts`
++- `scripts/smm-legacy-sanitize.py`
++- `scripts/smm-legacy-import-staging.ts`
++- `tests/smm-p19-rbac.test.mjs`
++- `tests/smm-p19-manual-api.test.mjs`
++- `tests/smm-p19-legacy.test.mjs`
++- `tests/test_smm_legacy_sanitize.py`
++- `docs/SMM_IMPLEMENTATION_PHASE19_PROGRESS.md`
++- `docs/SMM_P19_STATUS_29.md`
++- `docs/SMM_PHASE19_CHANGED_FILES.md`
++- `SMM_P19_RELEASE_NOTES.md`
++
++**Tổng:** 3 file sửa, 20 file mới (có tài liệu và bộ test). Chỉ tạo bản vá và ZIP sau khi các tệp này được xác nhận.
+--- /dev/null
++++ b/scripts/smm-legacy-import-staging.ts
+@@ -0,0 +1,62 @@
++/** Explicit staging-only import of sanitized legacy catalog into QUARANTINE, not live SMM catalog.
++ * Usage: SMM_MODE=mock NODE_ENV=development SMM_LEGACY_IMPORT_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ *  SMM_LEGACY_IMPORT_STAGING_DB_NAME=vnhost_smm_staging ... \
++ *  npx tsx scripts/smm-legacy-import-staging.ts /secure/catalog.json [--dry-run|--apply|--rollback]
++ * This script NEVER imports supplier credentials, accounts, orders or wallets.
++ */
++import { readFileSync } from "node:fs"
++import mongoose from "mongoose"
++import { connectDB } from "../src/lib/db"
++import { SmmLegacyStagedRow } from "../src/models/smm-legacy-staged-row.model"
++import { canSmmLegacyStage, validateSmmLegacyCatalog } from "../src/lib/smm/legacy-import"
++
++async function main() {
++  const [path, mode = "--dry-run"] = process.argv.slice(2)
++  if (!path || !["--dry-run", "--apply", "--rollback"].includes(mode)) throw new Error("Cần đường dẫn JSON và chế độ hợp lệ")
++  const raw = readFileSync(path, { encoding: "utf8", flag: "r" })
++  if (raw.length > 2_000_000) throw new Error("Dữ liệu vượt giới hạn 2 MB")
++  const data = validateSmmLegacyCatalog(JSON.parse(raw))
++  // dry-run never connects to DB and never stores full text.
++  if (mode === "--dry-run") {
++    console.log(JSON.stringify({ mode: "dry-run", supplierLegacyId: data.supplierLegacyId,
++      categories: data.rows.filter(r=>r.kind === "category").length,
++      services: data.rows.filter(r=>r.kind === "service").length,
++      sourceSha256: data.sourceSha256 }))
++    return
++  }
++  // Strict gate before connecting, followed by independent connected DB validation.
++  const configuredDb = process.env.SMM_LEGACY_IMPORT_STAGING_DB_NAME
++  if (!canSmmLegacyStage({ nodeEnv: process.env.NODE_ENV, mode: process.env.SMM_MODE,
++    enabled: process.env.SMM_LEGACY_IMPORT_QA_ENABLED, checkout: process.env.SMM_CHECKOUT_ENABLED,
++    expectedDb: configuredDb, connectedDb: configuredDb })) throw new Error("Import staging chưa được cho phép")
++  await connectDB()
++  if (!canSmmLegacyStage({ nodeEnv: process.env.NODE_ENV, mode: process.env.SMM_MODE,
++    enabled: process.env.SMM_LEGACY_IMPORT_QA_ENABLED, checkout: process.env.SMM_CHECKOUT_ENABLED,
++    expectedDb: configuredDb, connectedDb: mongoose.connection.db?.databaseName })) throw new Error("Sai MongoDB staging")
++  const db = mongoose.connection.db
++  if (!db || !(await db.admin().command({ hello: 1 })).setName) throw new Error("Yêu cầu MongoDB replica set")
++  const indexes = await db.collection("smm_legacy_staged_rows").listIndexes().toArray()
++  if (!indexes.some(idx => idx.unique === true &&
++    Object.keys(idx.key).join(",") === "sourceSha256,supplierLegacyId,kind,legacyId")) throw new Error("Thiếu unique index cho dữ liệu staging")
++  const selector = { sourceSha256: data.sourceSha256, supplierLegacyId: data.supplierLegacyId }
++  const session = await mongoose.startSession()
++  try {
++    await session.withTransaction(async () => {
++      if (mode === "--rollback") {
++        await SmmLegacyStagedRow.deleteMany(selector).session(session)
++      } else {
++        // Insert-only: cannot overwrite a reviewed row or any live catalog item.
++        for (let i = 0; i < data.rows.length; i += 100) {
++          const batch = data.rows.slice(i, i + 100)
++          await SmmLegacyStagedRow.bulkWrite(batch.map(row => ({ updateOne: {
++            filter: { ...selector, kind: row.kind, legacyId: row.legacyId },
++            update: { $setOnInsert: { ...selector, ...row } }, upsert: true,
++          } })), { ordered: true, session })
++        }
++      }
++    }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } })
++  } finally { await session.endSession() }
++  console.log(JSON.stringify({ mode, supplierLegacyId: data.supplierLegacyId,
++    stagedRows: mode === "--rollback" ? 0 : data.rows.length, sourceSha256: data.sourceSha256 }))
++}
++main().catch(e => { console.error("Staging import blocked/failed:", e instanceof Error ? e.message : "unknown error"); process.exitCode = 1 })
+--- /dev/null
++++ b/scripts/smm-legacy-sanitize.py
+@@ -0,0 +1,221 @@
++#!/usr/bin/env python3
++"""Allowlist-only SMMPanel2 MySQL dump preview/export; never writes DB or secrets.
++
++Examples:
++  python scripts/smm-legacy-sanitize.py --source-zip /path/smmpanel2.zip --supplier-id 1
++  python scripts/smm-legacy-sanitize.py --source-zip /path/smmpanel2.zip --supplier-id 1 --out /tmp/smm-sanitized.json
++
++The output contains ONLY categories/services, NEVER users, orders, supplier API keys, or wallets.
++"""
++import argparse
++import hashlib
++import html
++import json
++import re
++import sys
++import zipfile
++from pathlib import Path
++
++ALLOWED_TABLES = ('categories', 'services')
++INSERT_RE = re.compile(r'INSERT INTO `(categories|services)`\s*\(([^)]+)\)\s*VALUES\s*', re.I)
++MAX_DUMP_BYTES = 10_000_000
++
++
++def tuples_from_values(source, start):
++    """Read MySQL escaped single-quoted scalar tuples, no evaluation, no SQL execution."""
++    pos = start
++    length = len(source)
++    while pos < length:
++        while pos < length and source[pos].isspace():
++            pos += 1
++        if pos < length and source[pos] == ';':
++            return
++        if source[pos] == ',':
++            pos += 1
++            continue
++        if source[pos] != '(':
++            raise ValueError('INSERT tuple không hợp lệ')
++        pos += 1
++        values = []
++        while True:
++            while pos < length and source[pos].isspace():
++                pos += 1
++            if pos >= length:
++                raise ValueError('SQL bị cắt')
++            if source[pos] == "'":
++                pos += 1
++                buf = []
++                while pos < length:
++                    c = source[pos]
++                    if c == '\\':
++                        pos += 1
++                        if pos >= length:
++                            raise ValueError('Escape SQL bị cắt')
++                        escaped = source[pos]
++                        buf.append({'n': '\n', 'r': '\r', 't': '\t', '0': '\x00', 'Z': '\x1a'}.get(escaped, escaped))
++                        pos += 1
++                    elif c == "'":
++                        if pos + 1 < length and source[pos + 1] == "'":
++                            buf.append("'")
++                            pos += 2
++                        else:
++                            pos += 1
++                            break
++                    else:
++                        buf.append(c)
++                        pos += 1
++                else:
++                    raise ValueError('Chuỗi SQL thiếu dấu đóng')
++                values.append(''.join(buf))
++            else:
++                end = pos
++                while end < length and source[end] not in ',)':
++                    end += 1
++                literal = source[pos:end].strip()
++                if not re.fullmatch(r'NULL|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?', literal, re.I):
++                    raise ValueError('Kiểu giá trị SQL không được hỗ trợ')
++                values.append(None if literal.upper() == 'NULL' else literal)
++                pos = end
++            while pos < length and source[pos].isspace():
++                pos += 1
++            if source[pos] == ',':
++                pos += 1
++                continue
++            if source[pos] == ')':
++                pos += 1
++                yield values
++                break
++            raise ValueError('Phân cách SQL không hợp lệ')
++    raise ValueError('INSERT SQL thiếu dấu ;')
++
++
++def read_rows(text, table):
++    result = []
++    for match in INSERT_RE.finditer(text):
++        if match.group(1).lower() != table:
++            continue
++        columns = re.findall(r'`([^`]+)`', match.group(2))
++        if len(columns) != len(set(columns)):
++            raise ValueError('SQL chứa cột trùng')
++        for row in tuples_from_values(text, match.end()):
++            if len(row) != len(columns):
++                raise ValueError(f'SQL {table} thiếu cột')
++            result.append(dict(zip(columns, row)))
++            if len(result) > 20_000:
++                raise ValueError('Số bản ghi vượt giới hạn')
++    return result
++
++
++def text_only(raw, maxlen):
++    value = html.unescape(str(raw or ''))
++    value = re.sub(r'<[^>]*>', '', value)
++    value = re.sub(r'[\x00-\x1f\x7f]', ' ', value)
++    return ' '.join(value.split())[:maxlen]
++
++
++def integer(raw, minimum, maximum):
++    s = str(raw)
++    if not re.fullmatch(r'[0-9]{1,10}', s):
++        raise ValueError('Số nguyên không hợp lệ')
++    n = int(s)
++    if not minimum <= n <= maximum:
++        raise ValueError('Số nguyên ngoài phạm vi')
++    return n
++
++
++def price_text(raw):
++    s = str(raw or '')
++    if not re.fullmatch(r'(0|[1-9][0-9]{0,11})(?:\.[0-9]{1,12})?', s):
++        raise ValueError('Giá không an toàn hoặc không phải thập phân')
++    if float(s) <= 0:
++        raise ValueError('Giá không dương')
++    return s
++
++
++def sanitize_dump(source: str, supplier_id: int):
++    raw_services = read_rows(source, 'services')
++    raw_categories = read_rows(source, 'categories')
++    services, rejects = [], 0
++    seen = set()
++    for row in raw_services:
++        try:
++            if integer(row.get('supplier_id'), 0, 999999999) != supplier_id:
++                continue
++            legacy_id = integer(row.get('id'), 1, 999999999)
++            category_id = integer(row.get('category_id'), 1, 999999999)
++            if legacy_id in seen:
++                raise ValueError('Trùng ID dịch vụ cũ')
++            name = text_only(row.get('name'), 250)
++            if not name:
++                raise ValueError('Thiếu tên dịch vụ')
++            minq, maxq = integer(row.get('min'), 1, 1_000_000_000), integer(row.get('max'), 1, 1_000_000_000)
++            if maxq < minq:
++                raise ValueError('Min > Max')
++            rate = price_text(row.get('price'))
++            services.append({ 'legacyId': legacy_id, 'categoryLegacyId': category_id,
++                'name': name, 'type': text_only(row.get('type'), 48) or 'Other',
++                'min': minq, 'max': maxq, 'ratePerThousand': rate,
++                'requiresPriceReview': True })
++            seen.add(legacy_id)
++        except ValueError:
++            rejects += 1
++    used = {row['categoryLegacyId'] for row in services}
++    categories = []
++    category_seen = set()
++    for row in raw_categories:
++        try:
++            legacy_id = integer(row.get('id'), 1, 999999999)
++            if legacy_id not in used:
++                continue
++            if legacy_id in category_seen:
++                raise ValueError('Trùng ID danh mục cũ')
++            name = text_only(row.get('name'), 120)
++            if not name:
++                raise ValueError('Thiếu tên danh mục')
++            categories.append({ 'legacyId': legacy_id, 'name': name })
++            category_seen.add(legacy_id)
++        except ValueError:
++            rejects += 1
++    # No orphaned services are ever imported.
++    valid_services = [row for row in services if row['categoryLegacyId'] in category_seen]
++    rejects += len(services) - len(valid_services)
++    return { 'format': 'vnhost-smm-catalog-v1', 'supplierLegacyId': supplier_id,
++        'categories': categories, 'services': valid_services,
++        'statistics': { 'sourceCategories': len(raw_categories), 'sourceServices': len(raw_services),
++          'selectedServices': len(valid_services), 'selectedCategories': len(categories), 'rejectedRows': rejects },
++        'safety': { 'containsAccounts': False, 'containsWallets': False, 'containsProviderSecrets': False,
++          'autoPublish': False, 'pricesRequireReview': True } }
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    group = parser.add_mutually_exclusive_group(required=True)
++    group.add_argument('--sql', type=Path)
++    group.add_argument('--source-zip', type=Path)
++    parser.add_argument('--supplier-id', type=int, required=True)
++    parser.add_argument('--out', type=Path, help='Write sanitized JSON; without --out print summary only')
++    args = parser.parse_args()
++    if not 0 <= args.supplier_id <= 999999999:
++        parser.error('Supplier ID không hợp lệ')
++    if args.source_zip:
++        with zipfile.ZipFile(args.source_zip) as z:
++            member = z.getinfo('smmv2.sql')
++            if member.file_size > MAX_DUMP_BYTES:
++                parser.error('SQL quá lớn')
++            raw = z.read(member)
++    else:
++        if args.sql.stat().st_size > MAX_DUMP_BYTES:
++            parser.error('SQL quá lớn')
++        raw = args.sql.read_bytes()
++    obj = sanitize_dump(raw.decode('utf8', 'replace'), args.supplier_id)
++    obj['sourceSha256'] = hashlib.sha256(raw).hexdigest()
++    if args.out:
++        args.out.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + '\n', encoding='utf8')
++    print(json.dumps({'sourceSha256': obj['sourceSha256'], **obj['statistics'], 'exported': bool(args.out)}, ensure_ascii=False))
++
++if __name__ == '__main__':
++    try:
++        main()
++    except (ValueError, KeyError, zipfile.BadZipFile) as exc:
++        print(f'Invalid legacy dump: {exc}', file=sys.stderr)
++        sys.exit(2)
+--- /dev/null
++++ b/src/app/adminPanel/smm/access/page.tsx
+@@ -0,0 +1,32 @@
++"use client"
++import { useState } from "react"
++import Link from "next/link"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++
++export default function SmmAccessPage() {
++  const trpc = useTRPC()
++  const assignments = useQuery(trpc.adminSmm.smmAccessAssignments.queryOptions())
++  const [userId, setUserId] = useState("")
++  const [role, setRole] = useState<"AUDITOR" | "SUPPORT" | "OPERATIONS" | "MANAGER">("AUDITOR")
++  const assign = useMutation(trpc.adminSmm.assignSmmAccess.mutationOptions({
++    onSuccess: async () => { setUserId(""); await assignments.refetch() },
++  }))
++  return <main className="mx-auto max-w-4xl space-y-4 p-6">
++    <h1 className="text-2xl font-semibold">Quyền quản trị SMM</h1>
++    <Link href="/adminPanel/smm" className="underline">Về quản trị SMM</Link>
++    <p className="text-sm text-muted-foreground">Chỉ phân quyền các quản trị viên VNHOST đã có quyền admin. Vai trò mặc định của admin chưa được gán là OWNER để bảo toàn hệ thống cũ. Chỉ OWNER có thể thay vai trò của admin khác; không thể tự thay quyền.</p>
++    <form className="flex flex-wrap items-end gap-2" onSubmit={e => { e.preventDefault(); assign.mutate({ userId, role }) }}>
++      <label className="text-sm">ID quản trị viên VNHOST<input className="mt-1 block w-64 rounded border bg-background p-2" value={userId} onChange={e=>setUserId(e.target.value)} pattern="[a-fA-F0-9]{24}" required /></label>
++      <label className="text-sm">Vai trò<select className="mt-1 block rounded border bg-background p-2" value={role} onChange={e=>setRole(e.target.value as typeof role)}>
++        <option value="AUDITOR">Kiểm toán (chỉ đọc)</option><option value="SUPPORT">Hỗ trợ</option><option value="OPERATIONS">Vận hành</option><option value="MANAGER">Quản lý SMM</option>
++      </select></label>
++      <button type="submit" className="rounded border px-4 py-2 disabled:opacity-50" disabled={assign.isPending}>Gán vai trò</button>
++    </form>
++    {(assign.error || assignments.error) && <p role="alert" className="text-destructive">{(assign.error || assignments.error)?.message}</p>}
++    <section className="space-y-2"><h2 className="font-semibold">Vai trò đã gán (tối đa 100)</h2>
++      {assignments.data?.map(a=><div key={a.userId} className="rounded border p-3 text-sm"><strong>{a.role}</strong> · {a.userId}</div>)}
++      {!assignments.data?.length && <p className="text-sm text-muted-foreground">Chưa có phân quyền riêng.</p>}
++    </section>
++  </main>
++}
+--- a/src/app/adminPanel/smm/page.tsx
++++ b/src/app/adminPanel/smm/page.tsx
+@@ -23,6 +23,7 @@
+     <header className="space-y-2"><h1 className="text-2xl font-semibold">SMM · Nhà cung cấp và danh mục</h1>
+       <p className="text-sm text-muted-foreground">Quản trị SMM độc lập. Chưa mở giao dịch thật, hoàn tiền hay gửi đơn. Chế độ hiện tại: <strong>{info?.mode ?? "đang tải"}</strong>.</p></header>
+     <nav aria-label="Quản trị SMM mở rộng" className="flex flex-wrap gap-3 text-sm">
++      <Link href="/adminPanel/smm/access" className="rounded border px-3 py-2 underline">Phân quyền Admin SMM</Link>
+       <Link href="/adminPanel/smm/reports" className="rounded border px-3 py-2 underline">Báo cáo tài chính SMM (ước tính)</Link>
+       <Link href="/adminPanel/smm/aftercare" className="rounded border px-3 py-2 underline">Duyệt yêu cầu hủy / Refill</Link>
+       <Link href="/adminPanel/smm/reconciliation" className="rounded border px-3 py-2 underline">Đối soát trạng thái NCC (chỉ đọc)</Link>
+--- /dev/null
++++ b/src/app/api/internal/smm/manual-orders/route.ts
+@@ -0,0 +1,28 @@
++/** Restricted QA-only manual-review API. No production order state changes. */
++import { NextResponse } from "next/server"
++import { smmManualApiAuthorized } from "@/lib/smm/manual-api"
++import { flagSmmManualQaReview, listSmmManualQaOrders } from "@/services/smm/manual-api.service"
++import { consumeRateLimit, mutationLimiter, composeKey } from "@/lib/rate-limit"
++export const runtime = "nodejs"
++export const dynamic = "force-dynamic"
++const noStore = { "Cache-Control": "no-store" }
++function authorized(req: Request) { return smmManualApiAuthorized(req.headers.get("authorization"), process.env.SMM_MANUAL_API_SECRET) }
++export async function GET(req: Request) {
++  if (!authorized(req)) return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401, headers: noStore })
++  try {
++    await consumeRateLimit(mutationLimiter, composeKey("smm.manual-api", "read"), "smm.manual-api")
++    return NextResponse.json({ ok: true, orders: await listSmmManualQaOrders() }, { headers: noStore })
++  } catch { return NextResponse.json({ error: "QA_DISABLED_OR_UNAVAILABLE" }, { status: 503, headers: noStore }) }
++}
++export async function POST(req: Request) {
++  if (!authorized(req)) return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401, headers: noStore })
++  try {
++    await consumeRateLimit(mutationLimiter, composeKey("smm.manual-api", "write"), "smm.manual-api")
++    const declared = Number(req.headers.get("content-length") ?? "0")
++    if (declared > 4096) return NextResponse.json({ error: "TOO_LARGE" }, { status: 413, headers: noStore })
++    const rawText = await req.text()
++    if (rawText.length > 4096) return NextResponse.json({ error: "TOO_LARGE" }, { status: 413, headers: noStore })
++    const result = await flagSmmManualQaReview(JSON.parse(rawText))
++    return NextResponse.json({ ok: true, ...result }, { headers: noStore })
++  } catch { return NextResponse.json({ error: "INVALID_REVIEW_OR_QA_DISABLED" }, { status: 400, headers: noStore }) }
++}
+--- /dev/null
++++ b/src/lib/smm/admin-rbac.ts
+@@ -0,0 +1,30 @@
++/** SMM-only permissions, never grant non-admin users VNHOST administrator access. */
++export const SMM_ADMIN_ROLES = ["OWNER", "MANAGER", "OPERATIONS", "SUPPORT", "AUDITOR"] as const
++export type SmmAdminRole = typeof SMM_ADMIN_ROLES[number]
++export const SMM_ADMIN_PERMISSIONS = [
++  "catalog.read", "catalog.write", "pricing.read", "pricing.write",
++  "orders.read", "orders.review", "aftercare.review", "reports.read",
++  "notification.read", "access.manage", "import.preview",
++] as const
++export type SmmAdminPermission = typeof SMM_ADMIN_PERMISSIONS[number]
++const rolePermissions: Record<SmmAdminRole, readonly SmmAdminPermission[]> = {
++  OWNER: SMM_ADMIN_PERMISSIONS,
++  MANAGER: SMM_ADMIN_PERMISSIONS.filter(p => p !== "access.manage"),
++  OPERATIONS: ["catalog.read", "catalog.write", "pricing.read", "orders.read", "orders.review", "aftercare.review", "notification.read"],
++  SUPPORT: ["catalog.read", "orders.read", "aftercare.review", "notification.read"],
++  AUDITOR: ["catalog.read", "pricing.read", "orders.read", "reports.read", "notification.read", "import.preview"],
++}
++/** Existing admin accounts without an explicit assignment retain pre-migration access.
++ * Scope never extends outside the existing VNHOST `admin === 1` condition. */
++export function canSmmAdminAccess(isVnhostAdmin: boolean, assignedRole: SmmAdminRole | null,
++  permission: SmmAdminPermission): boolean {
++  if (!isVnhostAdmin) return false
++  const role = assignedRole ?? "OWNER"
++  return rolePermissions[role]?.includes(permission) === true
++}
++export function canAssignSmmAdminRole(actorIsAdmin: boolean, actorRole: SmmAdminRole | null,
++  targetIsAdmin: boolean, actorUserId: string, targetUserId: string, newRole: SmmAdminRole) {
++  return actorIsAdmin && targetIsAdmin && canSmmAdminAccess(true, actorRole, "access.manage") &&
++    actorUserId !== targetUserId && newRole !== "OWNER" && SMM_ADMIN_ROLES.includes(newRole)
++}
++export function smmAdminRolePermissions(role: SmmAdminRole) { return [...(rolePermissions[role] ?? [])] }
+--- /dev/null
++++ b/src/lib/smm/legacy-import.ts
+@@ -0,0 +1,59 @@
++/** Pure schema and gate validation for a sanitized, allowlist-only SMMPANEL2 export. */
++import { decimalUnits, normalServiceType } from "./core"
++export function canSmmLegacyStage(config: { nodeEnv?: string; mode?: string; enabled?: string;
++  checkout?: string; expectedDb?: string; connectedDb?: string }) {
++  return config.nodeEnv === "development" && config.mode === "mock" &&
++    config.enabled === "STAGING_ONLY_I_ACCEPT" && config.checkout === "false" &&
++    typeof config.expectedDb === "string" &&
++    /(?:^|[_-])(staging|sandbox|test|qa)(?:$|[_-])/i.test(config.expectedDb) &&
++    config.expectedDb === config.connectedDb
++}
++export interface SmmLegacyStagedInput {
++  sourceSha256: string; supplierLegacyId: number
++  rows: Array<{ kind: "category" | "service"; legacyId: number;
++    categoryLegacyId?: number; name: string; type?: string; ratePerThousand?: string;
++    min?: number; max?: number; status: "REVIEW" }>
++}
++export function validateSmmLegacyCatalog(raw: unknown): SmmLegacyStagedInput {
++  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Định dạng dữ liệu không hợp lệ")
++  const obj = raw as Record<string, unknown>
++  const exportKeys = new Set(["format", "supplierLegacyId", "categories", "services", "statistics", "safety", "sourceSha256"])
++  if (Object.keys(obj).some(key => !exportKeys.has(key))) throw new Error("Dữ liệu export chứa trường không cho phép")
++  if (obj.format !== "vnhost-smm-catalog-v1" || typeof obj.sourceSha256 !== "string" ||
++    !/^[a-f0-9]{64}$/.test(obj.sourceSha256) || !Number.isSafeInteger(obj.supplierLegacyId) ||
++    (obj.supplierLegacyId as number) < 0 || !Array.isArray(obj.categories) || !Array.isArray(obj.services) ||
++    obj.categories.length > 1000 || obj.services.length > 2000) throw new Error("Export SMM không hợp lệ")
++  const supplierLegacyId = obj.supplierLegacyId as number
++  const rows: SmmLegacyStagedInput["rows"] = []
++  const categoryIds = new Set<number>()
++  const serviceIds = new Set<number>()
++  const validId = (v: unknown) => Number.isSafeInteger(v) && (v as number) > 0 && (v as number) <= 999999999
++  const safeName = (v: unknown, max: number) => typeof v === "string" && v.length >= 1 && v.length <= max &&
++    v.trim() === v && !/[<>\x00-\x1f]/.test(v)
++  for (const item of obj.categories) {
++    if (!item || typeof item !== "object") throw new Error("Danh mục không hợp lệ")
++    const c = item as Record<string, unknown>
++    if (Object.keys(c).some(key => !["legacyId", "name"].includes(key))) throw new Error("Danh mục có trường lạ")
++    if (!validId(c.legacyId) || categoryIds.has(c.legacyId as number) || !safeName(c.name, 120)) throw new Error("Danh mục trùng hoặc không hợp lệ")
++    categoryIds.add(c.legacyId as number)
++    rows.push({ kind: "category", legacyId: c.legacyId as number, name: c.name as string, status: "REVIEW" })
++  }
++  for (const item of obj.services) {
++    if (!item || typeof item !== "object") throw new Error("Dịch vụ không hợp lệ")
++    const s = item as Record<string, unknown>
++    if (Object.keys(s).some(key => !["legacyId", "categoryLegacyId", "name", "type", "ratePerThousand", "min", "max", "requiresPriceReview"].includes(key))) throw new Error("Dịch vụ có trường lạ")
++    if (s.requiresPriceReview !== true) throw new Error("Giá chưa đánh dấu cần kiểm duyệt")
++    if (!validId(s.legacyId) || serviceIds.has(s.legacyId as number) ||
++      !categoryIds.has(s.categoryLegacyId as number) || !safeName(s.name, 250) ||
++      typeof s.type !== "string" || s.type.length > 48 ||
++      typeof s.ratePerThousand !== "string" ||
++      !/^(0|[1-9][0-9]{0,11})(\.[0-9]{1,12})?$/.test(s.ratePerThousand) ||
++      !Number.isSafeInteger(s.min) || !Number.isSafeInteger(s.max) || (s.min as number) < 1 || (s.max as number) > 1_000_000_000 || (s.min as number) > (s.max as number)) throw new Error("Dịch vụ không hợp lệ")
++    if (decimalUnits(s.ratePerThousand) === 0n) throw new Error("Giá không hợp lệ")
++    serviceIds.add(s.legacyId as number)
++    rows.push({ kind: "service", legacyId: s.legacyId as number, categoryLegacyId: s.categoryLegacyId as number,
++      name: s.name as string, type: normalServiceType(s.type), ratePerThousand: s.ratePerThousand,
++      min: s.min as number, max: s.max as number, status: "REVIEW" })
++  }
++  return { sourceSha256: obj.sourceSha256, supplierLegacyId, rows }
++}
+--- /dev/null
++++ b/src/lib/smm/manual-api.ts
+@@ -0,0 +1,29 @@
++/** Pure security boundary for the *QA-only* SMM manual review API. */
++import { createHash, timingSafeEqual } from "node:crypto"
++export function smmManualApiEnabled(config: {
++  nodeEnv?: string; mode?: string; enabled?: string; checkout?: string;
++  expectedDb?: string; connectedDb?: string
++}) {
++  return config.nodeEnv === "development" && config.mode === "mock" &&
++    config.enabled === "STAGING_ONLY_I_ACCEPT" && config.checkout === "false" &&
++    typeof config.expectedDb === "string" &&
++    /(?:^|[_-])(staging|sandbox|test|qa)(?:$|[_-])/i.test(config.expectedDb) &&
++    config.expectedDb === config.connectedDb
++}
++export function smmManualApiAuthorized(authHeader: string | null, secret: string | undefined) {
++  if (!secret || secret.length < 32 || !/^[\x21-\x7e]+$/.test(secret)) return false
++  if (!authHeader?.startsWith("Bearer ")) return false
++  const token = authHeader.slice(7)
++  if (token.length < 32 || token.length > 256) return false
++  return timingSafeEqual(createHash("sha256").update(token).digest(), createHash("sha256").update(secret).digest())
++}
++export function validateSmmManualReview(input: unknown) {
++  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Dữ liệu không hợp lệ")
++  const body = input as Record<string, unknown>
++  if (Object.keys(body).some(k => !["orderId", "requestId", "note"].includes(k))) throw new Error("Trường không được hỗ trợ")
++  const { orderId, requestId, note } = body
++  if (typeof orderId !== "string" || !/^[0-9a-f]{24}$/i.test(orderId)) throw new Error("Mã đơn không hợp lệ")
++  if (typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{12,80}$/.test(requestId)) throw new Error("Mã yêu cầu không hợp lệ")
++  if (typeof note !== "string" || note.trim().length < 5 || note.trim().length > 500 || /[\x00-\x08\x0b-\x1f]/.test(note)) throw new Error("Ghi chú không hợp lệ")
++  return { orderId, requestId, note: note.trim() }
++}
+--- /dev/null
++++ b/src/models/smm-admin-assignment.model.ts
+@@ -0,0 +1,16 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++import { SMM_ADMIN_ROLES, type SmmAdminRole } from "@/lib/smm/admin-rbac"
++/** Grants ONLY restrict already-existing VNHOST admins; never elevate regular users. */
++export interface ISmmAdminAssignment extends Document {
++  userId: mongoose.Types.ObjectId
++  role: SmmAdminRole
++  assignedBy: mongoose.Types.ObjectId
++  updatedAt: Date
++}
++const schema = new Schema<ISmmAdminAssignment>({
++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true, unique: true },
++  role: { type: String, enum: SMM_ADMIN_ROLES, required: true },
++  assignedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
++}, { timestamps: true, collection: "smm_admin_assignments" })
++export const SmmAdminAssignment = registerModel<ISmmAdminAssignment>("SmmAdminAssignment", schema)
+--- /dev/null
++++ b/src/models/smm-legacy-staged-row.model.ts
+@@ -0,0 +1,31 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++/** Quarantine-only legacy catalog data. Never join into storefront listings. */
++export interface ISmmLegacyStagedRow extends Document {
++  sourceSha256: string
++  supplierLegacyId: number
++  kind: "category" | "service"
++  legacyId: number
++  categoryLegacyId?: number
++  name: string
++  type?: string
++  ratePerThousand?: string
++  min?: number
++  max?: number
++  status: "REVIEW"
++}
++const schema = new Schema<ISmmLegacyStagedRow>({
++  sourceSha256: { type: String, required: true, match: /^[a-f0-9]{64}$/ },
++  supplierLegacyId: { type: Number, required: true, min: 0 },
++  kind: { type: String, enum: ["category", "service"], required: true },
++  legacyId: { type: Number, required: true, min: 1 },
++  categoryLegacyId: { type: Number, min: 1 },
++  name: { type: String, required: true, maxlength: 250 },
++  type: { type: String, maxlength: 48 },
++  ratePerThousand: { type: String, maxlength: 32 },
++  min: { type: Number, min: 1 },
++  max: { type: Number, min: 1 },
++  status: { type: String, enum: ["REVIEW"], default: "REVIEW" },
++}, { timestamps: true, collection: "smm_legacy_staged_rows" })
++schema.index({ sourceSha256: 1, supplierLegacyId: 1, kind: 1, legacyId: 1 }, { unique: true })
++export const SmmLegacyStagedRow = registerModel<ISmmLegacyStagedRow>("SmmLegacyStagedRow", schema)
+--- /dev/null
++++ b/src/models/smm-manual-review-event.model.ts
+@@ -0,0 +1,18 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++/** Immutable QA-only manual review request. NO canonical order or wallet modification. */
++export interface ISmmManualReviewEvent extends Document {
++  orderId: mongoose.Types.ObjectId
++  requestId: string
++  note: string
++  action: "FLAG_FOR_REVIEW"
++  createdAt: Date
++}
++const schema = new Schema<ISmmManualReviewEvent>({
++  orderId: { type: Schema.Types.ObjectId, ref: "SmmOrder", required: true, index: true },
++  requestId: { type: String, required: true, maxlength: 80 },
++  note: { type: String, required: true, maxlength: 500 },
++  action: { type: String, enum: ["FLAG_FOR_REVIEW"], required: true },
++}, { timestamps: { createdAt: true, updatedAt: false }, collection: "smm_manual_review_events" })
++schema.index({ orderId: 1, requestId: 1 }, { unique: true })
++export const SmmManualReviewEvent = registerModel<ISmmManualReviewEvent>("SmmManualReviewEvent", schema)
+--- /dev/null
++++ b/src/services/smm/admin-rbac.service.ts
+@@ -0,0 +1,43 @@
++import { TRPCError } from "@trpc/server"
++import { Types } from "mongoose"
++import { connectDB } from "@/lib/db"
++import { User } from "@/models/user.model"
++import { SmmAdminAssignment } from "@/models/smm-admin-assignment.model"
++import { canAssignSmmAdminRole, canSmmAdminAccess, type SmmAdminPermission, type SmmAdminRole } from "@/lib/smm/admin-rbac"
++const idPattern = /^[a-f0-9]{24}$/i
++function oid(id: string) { if (!idPattern.test(id)) throw new TRPCError({ code: "BAD_REQUEST", message: "ID không hợp lệ" }); return new Types.ObjectId(id) }
++
++/** RBAC only restricts existing administrators. No changes to any other VNHOST route. */
++export async function assertSmmAdminPermission(userId: string, permission: SmmAdminPermission) {
++  await connectDB()
++  const [user, assignment] = await Promise.all([
++    User.findById(oid(userId)).select("admin banned").lean(),
++    SmmAdminAssignment.findOne({ userId: oid(userId) }).select("role").lean(),
++  ])
++  if (user?.admin !== 1 || user.banned === 1 || !canSmmAdminAccess(true, assignment?.role ?? null, permission)) {
++    throw new TRPCError({ code: "FORBIDDEN", message: "Bạn không có quyền SMM phù hợp" })
++  }
++  return { role: assignment?.role ?? "OWNER" }
++}
++
++export async function listSmmAdminAssignments(actorId: string) {
++  await assertSmmAdminPermission(actorId, "access.manage")
++  const assignments = await SmmAdminAssignment.find().sort({ updatedAt: -1 }).limit(100).lean()
++  return assignments.map(a => ({ userId: String(a.userId), role: a.role,
++    assignedBy: String(a.assignedBy), updatedAt: a.updatedAt }))
++}
++
++/** Explicit role assignment; cannot promote non-admins or assign/modify oneself. */
++export async function assignSmmAdminRole(actorId: string, targetId: string, role: SmmAdminRole) {
++  const { role: actorRole } = await assertSmmAdminPermission(actorId, "access.manage")
++  await connectDB()
++  const target = await User.findById(oid(targetId)).select("admin banned").lean()
++  if (!canAssignSmmAdminRole(true, actorRole, target?.admin === 1 && target.banned !== 1,
++    actorId, targetId, role)) {
++    throw new TRPCError({ code: "FORBIDDEN", message: "Không được gán vai trò SMM cho tài khoản này" })
++  }
++  const record = await SmmAdminAssignment.findOneAndUpdate({ userId: oid(targetId) },
++    { $set: { role, assignedBy: oid(actorId) } }, { upsert: true, new: true, runValidators: true })
++  if (!record) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Không lưu được vai trò" })
++  return { userId: String(record.userId), role: record.role }
++}
+--- /dev/null
++++ b/src/services/smm/manual-api.service.ts
+@@ -0,0 +1,51 @@
++import mongoose, { Types } from "mongoose"
++import { connectDB } from "@/lib/db"
++import { SmmOrder } from "@/models/smm-order.model"
++import { SmmManualReviewEvent } from "@/models/smm-manual-review-event.model"
++import { smmManualApiEnabled, validateSmmManualReview } from "@/lib/smm/manual-api"
++/** QA ONLY: no supplier API, User model, or wallet dependency. */
++export async function assertSmmManualQaGate() {
++  // Reject unsafe configurations BEFORE connecting to any database.
++  if (process.env.NODE_ENV !== "development" || process.env.SMM_MODE !== "mock" ||
++    process.env.SMM_MANUAL_API_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++    process.env.SMM_CHECKOUT_ENABLED !== "false" ||
++    !/(?:^|[_-])(staging|sandbox|test|qa)(?:$|[_-])/i.test(process.env.SMM_MANUAL_API_STAGING_DB_NAME ?? "")) {
++    throw new Error("Manual API chỉ chạy ở staging được xác nhận")
++  }
++  await connectDB()
++  if (!smmManualApiEnabled({ nodeEnv: process.env.NODE_ENV, mode: process.env.SMM_MODE,
++    enabled: process.env.SMM_MANUAL_API_ENABLED, checkout: process.env.SMM_CHECKOUT_ENABLED,
++    expectedDb: process.env.SMM_MANUAL_API_STAGING_DB_NAME,
++    connectedDb: mongoose.connection.db?.databaseName })) throw new Error("Không được gọi manual API trên database này")
++}
++export async function listSmmManualQaOrders() {
++  await assertSmmManualQaGate()
++  const docs = await SmmOrder.find({ qaSandbox: true }).select("_id status quantity reservedVnd chargedVnd refundedVnd")
++    .sort({ createdAt: -1 }).limit(30).lean()
++  return docs.map(o => ({ orderId: String(o._id), status: o.status, quantity: o.quantity,
++    reservedVnd: o.reservedVnd, chargedVnd: o.chargedVnd, refundedVnd: o.refundedVnd }))
++}
++export async function flagSmmManualQaReview(raw: unknown) {
++  await assertSmmManualQaGate()
++  const input = validateSmmManualReview(raw)
++  const orderId = new Types.ObjectId(input.orderId)
++  const order = await SmmOrder.findOne({ _id: orderId, qaSandbox: true }).select("_id").lean()
++  if (!order) throw new Error("Không tìm thấy đơn QA")
++  const filter = { orderId, requestId: input.requestId }
++  // Idempotent only for identical replay. Any mismatch with same requestId is a conflict.
++  const previous = await SmmManualReviewEvent.findOne(filter).lean()
++  if (previous) {
++    if (previous.note !== input.note) throw new Error("requestId đã dùng với nội dung khác")
++    return { id: String(previous._id), action: previous.action, idempotent: true }
++  }
++  try {
++    const created = await SmmManualReviewEvent.create({ ...filter, note: input.note, action: "FLAG_FOR_REVIEW" })
++    return { id: String(created._id), action: created.action, idempotent: false }
++  } catch (err) {
++    if ((err as { code?: number }).code === 11000) {
++      const existing = await SmmManualReviewEvent.findOne(filter).lean()
++      if (existing?.note === input.note) return { id: String(existing._id), action: existing.action, idempotent: true }
++    }
++    throw err
++  }
++}
+--- a/src/trpc/routers/admin-smm.router.ts
++++ b/src/trpc/routers/admin-smm.router.ts
+@@ -1,4 +1,5 @@
+ import { z } from "zod"
++import { assertSmmAdminPermission, assignSmmAdminRole, listSmmAdminAssignments } from "@/services/smm/admin-rbac.service"
+ import { getSmmAdminReport } from "@/services/smm/report.service"
+ import { createTRPCRouter, adminProcedure } from "../init"
+ import { consumeRateLimit, mutationLimiter, composeKey } from "@/lib/rate-limit"
+@@ -16,18 +17,18 @@
+ const currency = z.enum(["USD", "VND"])
+ const price = z.string().trim().regex(/^(0|[1-9][0-9]{0,11})(\.[0-9]{1,12})?$/)
+ export const adminSmmRouter = createTRPCRouter({
+-  info: adminProcedure.query(() => ({ mode: smmMode(process.env.SMM_MODE), checkoutEnabled: false as const, statusReconciliationEnabled: process.env.SMM_MODE === "live" && process.env.SMM_STATUS_RECONCILIATION_ENABLED === "true" && process.env.SMM_CHECKOUT_ENABLED === "false", statusSchedulerEnabled: process.env.SMM_MODE === "live" && process.env.SMM_STATUS_RECONCILIATION_ENABLED === "true" && process.env.SMM_CHECKOUT_ENABLED === "false" && process.env.SMM_STATUS_SCHEDULER_ENABLED === "true", aftercareRequestsEnabled: process.env.SMM_MODE === "live" && process.env.SMM_AFTERCARE_REQUESTS_ENABLED === "true" })),
+-  financeReport: adminProcedure.input(z.object({ days: z.union([z.literal(7), z.literal(30), z.literal(90)]).default(30),
++  info: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.read"); return next({ ctx }) }).query(() => ({ mode: smmMode(process.env.SMM_MODE), checkoutEnabled: false as const, statusReconciliationEnabled: process.env.SMM_MODE === "live" && process.env.SMM_STATUS_RECONCILIATION_ENABLED === "true" && process.env.SMM_CHECKOUT_ENABLED === "false", statusSchedulerEnabled: process.env.SMM_MODE === "live" && process.env.SMM_STATUS_RECONCILIATION_ENABLED === "true" && process.env.SMM_CHECKOUT_ENABLED === "false" && process.env.SMM_STATUS_SCHEDULER_ENABLED === "true", aftercareRequestsEnabled: process.env.SMM_MODE === "live" && process.env.SMM_AFTERCARE_REQUESTS_ENABLED === "true" })),
++  financeReport: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "reports.read"); return next({ ctx }) }).input(z.object({ days: z.union([z.literal(7), z.literal(30), z.literal(90)]).default(30),
+     dataScope: z.enum(["qa", "production"]).default("production") }).strict())
+     .query(async ({ ctx, input }) => {
+       await consumeRateLimit(mutationLimiter, composeKey("admin.smm.financial-report", String(ctx.user._id)), "admin.smm.financial-report")
+       return getSmmAdminReport(input)
+     }),
+-  providers: adminProcedure.query(() => adminListSmmProviders()),
+-  notificationOutboxSummary: adminProcedure.query(() => adminSmmNotificationOutboxSummary()),
+-  reconciliationOrders: adminProcedure.query(() => listSmmReconciliationOrders()),
+-  aftercareRequests: adminProcedure.query(() => adminListSmmAftercare()),
+-  reviewAftercare: adminProcedure.input(z.object({ requestId: id,
++  providers: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.read"); return next({ ctx }) }).query(() => adminListSmmProviders()),
++  notificationOutboxSummary: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "notification.read"); return next({ ctx }) }).query(() => adminSmmNotificationOutboxSummary()),
++  reconciliationOrders: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "orders.read"); return next({ ctx }) }).query(() => listSmmReconciliationOrders()),
++  aftercareRequests: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "orders.read"); return next({ ctx }) }).query(() => adminListSmmAftercare()),
++  reviewAftercare: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "aftercare.review"); return next({ ctx }) }).input(z.object({ requestId: id,
+     decision: z.enum(["APPROVED", "DECLINED"]), adminNote: z.string().trim().min(3).max(500) }).strict())
+     .mutation(async ({ ctx, input }) => {
+       await consumeRateLimit(mutationLimiter, composeKey("admin.smm.aftercare", String(ctx.user._id)), "admin.smm.aftercare")
+@@ -35,9 +36,9 @@
+       await insertLog({ userId: ctx.user._id, action: `SMM: duyệt nội bộ ${result.id} -> ${result.status}`, ip: ctx.ip }).catch(() => {})
+       return result
+     }),
+-  reconciliationObservations: adminProcedure.input(z.object({ orderId: id }).strict())
++  reconciliationObservations: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "orders.read"); return next({ ctx }) }).input(z.object({ orderId: id }).strict())
+     .query(({ input }) => listSmmOrderObservations(input.orderId)),
+-  pollProviderStatus: adminProcedure.input(z.object({ orderId: id }).strict())
++  pollProviderStatus: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "orders.review"); return next({ ctx }) }).input(z.object({ orderId: id }).strict())
+     .mutation(async ({ ctx, input }) => {
+       await consumeRateLimit(mutationLimiter, composeKey("admin.smm.poll-status", String(ctx.user._id)), "poll-status")
+       const result = await adminPollSmmOrderStatus(input.orderId)
+@@ -45,15 +46,15 @@
+         action: `SMM: quan sát trạng thái NCC đơn ${input.orderId} (${result.upstreamStatus})`, ip: ctx.ip }).catch(() => {})
+       return result
+     }),
+-  displayRates: adminProcedure.query(() => listSmmDisplayRates(true)),
+-  setDisplayRate: adminProcedure.input(z.object({ currency: z.enum(SMM_DISPLAY_CURRENCIES),
++  displayRates: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "pricing.read"); return next({ ctx }) }).query(() => listSmmDisplayRates(true)),
++  setDisplayRate: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "pricing.write"); return next({ ctx }) }).input(z.object({ currency: z.enum(SMM_DISPLAY_CURRENCIES),
+     fxVndPerCurrency: price, enabled: z.boolean() }).strict()).mutation(async ({ ctx, input }) => {
+     await consumeRateLimit(mutationLimiter, composeKey("admin.smm.display-rate", String(ctx.user._id)), "display-rate")
+     const result = await adminSetSmmDisplayRate(input, String(ctx.user._id))
+     await insertLog({ userId: ctx.user._id, action: `SMM: cập nhật tỷ giá ${input.currency}`, ip: ctx.ip }).catch(() => {})
+     return result
+   }),
+-  setTierDiscounts: adminProcedure.input(z.object({ id,
++  setTierDiscounts: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "pricing.write"); return next({ ctx }) }).input(z.object({ id,
+     vipDiscountBps: z.number().int().min(0).max(1000000),
+     ctvDiscountBps: z.number().int().min(0).max(1000000),
+     agencyDiscountBps: z.number().int().min(0).max(1000000) }).strict())
+@@ -64,15 +65,15 @@
+       await insertLog({ userId: ctx.user._id, action: `SMM: cập nhật giá theo hạng NCC ${providerId}`, ip: ctx.ip }).catch(() => {})
+       return result
+     }),
+-  assignCustomerTier: adminProcedure.input(z.object({ userId: id, tier: z.enum(SMM_CUSTOMER_TIERS) }).strict())
++  assignCustomerTier: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "pricing.write"); return next({ ctx }) }).input(z.object({ userId: id, tier: z.enum(SMM_CUSTOMER_TIERS) }).strict())
+     .mutation(async ({ ctx, input }) => {
+       await consumeRateLimit(mutationLimiter, composeKey("admin.smm.assign-tier", String(ctx.user._id)), "assign-tier")
+       const result = await adminSetUserSmmTier(input.userId, input.tier, String(ctx.user._id))
+       await insertLog({ userId: ctx.user._id, action: `SMM: gán hạng ${input.tier} cho ${input.userId}`, ip: ctx.ip }).catch(() => {})
+       return result
+     }),
+-  services: adminProcedure.query(() => adminListSmmServices()),
+-  createProvider: adminProcedure.input(z.object({ name: z.string().trim().min(2).max(120),
++  services: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.read"); return next({ ctx }) }).query(() => adminListSmmServices()),
++  createProvider: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.write"); return next({ ctx }) }).input(z.object({ name: z.string().trim().min(2).max(120),
+     endpoint: z.string().url().max(500), apiKey: z.string().min(8).max(500), currency,
+     fxVndPerCurrency: price, markupBps: z.number().int().min(0).max(1000000).default(2000) }).strict())
+     .mutation(async ({ ctx, input }) => {
+@@ -81,7 +82,7 @@
+       await insertLog({ userId: ctx.user._id, action: `SMM: thêm NCC ID ${result.id} (tắt)`, ip: ctx.ip }).catch(() => {})
+       return result
+     }),
+-  updateProvider: adminProcedure.input(z.object({ id, name: z.string().trim().min(2).max(120).optional(),
++  updateProvider: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.write"); return next({ ctx }) }).input(z.object({ id, name: z.string().trim().min(2).max(120).optional(),
+     enabled: z.boolean().optional(), apiKey: z.string().min(8).max(500).optional(), currency: currency.optional(),
+     fxVndPerCurrency: price.optional(), markupBps: z.number().int().min(0).max(1000000).optional() }).strict())
+     .mutation(async ({ ctx, input }) => {
+@@ -91,20 +92,33 @@
+       await insertLog({ userId: ctx.user._id, action: `SMM: cập nhật NCC ID ${providerId}`, ip: ctx.ip }).catch(() => {})
+       return result
+     }),
+-  testConnection: adminProcedure.input(z.object({ id }).strict()).mutation(async ({ ctx, input }) => {
++  testConnection: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.write"); return next({ ctx }) }).input(z.object({ id }).strict()).mutation(async ({ ctx, input }) => {
+     await consumeRateLimit(mutationLimiter, composeKey("admin.smm.test", String(ctx.user._id)), "test")
+     return adminTestSmmProvider(input.id)
+   }),
+-  sync: adminProcedure.input(z.object({ id }).strict()).mutation(async ({ ctx, input }) => {
++  sync: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.write"); return next({ ctx }) }).input(z.object({ id }).strict()).mutation(async ({ ctx, input }) => {
+     await consumeRateLimit(mutationLimiter, composeKey("admin.smm.sync", String(ctx.user._id)), "sync")
+     const result = await adminSyncSmmProvider(input.id)
+     await insertLog({ userId: ctx.user._id, action: `SMM: đồng bộ ${result.processed} dịch vụ NCC ${input.id}`, ip: ctx.ip }).catch(() => {})
+     return result
+   }),
+-  visibility: adminProcedure.input(z.object({ id, visible: z.boolean() }).strict()).mutation(async ({ ctx, input }) => {
++  visibility: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.write"); return next({ ctx }) }).input(z.object({ id, visible: z.boolean() }).strict()).mutation(async ({ ctx, input }) => {
+     await consumeRateLimit(mutationLimiter, composeKey("admin.smm.visibility", String(ctx.user._id)), "visibility")
+     const result = await adminSetSmmVisibility(input.id, input.visible)
+     await insertLog({ userId: ctx.user._id, action: `SMM: ${input.visible ? "duyệt" : "ẩn"} dịch vụ ${input.id}`, ip: ctx.ip }).catch(() => {})
+     return result
+   }),
++  smmAccessAssignments: adminProcedure.use(async ({ ctx, next }) => {
++    await assertSmmAdminPermission(String(ctx.user._id), "access.manage"); return next({ ctx })
++  }).query(({ ctx }) => listSmmAdminAssignments(String(ctx.user._id))),
++  assignSmmAccess: adminProcedure.use(async ({ ctx, next }) => {
++    await assertSmmAdminPermission(String(ctx.user._id), "access.manage"); return next({ ctx })
++  }).input(z.object({ userId: id, role: z.enum(["MANAGER", "OPERATIONS", "SUPPORT", "AUDITOR"]) }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.access", String(ctx.user._id)), "access")
++      const result = await assignSmmAdminRole(String(ctx.user._id), input.userId, input.role)
++      await insertLog({ userId: ctx.user._id, action: `SMM RBAC: ${input.userId} => ${input.role}`, ip: ctx.ip }).catch(() => {})
++      return result
++    }),
++
+ })
+--- /dev/null
++++ b/tests/smm-p19-legacy.test.mjs
+@@ -0,0 +1,35 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { canSmmLegacyStage, validateSmmLegacyCatalog } from "../src/lib/smm/legacy-import.ts"
++const source = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++const sample = { format: "vnhost-smm-catalog-v1", sourceSha256: "b".repeat(64), supplierLegacyId: 2,
++  categories: [{ legacyId: 1, name: "Tương tác" }],
++  services: [{ legacyId: 3, categoryLegacyId: 1, name: "Kiểm thử", type: "Default", ratePerThousand: "0.4", min: 100, max: 1000000000, requiresPriceReview: true }],
++}
++test("A10 validates export and always quarantines catalog rows", () => {
++  const out = validateSmmLegacyCatalog(sample)
++  assert.equal(out.rows.length, 2)
++  assert.ok(out.rows.every(x => x.status === "REVIEW"))
++  assert.equal(out.rows[1].ratePerThousand, "0.4")
++  assert.equal(out.rows[1].max, 1000000000)
++})
++test("A10 rejects surprise secrets, malformed categories and price", () => {
++  assert.throws(() => validateSmmLegacyCatalog({ ...sample, users: [{ token: "xxx" }] }))
++  assert.throws(() => validateSmmLegacyCatalog({ ...sample, services: [{ ...sample.services[0], api_key: "xxx" }] }))
++  assert.throws(() => validateSmmLegacyCatalog({ ...sample, services: [{ ...sample.services[0], ratePerThousand: "-1" }] }))
++  assert.throws(() => validateSmmLegacyCatalog({ ...sample, services: [{ ...sample.services[0], categoryLegacyId: 5 }] }))
++})
++test("A10 import cannot run against production database", () => {
++  const safe = { nodeEnv: "development", mode: "mock", enabled: "STAGING_ONLY_I_ACCEPT", checkout: "false", expectedDb: "qa_catalog", connectedDb: "qa_catalog" }
++  assert.equal(canSmmLegacyStage(safe), true)
++  assert.equal(canSmmLegacyStage({ ...safe, connectedDb: "prod" }), false)
++  assert.equal(canSmmLegacyStage({ ...safe, nodeEnv: "production" }), false)
++  assert.equal(canSmmLegacyStage({ ...safe, checkout: "true" }), false)
++})
++test("A10 importer does not write live catalog or user/wallet models", () => {
++  const script = source("scripts/smm-legacy-import-staging.ts")
++  assert.match(script, /SmmLegacyStagedRow/)
++  assert.doesNotMatch(script, /SmmService|SmmCategory|User\.update|SmmOrder/)
++  assert.match(source(".env.example"), /SMM_LEGACY_IMPORT_QA_ENABLED=false/)
++})
+--- /dev/null
++++ b/tests/smm-p19-manual-api.test.mjs
+@@ -0,0 +1,34 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { smmManualApiEnabled, smmManualApiAuthorized, validateSmmManualReview } from "../src/lib/smm/manual-api.ts"
++const source = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++const safe = { nodeEnv: "development", mode: "mock", enabled: "STAGING_ONLY_I_ACCEPT", checkout: "false", expectedDb: "vnhost_staging", connectedDb: "vnhost_staging" }
++
++test("A12 QA-only gate rejects production, wrong DB, and checkout-enabled", () => {
++  assert.equal(smmManualApiEnabled(safe), true)
++  assert.equal(smmManualApiEnabled({ ...safe, nodeEnv: "production" }), false)
++  assert.equal(smmManualApiEnabled({ ...safe, connectedDb: "vnhost_prod" }), false)
++  assert.equal(smmManualApiEnabled({ ...safe, checkout: "true" }), false)
++})
++test("A12 bearer secret authentication rejects malformed or weak tokens", () => {
++  const secret = "a-very-long-manual-api-secret-for-qa-only!"
++  assert.equal(smmManualApiAuthorized(`Bearer ${secret}`, secret), true)
++  assert.equal(smmManualApiAuthorized(`Bearer ${secret}x`, secret), false)
++  assert.equal(smmManualApiAuthorized(secret, secret), false)
++  assert.equal(smmManualApiAuthorized(`Bearer ${secret}`, "abc"), false)
++})
++test("A12 strict manual review input and idempotency keys", () => {
++  const base = { orderId: "a".repeat(24), requestId: "manual-request-003", note: "Cần kiểm tra trạng thái NCC" }
++  assert.deepEqual(validateSmmManualReview(base), base)
++  assert.throws(() => validateSmmManualReview({ ...base, refundedVnd: 10 }))
++  assert.throws(() => validateSmmManualReview({ ...base, requestId: "short" }))
++  assert.throws(() => validateSmmManualReview({ ...base, orderId: "bad" }))
++})
++test("A12 endpoint has no direct financial or provider mutation", () => {
++  const service = source("src/services/smm/manual-api.service.ts")
++  assert.match(service, /qaSandbox: true/)
++  assert.doesNotMatch(service, /balance\.service|callSmmProvider|from\s+["\x27]@\/models\/user\.model|chargedVnd:\s*\d+[\s,}]*\}/)
++  assert.match(source("src/app/api/internal/smm/manual-orders/route.ts"), /smmManualApiAuthorized/)
++  assert.match(source(".env.example"), /SMM_MANUAL_API_ENABLED=false/)
++})
+--- /dev/null
++++ b/tests/smm-p19-rbac.test.mjs
+@@ -0,0 +1,36 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { canSmmAdminAccess, canAssignSmmAdminRole, smmAdminRolePermissions } from "../src/lib/smm/admin-rbac.ts"
++const source = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
++
++test("X04 denies SMM permissions to non-admin regardless of role", () => {
++  assert.equal(canSmmAdminAccess(false, "OWNER", "access.manage"), false)
++  assert.equal(canSmmAdminAccess(false, "OPERATIONS", "orders.review"), false)
++})
++test("X04 existing VNHOST admins stay compatible without explicit assignment", () => {
++  assert.equal(canSmmAdminAccess(true, null, "catalog.write"), true)
++  assert.equal(canSmmAdminAccess(true, null, "access.manage"), true)
++})
++test("X04 delegated roles are least privilege and fail closed", () => {
++  assert.equal(canSmmAdminAccess(true, "AUDITOR", "reports.read"), true)
++  assert.equal(canSmmAdminAccess(true, "AUDITOR", "catalog.write"), false)
++  assert.equal(canSmmAdminAccess(true, "SUPPORT", "aftercare.review"), true)
++  assert.equal(canSmmAdminAccess(true, "SUPPORT", "pricing.write"), false)
++  assert.equal(canSmmAdminAccess(true, "MANAGER", "access.manage"), false)
++  assert.equal(smmAdminRolePermissions("OWNER").includes("access.manage"), true)
++})
++test("X04 forbids self assignment, non-admin target, and assigning OWNER", () => {
++  assert.equal(canAssignSmmAdminRole(true, null, true, "a", "a", "SUPPORT"), false)
++  assert.equal(canAssignSmmAdminRole(true, null, false, "a", "b", "SUPPORT"), false)
++  assert.equal(canAssignSmmAdminRole(true, null, true, "a", "b", "OWNER"), false)
++  assert.equal(canAssignSmmAdminRole(true, "SUPPORT", true, "a", "b", "AUDITOR"), false)
++  assert.equal(canAssignSmmAdminRole(true, null, true, "a", "b", "AUDITOR"), true)
++})
++test("X04 SMM tRPC routes enforce permissions on server", () => {
++  const route = source("src/trpc/routers/admin-smm.router.ts")
++  for (const rule of ["catalog.read", "catalog.write", "pricing.write", "reports.read", "aftercare.review", "orders.review", "access.manage"]) {
++    assert.ok(route.includes(`assertSmmAdminPermission(String(ctx.user._id), "${rule}")`))
++  }
++  assert.match(source("src/services/smm/admin-rbac.service.ts"), /user\?\.admin !== 1/)
++})
+--- /dev/null
++++ b/tests/test_smm_legacy_sanitize.py
+@@ -0,0 +1,42 @@
++import importlib.util
++import pathlib
++import unittest
++
++source = pathlib.Path(__file__).resolve().parents[1] / 'scripts' / 'smm-legacy-sanitize.py'
++spec = importlib.util.spec_from_file_location('smm_legacy_sanitize', source)
++mod = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(mod)
++
++class TestSmmLegacySanitize(unittest.TestCase):
++    def test_sql_escape_parser_and_private_columns_not_exported(self):
++        sql = """INSERT INTO `categories` (`id`,`name`,`supplier_id`) VALUES
++        (8,'&lt;b&gt;News&lt;/b&gt;',1);
++        INSERT INTO `services` (`id`,`category_id`,`supplier_id`,`name`,`type`,`price`,`min`,`max`,`api_key`) VALUES
++        (9,8,1,'Test \\'quoted\\' service','Default',0.2000,10,1000,'TOP_SECRET'),
++        (10,8,2,'Other supplier','Default',0.3,10,100,'SECRET_2');
++        """
++        out = mod.sanitize_dump(sql, 1)
++        self.assertEqual(out['statistics']['selectedServices'], 1)
++        self.assertEqual(out['categories'][0]['name'], 'News')
++        self.assertEqual(out['services'][0]['name'], "Test 'quoted' service")
++        self.assertNotIn('TOP_SECRET', str(out))
++        self.assertNotIn('api_key', str(out))
++    def test_invalid_price_and_category_rejected(self):
++        sql = """INSERT INTO `categories` (`id`,`name`) VALUES (1,'A');
++        INSERT INTO `services` (`id`,`category_id`,`supplier_id`,`name`,`type`,`price`,`min`,`max`) VALUES
++        (1,1,7,'Invalid price','Default',-9,10,100),(2,999,7,'Missing category','Default',0.1,10,100);
++        """
++        out = mod.sanitize_dump(sql, 7)
++        self.assertEqual(out['services'], [])
++        self.assertEqual(out['statistics']['rejectedRows'], 2)
++    def test_duplicate_id_rejected(self):
++        sql = """INSERT INTO `categories` (`id`,`name`) VALUES (1,'A');
++        INSERT INTO `services` (`id`,`category_id`,`supplier_id`,`name`,`type`,`price`,`min`,`max`) VALUES
++        (1,1,7,'One','Default',1,10,100),(1,1,7,'Duplicate','Default',1,10,100);
++        """
++        out = mod.sanitize_dump(sql,7)
++        self.assertEqual(out['statistics']['selectedServices'], 1)
++        self.assertEqual(out['statistics']['rejectedRows'], 1)
++
++if __name__ == '__main__':
++    unittest.main()

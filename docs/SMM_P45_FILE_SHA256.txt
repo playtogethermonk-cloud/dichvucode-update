@@ -1,0 +1,12 @@
+# P45 source integrity; .env has placeholders only
+70ce8ebd4c246b51a51515db23aec5108a59e419e8fd4ab10ac89374721569dc  src/lib/smm/live-dispatch.ts
+8702dd75d520fa8054328e0748ea24c97aeba2c85da048bc9ee1e9fa4a9c8c6d  src/models/smm-live-dispatch.model.ts
+57534ae55b223579bb50df5cdd65cc0b9c860318e642c72261da0355f3175448  src/services/smm/live-provider-write.ts
+5356b3b32b0edb89cea0e13e55bf301cddd43382e1217605bbc5e66170e458bd  src/services/smm/live-checkout.service.ts
+9c5cf92faa1bb955064f3823906faa0a4a75fa1d38156b1a34037afb71602a3e  src/trpc/routers/smm-live.router.ts
+ea733d1a89c963d2c0b5908ad11f01a85ef5c4f3cb7b125fb6dcdd96eb5d232f  src/app/api/internal/smm/live-dispatch/route.ts
+35455a632ab96c40f6d41fe3f98c12ade09717b26be7d19d03c247d6834e8b7f  src/app/smm/page.tsx
+a85f885d5ccff24881846e03d5b21be38ea0cb57f60741840e38f36b9b8fe630  scripts/smm-p45-create-live-indexes.ts
+e74ccf2006c08f5b4c042e0dbaee91dbc78224b7d856ef2387b97251d95bbe63  tests/smm-p45-live-dispatch.test.mjs
+22a172c036af60b1cdd4ad463f3db11cf476d6b8f03684059602e86a81ea92c1  SMM_P45_RELEASE_NOTES.md
+94f90dd38861d393d81419227f273cbfabb82bff3d4a7447dd3083909fb43892  .env

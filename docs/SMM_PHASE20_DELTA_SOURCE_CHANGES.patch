@@ -1,0 +1,3979 @@
+--- a/.env.example
++++ b/.env.example
+@@ -88,3 +88,12 @@
+ # Requires NODE_ENV=development, SMM_MODE=mock, checkout=false, isolated replica-set DB.
+ SMM_LEGACY_IMPORT_QA_ENABLED=false
+ SMM_LEGACY_IMPORT_STAGING_DB_NAME=
++
++# P20 — opt-in browser session registry; enable after controlled fresh sign-in rollout
++SMM_SESSION_CONTROL_ENABLED=false
++# P20 — SMM navigation allowlist and theme accent (SMM scope only)
++SMM_MENU_CONFIG_ENABLED=false
++# P20 — aggregate UTM with explicit consent and 90-day TTL
++SMM_UTM_ENABLED=false
++# For read-only P20 index preflight on isolated staging replica-set only
++SMM_P20_STAGING_DB_NAME=
+--- a/src/app/adminPanel/smm/page.tsx
++++ b/src/app/adminPanel/smm/page.tsx
+@@ -23,6 +23,8 @@
+     <header className="space-y-2"><h1 className="text-2xl font-semibold">SMM · Nhà cung cấp và danh mục</h1>
+       <p className="text-sm text-muted-foreground">Quản trị SMM độc lập. Chưa mở giao dịch thật, hoàn tiền hay gửi đơn. Chế độ hiện tại: <strong>{info?.mode ?? "đang tải"}</strong>.</p></header>
+     <nav aria-label="Quản trị SMM mở rộng" className="flex flex-wrap gap-3 text-sm">
++      <Link href="/adminPanel/smm/menu" className="rounded border px-3 py-2 underline">Menu SMM</Link>
++      <Link href="/adminPanel/smm/attribution" className="rounded border px-3 py-2 underline">Thống kê UTM</Link>
+       <Link href="/adminPanel/smm/access" className="rounded border px-3 py-2 underline">Phân quyền Admin SMM</Link>
+       <Link href="/adminPanel/smm/reports" className="rounded border px-3 py-2 underline">Báo cáo tài chính SMM (ước tính)</Link>
+       <Link href="/adminPanel/smm/aftercare" className="rounded border px-3 py-2 underline">Duyệt yêu cầu hủy / Refill</Link>
+--- a/src/app/api/admin/media/route.ts
++++ b/src/app/api/admin/media/route.ts
+@@ -1,18 +1,18 @@
+ import { NextResponse } from "next/server"
+ import fs from "node:fs/promises"
+ import path from "node:path"
+-import { verifyToken } from "@/services/auth.service"
++import { verifyBrowserToken } from "@/services/auth.service"
+ 
+ export const runtime = "nodejs"
+ 
+ const UPLOAD_ROOT = path.join(process.cwd(), "public", "uploads")
+ const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg"])
+ 
+-function assertAdmin(req: Request): NextResponse | null {
++async function assertAdmin(req: Request): Promise<NextResponse | null> {
+   const cookie = req.headers.get("cookie") || ""
+   const match = /(?:^|;\s*)token=([^;]+)/.exec(cookie)
+   if (!match) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+-  const claims = verifyToken(decodeURIComponent(match[1]))
++  const claims = await verifyBrowserToken(decodeURIComponent(match[1]))
+   if (!claims?.sub) return NextResponse.json({ error: "Invalid token" }, { status: 401 })
+   if (claims.admin !== 1) return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+   return null
+@@ -45,7 +45,7 @@
+ }
+ 
+ export async function GET(req: Request) {
+-  const authError = assertAdmin(req)
++  const authError = await assertAdmin(req)
+   if (authError) return authError
+ 
+   const { searchParams } = new URL(req.url)
+@@ -61,7 +61,7 @@
+ }
+ 
+ export async function DELETE(req: Request) {
+-  const authError = assertAdmin(req)
++  const authError = await assertAdmin(req)
+   if (authError) return authError
+ 
+   try {
+--- a/src/app/api/admin/upload-source/route.ts
++++ b/src/app/api/admin/upload-source/route.ts
+@@ -1,105 +1,105 @@
+-/**
+- * Upload Source ZIP — admin only.
+- *
+- * Nhận multipart/form-data field "file" (ZIP source code) → lưu qua storage
+- * dispatcher dùng CHUNG cấu hình lưu trữ ảnh (local | Amazon S3 | Cloudflare R2).
+- * Trả về public URL trực tiếp để admin dán vào codeUrl / sourceZipUrl.
+- *
+- * Khác với upload ảnh:
+- *  - Giới hạn riêng 200MB (ảnh chỉ ≤ 50MB).
+- *  - Chỉ nhận file .zip.
+- *  - Bucket cố định "deploy-codes".
+- *  - Nếu provider = local → trả ABSOLUTE URL (https://app/uploads/...) để worker
+- *    deploy tải qua HTTP được (không nhầm thành path local trên aaPanel).
+- */
+-import { NextResponse } from "next/server"
+-import crypto from "node:crypto"
+-import { verifyToken } from "@/services/auth.service"
+-import { putObject } from "@/services/storage.service"
+-
+-export const runtime = "nodejs"
+-// Cho phép body lớn — file ZIP source tối đa 200MB.
+-export const maxDuration = 300
+-
+-const SOURCE_BUCKET = "deploy-codes"
+-const MAX_BYTES = 200 * 1024 * 1024 // 200MB
+-
+-// ZIP có nhiều MIME tùy trình duyệt/OS. Chấp nhận theo cả MIME lẫn đuôi .zip.
+-const ZIP_MIMES = new Set([
+-  "application/zip",
+-  "application/x-zip-compressed",
+-  "application/x-zip",
+-  "application/octet-stream",
+-  "multipart/x-zip",
+-])
+-
+-export async function POST(req: Request) {
+-  // ─── Auth: admin token cookie ────────────────────────────────────────────
+-  const cookie = req.headers.get("cookie") || ""
+-  const match = /(?:^|;\s*)token=([^;]+)/.exec(cookie)
+-  if (!match) {
+-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+-  }
+-  const claims = verifyToken(decodeURIComponent(match[1]))
+-  if (!claims?.sub) {
+-    return NextResponse.json({ error: "Invalid token" }, { status: 401 })
+-  }
+-  if (claims.admin !== 1) {
+-    return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+-  }
+-
+-  // ─── Parse form ──────────────────────────────────────────────────────────
+-  let form: FormData
+-  try {
+-    form = await req.formData()
+-  } catch {
+-    return NextResponse.json({ error: "Body không hợp lệ" }, { status: 400 })
+-  }
+-  const file = form.get("file")
+-  if (!(file instanceof File)) {
+-    return NextResponse.json({ error: "Thiếu file" }, { status: 400 })
+-  }
+-
+-  const lowerName = file.name.toLowerCase()
+-  const isZip = ZIP_MIMES.has(file.type) || lowerName.endsWith(".zip")
+-  if (!isZip) {
+-    return NextResponse.json({ error: "Chỉ chấp nhận file .zip" }, { status: 400 })
+-  }
+-  if (file.size <= 0) {
+-    return NextResponse.json({ error: "File rỗng" }, { status: 400 })
+-  }
+-  if (file.size > MAX_BYTES) {
+-    return NextResponse.json(
+-      { error: `File quá lớn (tối đa ${Math.round(MAX_BYTES / 1024 / 1024)}MB)` },
+-      { status: 400 }
+-    )
+-  }
+-
+-  // ─── Save qua dispatcher (local | s3 | r2) ────────────────────────────────
+-  const buffer = Buffer.from(await file.arrayBuffer())
+-  const name = crypto.randomBytes(16).toString("hex") + ".zip"
+-
+-  try {
+-    let url = await putObject({
+-      buffer,
+-      bucket: SOURCE_BUCKET,
+-      key: name,
+-      contentType: "application/zip",
+-    })
+-
+-    // Provider local trả URL tương đối → build absolute để worker deploy tải qua HTTP.
+-    if (url.startsWith("/")) {
+-      const base = (
+-        process.env.NEXT_PUBLIC_APP_URL || new URL(req.url).origin
+-      ).replace(/\/+$/, "")
+-      url = base + url
+-    }
+-
+-    return NextResponse.json({ url, name, size: file.size })
+-  } catch (err: any) {
+-    return NextResponse.json(
+-      { error: err?.message || "Lưu file thất bại" },
+-      { status: 500 }
+-    )
+-  }
+-}
++/**
++ * Upload Source ZIP — admin only.
++ *
++ * Nhận multipart/form-data field "file" (ZIP source code) → lưu qua storage
++ * dispatcher dùng CHUNG cấu hình lưu trữ ảnh (local | Amazon S3 | Cloudflare R2).
++ * Trả về public URL trực tiếp để admin dán vào codeUrl / sourceZipUrl.
++ *
++ * Khác với upload ảnh:
++ *  - Giới hạn riêng 200MB (ảnh chỉ ≤ 50MB).
++ *  - Chỉ nhận file .zip.
++ *  - Bucket cố định "deploy-codes".
++ *  - Nếu provider = local → trả ABSOLUTE URL (https://app/uploads/...) để worker
++ *    deploy tải qua HTTP được (không nhầm thành path local trên aaPanel).
++ */
++import { NextResponse } from "next/server"
++import crypto from "node:crypto"
++import { verifyBrowserToken } from "@/services/auth.service"
++import { putObject } from "@/services/storage.service"
++
++export const runtime = "nodejs"
++// Cho phép body lớn — file ZIP source tối đa 200MB.
++export const maxDuration = 300
++
++const SOURCE_BUCKET = "deploy-codes"
++const MAX_BYTES = 200 * 1024 * 1024 // 200MB
++
++// ZIP có nhiều MIME tùy trình duyệt/OS. Chấp nhận theo cả MIME lẫn đuôi .zip.
++const ZIP_MIMES = new Set([
++  "application/zip",
++  "application/x-zip-compressed",
++  "application/x-zip",
++  "application/octet-stream",
++  "multipart/x-zip",
++])
++
++export async function POST(req: Request) {
++  // ─── Auth: admin token cookie ────────────────────────────────────────────
++  const cookie = req.headers.get("cookie") || ""
++  const match = /(?:^|;\s*)token=([^;]+)/.exec(cookie)
++  if (!match) {
++    return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
++  }
++  const claims = await verifyBrowserToken(decodeURIComponent(match[1]))
++  if (!claims?.sub) {
++    return NextResponse.json({ error: "Invalid token" }, { status: 401 })
++  }
++  if (claims.admin !== 1) {
++    return NextResponse.json({ error: "Forbidden" }, { status: 403 })
++  }
++
++  // ─── Parse form ──────────────────────────────────────────────────────────
++  let form: FormData
++  try {
++    form = await req.formData()
++  } catch {
++    return NextResponse.json({ error: "Body không hợp lệ" }, { status: 400 })
++  }
++  const file = form.get("file")
++  if (!(file instanceof File)) {
++    return NextResponse.json({ error: "Thiếu file" }, { status: 400 })
++  }
++
++  const lowerName = file.name.toLowerCase()
++  const isZip = ZIP_MIMES.has(file.type) || lowerName.endsWith(".zip")
++  if (!isZip) {
++    return NextResponse.json({ error: "Chỉ chấp nhận file .zip" }, { status: 400 })
++  }
++  if (file.size <= 0) {
++    return NextResponse.json({ error: "File rỗng" }, { status: 400 })
++  }
++  if (file.size > MAX_BYTES) {
++    return NextResponse.json(
++      { error: `File quá lớn (tối đa ${Math.round(MAX_BYTES / 1024 / 1024)}MB)` },
++      { status: 400 }
++    )
++  }
++
++  // ─── Save qua dispatcher (local | s3 | r2) ────────────────────────────────
++  const buffer = Buffer.from(await file.arrayBuffer())
++  const name = crypto.randomBytes(16).toString("hex") + ".zip"
++
++  try {
++    let url = await putObject({
++      buffer,
++      bucket: SOURCE_BUCKET,
++      key: name,
++      contentType: "application/zip",
++    })
++
++    // Provider local trả URL tương đối → build absolute để worker deploy tải qua HTTP.
++    if (url.startsWith("/")) {
++      const base = (
++        process.env.NEXT_PUBLIC_APP_URL || new URL(req.url).origin
++      ).replace(/\/+$/, "")
++      url = base + url
++    }
++
++    return NextResponse.json({ url, name, size: file.size })
++  } catch (err: any) {
++    return NextResponse.json(
++      { error: err?.message || "Lưu file thất bại" },
++      { status: 500 }
++    )
++  }
++}
+--- a/src/app/api/admin/upload/route.ts
++++ b/src/app/api/admin/upload/route.ts
+@@ -1,102 +1,102 @@
+-/**
+- * Upload API — admin only.
+- *
+- * Accepts multipart/form-data with field "file" → lưu qua storage dispatcher
+- * (local | Amazon S3 | Cloudflare R2 tùy cấu hình admin). Returns public URL.
+- *
+- * Giới hạn kích thước lấy động từ cấu hình lưu trữ (admin chỉnh được).
+- * Bucket whitelisted để tránh path traversal.
+- */
+-import { NextResponse } from "next/server"
+-import crypto from "node:crypto"
+-import { verifyToken } from "@/services/auth.service"
+-import { putObject } from "@/services/storage.service"
+-import { getStorageConfig } from "@/lib/storage-config"
+-
+-export const runtime = "nodejs"
+-
+-const ALLOWED_BUCKETS = new Set([
+-  "products",
+-  "posts",
+-  "logos",
+-  "services",
+-  "categories",
+-  "site",
+-  "misc",
+-  "websites",
+-])
+-// SVG bị loại — file XML có thể chứa <script>, gây XSS khi serve trực tiếp.
+-const ALLOWED_MIMES = new Set([
+-  "image/jpeg",
+-  "image/png",
+-  "image/webp",
+-  "image/gif",
+-])
+-
+-function extFromMime(mime: string): string {
+-  switch (mime) {
+-    case "image/jpeg": return "jpg"
+-    case "image/png": return "png"
+-    case "image/webp": return "webp"
+-    case "image/gif": return "gif"
+-    default: return "bin"
+-  }
+-}
+-
+-export async function POST(req: Request) {
+-  // ─── Auth: admin token cookie ────────────────────────────────────────────
+-  const cookie = req.headers.get("cookie") || ""
+-  const match = /(?:^|;\s*)token=([^;]+)/.exec(cookie)
+-  if (!match) {
+-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+-  }
+-  const claims = verifyToken(decodeURIComponent(match[1]))
+-  if (!claims?.sub) {
+-    return NextResponse.json({ error: "Invalid token" }, { status: 401 })
+-  }
+-  if (claims.admin !== 1) {
+-    return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+-  }
+-
+-  // ─── Parse form ──────────────────────────────────────────────────────────
+-  const form = await req.formData()
+-  const file = form.get("file")
+-  const bucket = String(form.get("bucket") || "misc")
+-
+-  if (!ALLOWED_BUCKETS.has(bucket)) {
+-    return NextResponse.json({ error: "Invalid bucket" }, { status: 400 })
+-  }
+-  if (!(file instanceof File)) {
+-    return NextResponse.json({ error: "Missing file" }, { status: 400 })
+-  }
+-  if (!ALLOWED_MIMES.has(file.type)) {
+-    return NextResponse.json({ error: "Định dạng không hỗ trợ" }, { status: 400 })
+-  }
+-
+-  // Giới hạn size lấy động từ cấu hình lưu trữ (admin chỉnh được).
+-  const cfg = await getStorageConfig()
+-  if (file.size > cfg.maxBytes) {
+-    const maxMb = Math.round(cfg.maxBytes / 1024 / 1024)
+-    return NextResponse.json({ error: `File quá lớn (tối đa ${maxMb}MB)` }, { status: 400 })
+-  }
+-
+-  // ─── Save qua dispatcher (local | s3 | r2) ────────────────────────────────
+-  const buffer = Buffer.from(await file.arrayBuffer())
+-  const ext = extFromMime(file.type)
+-  const name = crypto.randomBytes(16).toString("hex") + "." + ext
+-
+-  try {
+-    const url = await putObject({
+-      buffer,
+-      bucket,
+-      key: name,
+-      contentType: file.type,
+-    })
+-    return NextResponse.json({ url, name, size: file.size })
+-  } catch (err: any) {
+-    return NextResponse.json(
+-      { error: err?.message || "Lưu file thất bại" },
+-      { status: 500 }
+-    )
+-  }
+-}
++/**
++ * Upload API — admin only.
++ *
++ * Accepts multipart/form-data with field "file" → lưu qua storage dispatcher
++ * (local | Amazon S3 | Cloudflare R2 tùy cấu hình admin). Returns public URL.
++ *
++ * Giới hạn kích thước lấy động từ cấu hình lưu trữ (admin chỉnh được).
++ * Bucket whitelisted để tránh path traversal.
++ */
++import { NextResponse } from "next/server"
++import crypto from "node:crypto"
++import { verifyBrowserToken } from "@/services/auth.service"
++import { putObject } from "@/services/storage.service"
++import { getStorageConfig } from "@/lib/storage-config"
++
++export const runtime = "nodejs"
++
++const ALLOWED_BUCKETS = new Set([
++  "products",
++  "posts",
++  "logos",
++  "services",
++  "categories",
++  "site",
++  "misc",
++  "websites",
++])
++// SVG bị loại — file XML có thể chứa <script>, gây XSS khi serve trực tiếp.
++const ALLOWED_MIMES = new Set([
++  "image/jpeg",
++  "image/png",
++  "image/webp",
++  "image/gif",
++])
++
++function extFromMime(mime: string): string {
++  switch (mime) {
++    case "image/jpeg": return "jpg"
++    case "image/png": return "png"
++    case "image/webp": return "webp"
++    case "image/gif": return "gif"
++    default: return "bin"
++  }
++}
++
++export async function POST(req: Request) {
++  // ─── Auth: admin token cookie ────────────────────────────────────────────
++  const cookie = req.headers.get("cookie") || ""
++  const match = /(?:^|;\s*)token=([^;]+)/.exec(cookie)
++  if (!match) {
++    return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
++  }
++  const claims = await verifyBrowserToken(decodeURIComponent(match[1]))
++  if (!claims?.sub) {
++    return NextResponse.json({ error: "Invalid token" }, { status: 401 })
++  }
++  if (claims.admin !== 1) {
++    return NextResponse.json({ error: "Forbidden" }, { status: 403 })
++  }
++
++  // ─── Parse form ──────────────────────────────────────────────────────────
++  const form = await req.formData()
++  const file = form.get("file")
++  const bucket = String(form.get("bucket") || "misc")
++
++  if (!ALLOWED_BUCKETS.has(bucket)) {
++    return NextResponse.json({ error: "Invalid bucket" }, { status: 400 })
++  }
++  if (!(file instanceof File)) {
++    return NextResponse.json({ error: "Missing file" }, { status: 400 })
++  }
++  if (!ALLOWED_MIMES.has(file.type)) {
++    return NextResponse.json({ error: "Định dạng không hỗ trợ" }, { status: 400 })
++  }
++
++  // Giới hạn size lấy động từ cấu hình lưu trữ (admin chỉnh được).
++  const cfg = await getStorageConfig()
++  if (file.size > cfg.maxBytes) {
++    const maxMb = Math.round(cfg.maxBytes / 1024 / 1024)
++    return NextResponse.json({ error: `File quá lớn (tối đa ${maxMb}MB)` }, { status: 400 })
++  }
++
++  // ─── Save qua dispatcher (local | s3 | r2) ────────────────────────────────
++  const buffer = Buffer.from(await file.arrayBuffer())
++  const ext = extFromMime(file.type)
++  const name = crypto.randomBytes(16).toString("hex") + "." + ext
++
++  try {
++    const url = await putObject({
++      buffer,
++      bucket,
++      key: name,
++      contentType: file.type,
++    })
++    return NextResponse.json({ url, name, size: file.size })
++  } catch (err: any) {
++    return NextResponse.json(
++      { error: err?.message || "Lưu file thất bại" },
++      { status: 500 }
++    )
++  }
++}
+--- a/src/app/api/admin/vps-os-image/route.ts
++++ b/src/app/api/admin/vps-os-image/route.ts
+@@ -2,7 +2,7 @@
+ import { mkdir, open, rename, unlink } from "node:fs/promises"
+ import path from "node:path"
+ import { NextResponse } from "next/server"
+-import { verifyToken } from "@/services/auth.service"
++import { verifyBrowserToken } from "@/services/auth.service"
+ 
+ export const runtime = "nodejs"
+ export const dynamic = "force-dynamic"
+@@ -37,18 +37,18 @@
+   return null
+ }
+ 
+-function assertAdmin(req: Request): NextResponse | null {
++async function assertAdmin(req: Request): Promise<NextResponse | null> {
+   const cookie = req.headers.get("cookie") || ""
+   const match = /(?:^|;\s*)token=([^;]+)/.exec(cookie)
+   if (!match) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+-  const claims = verifyToken(decodeURIComponent(match[1]))
++  const claims = await verifyBrowserToken(decodeURIComponent(match[1]))
+   if (!claims?.sub) return NextResponse.json({ error: "Invalid token" }, { status: 401 })
+   if (claims.admin !== 1) return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+   return null
+ }
+ 
+ export async function POST(request: Request) {
+-  const authError = assertAdmin(request)
++  const authError = await assertAdmin(request)
+   if (authError) return authError
+ 
+   let temporaryPath = ""
+--- a/src/app/api/admin/vps-os/route.ts
++++ b/src/app/api/admin/vps-os/route.ts
+@@ -1,5 +1,5 @@
+ import { NextResponse } from "next/server"
+-import { verifyToken } from "@/services/auth.service"
++import { verifyBrowserToken } from "@/services/auth.service"
+ import { connectDB } from "@/lib/db"
+ import { getSiteOption, setSiteOption } from "@/models/setting.model"
+ import { getProviderOsList } from "@/services/providers/vps-agency.client"
+@@ -14,11 +14,11 @@
+ 
+ export const runtime = "nodejs"
+ 
+-function assertAdmin(req: Request): NextResponse | null {
++async function assertAdmin(req: Request): Promise<NextResponse | null> {
+   const cookie = req.headers.get("cookie") || ""
+   const match = /(?:^|;\s*)token=([^;]+)/.exec(cookie)
+   if (!match) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+-  const claims = verifyToken(decodeURIComponent(match[1]))
++  const claims = await verifyBrowserToken(decodeURIComponent(match[1]))
+   if (!claims?.sub) return NextResponse.json({ error: "Invalid token" }, { status: 401 })
+   if (claims.admin !== 1) return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+   return null
+@@ -28,7 +28,7 @@
+ type Provider = (typeof PROVIDERS)[number]
+ 
+ export async function GET(request: Request) {
+-  const authError = assertAdmin(request)
++  const authError = await assertAdmin(request)
+   if (authError) return authError
+ 
+   try {
+@@ -68,7 +68,7 @@
+ }
+ 
+ export async function POST(request: Request) {
+-  const authError = assertAdmin(request)
++  const authError = await assertAdmin(request)
+   if (authError) return authError
+ 
+   try {
+--- a/src/app/api/auth/oauth/callback/[provider]/route.ts
++++ b/src/app/api/auth/oauth/callback/[provider]/route.ts
+@@ -1,179 +1,186 @@
+-/**
+- * OAuth callback — GET /api/auth/oauth/callback/[provider]
+- * Verify state/PKCE → getUserInfo → findOrCreateOAuthUser → set cookie token → popup postMessage.
+- */
+-import { NextResponse } from "next/server"
+-import { cookies } from "next/headers"
+-import {
+-  isValidProvider,
+-  getOAuthConfig,
+-  googleOAuthService,
+-  githubOAuthService,
+-  discordOAuthService,
+-  zaloOAuthService,
+-  telegramOAuthService,
+-} from "@/lib/oauth"
+-import type { OAuthUserInfo } from "@/lib/oauth/types"
+-import { findOrCreateOAuthUser } from "@/services/oauth.service"
+-import { insertLog } from "@/services/log.service"
+-
+-const IS_PROD = process.env.NODE_ENV === "production"
+-
+-// ─── Popup HTML helpers ──────────────────────────────────────────────────
+-function popupSuccess(): NextResponse {
+-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Đăng nhập</title></head><body>
+-<script>
+-  if (window.opener) {
+-    window.opener.postMessage({ type: "oauth-success" }, window.location.origin);
+-    window.close();
+-  } else {
+-    window.location.href = "/dashboard";
+-  }
+-</script>
+-<p style="font-family:sans-serif;text-align:center;margin-top:2rem">Đăng nhập thành công! Đang chuyển hướng...</p>
+-</body></html>`
+-  return new NextResponse(html, {
+-    status: 200,
+-    headers: { "Content-Type": "text/html; charset=utf-8" },
+-  })
+-}
+-
+-function popupError(error: string): NextResponse {
+-  const safe = JSON.stringify(error)
+-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Lỗi đăng nhập</title></head><body>
+-<script>
+-  if (window.opener) {
+-    window.opener.postMessage({ type: "oauth-error", error: ${safe} }, window.location.origin);
+-    window.close();
+-  } else {
+-    window.location.href = "/authentication/login?error=" + encodeURIComponent(${safe});
+-  }
+-</script>
+-<p style="font-family:sans-serif;text-align:center;margin-top:2rem">Đăng nhập thất bại. Đang chuyển hướng...</p>
+-</body></html>`
+-  return new NextResponse(html, {
+-    status: 200,
+-    headers: { "Content-Type": "text/html; charset=utf-8" },
+-  })
+-}
+-
+-export async function GET(
+-  request: Request,
+-  { params }: { params: Promise<{ provider: string }> }
+-) {
+-  const { provider } = await params
+-  const url = new URL(request.url)
+-  const code = url.searchParams.get("code")
+-  const state = url.searchParams.get("state")
+-  const errorParam = url.searchParams.get("error")
+-
+-  if (errorParam) return popupError("oauth_denied")
+-  if (!isValidProvider(provider)) return popupError("invalid_provider")
+-
+-  const isTelegram = provider === "telegram"
+-  if (!isTelegram && !code) return popupError("no_code")
+-
+-  const cookieStore = await cookies()
+-
+-  // CSRF state (Telegram dùng hash verify riêng nên skip)
+-  if (!isTelegram) {
+-    const stored = cookieStore.get(`oauth_state_${provider}`)?.value
+-    if (!stored || stored !== state) return popupError("csrf_mismatch")
+-    cookieStore.delete(`oauth_state_${provider}`)
+-  }
+-
+-  const config = await getOAuthConfig(provider)
+-  if (!config) return popupError("not_configured")
+-
+-  // Exchange → userInfo
+-  let userInfo: OAuthUserInfo
+-  try {
+-    switch (provider) {
+-      case "google":
+-        userInfo = await googleOAuthService.getUserInfo(code!, config)
+-        break
+-      case "github":
+-        userInfo = await githubOAuthService.getUserInfo(code!, config)
+-        break
+-      case "discord":
+-        userInfo = await discordOAuthService.getUserInfo(code!, config)
+-        break
+-      case "zalo": {
+-        const verifier = cookieStore.get("oauth_zalo_code_verifier")?.value
+-        if (!verifier) return popupError("missing_verifier")
+-        cookieStore.delete("oauth_zalo_code_verifier")
+-        userInfo = await zaloOAuthService.getUserInfo(code!, config, verifier)
+-        break
+-      }
+-      case "telegram": {
+-        const tgParams: Record<string, string> = {}
+-        url.searchParams.forEach((v, k) => {
+-          tgParams[k] = v
+-        })
+-        if (!telegramOAuthService.verifyHash(tgParams, config.clientSecret)) {
+-          return popupError("telegram_hash_invalid")
+-        }
+-        userInfo = telegramOAuthService.getUserInfo(tgParams)
+-        break
+-      }
+-      default:
+-        return popupError("invalid_provider")
+-    }
+-  } catch (err) {
+-    console.error(`[OAuth] ${provider} callback error:`, err)
+-    return popupError("oauth_failed")
+-  }
+-
+-  if (!userInfo.id) return popupError("no_user_id")
+-
+-  const ip =
+-    request.headers.get("cf-connecting-ip") ||
+-    request.headers.get("x-real-ip") ||
+-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+-    null
+-  const device = request.headers.get("user-agent") || null
+-
+-  let result
+-  try {
+-    result = await findOrCreateOAuthUser({ provider, userInfo, ip, device })
+-  } catch (err) {
+-    console.error(`[OAuth] ${provider} findOrCreate error:`, err)
+-    return popupError("oauth_failed")
+-  }
+-
+-  if (result.banned) return popupError("banned")
+-
+-  // Set cookie token (cùng config với login thường)
+-  cookieStore.set("token", result.token, {
+-    httpOnly: true,
+-    secure: IS_PROD,
+-    sameSite: "lax",
+-    path: "/",
+-    maxAge: result.ttlSeconds,
+-  })
+-  // Hint cookie (non-httpOnly) → client biết đã login để mở socket.
+-  cookieStore.set("auth", "1", {
+-    httpOnly: false,
+-    secure: IS_PROD,
+-    sameSite: "lax",
+-    path: "/",
+-    maxAge: result.ttlSeconds,
+-  })
+-
+-  // Log + notify (best-effort)
+-  insertLog({
+-    userId: result.userId,
+-    action: result.isNew ? `Đăng ký qua ${provider}` : `Đăng nhập qua ${provider}`,
+-    ip,
+-    device,
+-  }).catch(() => {})
+-
+-  void import("@/services/notify.service").then((m) => {
+-    if (result!.isNew) {
+-      m.notifyRegister({ userId: result!.userId, ip, device, ref: `OAuth ${provider}` }).catch(() => {})
+-    }
+-    m.notifyLogin({ userId: result!.userId, ip, device }).catch(() => {})
+-  })
+-
+-  return popupSuccess()
+-}
++/**
++ * OAuth callback — GET /api/auth/oauth/callback/[provider]
++ * Verify state/PKCE → getUserInfo → findOrCreateOAuthUser → set cookie token → popup postMessage.
++ */
++import { NextResponse } from "next/server"
++import { cookies } from "next/headers"
++import {
++  isValidProvider,
++  getOAuthConfig,
++  googleOAuthService,
++  githubOAuthService,
++  discordOAuthService,
++  zaloOAuthService,
++  telegramOAuthService,
++} from "@/lib/oauth"
++import type { OAuthUserInfo } from "@/lib/oauth/types"
++import { findOrCreateOAuthUser } from "@/services/oauth.service"
++import { insertLog } from "@/services/log.service"
++
++const IS_PROD = process.env.NODE_ENV === "production"
++
++// ─── Popup HTML helpers ──────────────────────────────────────────────────
++function popupSuccess(): NextResponse {
++  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Đăng nhập</title></head><body>
++<script>
++  if (window.opener) {
++    window.opener.postMessage({ type: "oauth-success" }, window.location.origin);
++    window.close();
++  } else {
++    window.location.href = "/dashboard";
++  }
++</script>
++<p style="font-family:sans-serif;text-align:center;margin-top:2rem">Đăng nhập thành công! Đang chuyển hướng...</p>
++</body></html>`
++  return new NextResponse(html, {
++    status: 200,
++    headers: { "Content-Type": "text/html; charset=utf-8" },
++  })
++}
++
++function popupError(error: string): NextResponse {
++  const safe = JSON.stringify(error)
++  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Lỗi đăng nhập</title></head><body>
++<script>
++  if (window.opener) {
++    window.opener.postMessage({ type: "oauth-error", error: ${safe} }, window.location.origin);
++    window.close();
++  } else {
++    window.location.href = "/authentication/login?error=" + encodeURIComponent(${safe});
++  }
++</script>
++<p style="font-family:sans-serif;text-align:center;margin-top:2rem">Đăng nhập thất bại. Đang chuyển hướng...</p>
++</body></html>`
++  return new NextResponse(html, {
++    status: 200,
++    headers: { "Content-Type": "text/html; charset=utf-8" },
++  })
++}
++
++export async function GET(
++  request: Request,
++  { params }: { params: Promise<{ provider: string }> }
++) {
++  const { provider } = await params
++  const url = new URL(request.url)
++  const code = url.searchParams.get("code")
++  const state = url.searchParams.get("state")
++  const errorParam = url.searchParams.get("error")
++
++  if (errorParam) return popupError("oauth_denied")
++  if (!isValidProvider(provider)) return popupError("invalid_provider")
++
++  const isTelegram = provider === "telegram"
++  if (!isTelegram && !code) return popupError("no_code")
++
++  const cookieStore = await cookies()
++
++  // CSRF state (Telegram dùng hash verify riêng nên skip)
++  if (!isTelegram) {
++    const stored = cookieStore.get(`oauth_state_${provider}`)?.value
++    if (!stored || stored !== state) return popupError("csrf_mismatch")
++    cookieStore.delete(`oauth_state_${provider}`)
++  }
++
++  const config = await getOAuthConfig(provider)
++  if (!config) return popupError("not_configured")
++
++  // Exchange → userInfo
++  let userInfo: OAuthUserInfo
++  try {
++    switch (provider) {
++      case "google":
++        userInfo = await googleOAuthService.getUserInfo(code!, config)
++        break
++      case "github":
++        userInfo = await githubOAuthService.getUserInfo(code!, config)
++        break
++      case "discord":
++        userInfo = await discordOAuthService.getUserInfo(code!, config)
++        break
++      case "zalo": {
++        const verifier = cookieStore.get("oauth_zalo_code_verifier")?.value
++        if (!verifier) return popupError("missing_verifier")
++        cookieStore.delete("oauth_zalo_code_verifier")
++        userInfo = await zaloOAuthService.getUserInfo(code!, config, verifier)
++        break
++      }
++      case "telegram": {
++        const tgParams: Record<string, string> = {}
++        url.searchParams.forEach((v, k) => {
++          tgParams[k] = v
++        })
++        if (!telegramOAuthService.verifyHash(tgParams, config.clientSecret)) {
++          return popupError("telegram_hash_invalid")
++        }
++        userInfo = telegramOAuthService.getUserInfo(tgParams)
++        break
++      }
++      default:
++        return popupError("invalid_provider")
++    }
++  } catch (err) {
++    console.error(`[OAuth] ${provider} callback error:`, err)
++    return popupError("oauth_failed")
++  }
++
++  if (!userInfo.id) return popupError("no_user_id")
++
++  const ip =
++    request.headers.get("cf-connecting-ip") ||
++    request.headers.get("x-real-ip") ||
++    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
++    null
++  const device = request.headers.get("user-agent") || null
++
++  let result
++  try {
++    result = await findOrCreateOAuthUser({ provider, userInfo, ip, device })
++  } catch (err) {
++    console.error(`[OAuth] ${provider} findOrCreate error:`, err)
++    return popupError("oauth_failed")
++  }
++
++  if (result.banned) return popupError("banned")
++
++  // Record the final browser session; on opt-in failure do not issue an untracked cookie.
++  try {
++    const { registerBrowserSession } = await import("@/services/smm/session-control.service")
++    await registerBrowserSession(result.userId, result.token, result.ttlSeconds, device)
++  } catch {
++    return popupError("oauth_failed")
++  }
++  // Set cookie token (cùng config với login thường)
++  cookieStore.set("token", result.token, {
++    httpOnly: true,
++    secure: IS_PROD,
++    sameSite: "lax",
++    path: "/",
++    maxAge: result.ttlSeconds,
++  })
++  // Hint cookie (non-httpOnly) → client biết đã login để mở socket.
++  cookieStore.set("auth", "1", {
++    httpOnly: false,
++    secure: IS_PROD,
++    sameSite: "lax",
++    path: "/",
++    maxAge: result.ttlSeconds,
++  })
++
++  // Log + notify (best-effort)
++  insertLog({
++    userId: result.userId,
++    action: result.isNew ? `Đăng ký qua ${provider}` : `Đăng nhập qua ${provider}`,
++    ip,
++    device,
++  }).catch(() => {})
++
++  void import("@/services/notify.service").then((m) => {
++    if (result!.isNew) {
++      m.notifyRegister({ userId: result!.userId, ip, device, ref: `OAuth ${provider}` }).catch(() => {})
++    }
++    m.notifyLogin({ userId: result!.userId, ip, device }).catch(() => {})
++  })
++
++  return popupSuccess()
++}
+--- a/src/app/api/community/upload/route.ts
++++ b/src/app/api/community/upload/route.ts
+@@ -1,7 +1,7 @@
+ import { NextResponse } from "next/server"
+ import { cookies } from "next/headers"
+ import { randomBytes } from "node:crypto"
+-import { verifyToken } from "@/services/auth.service"
++import { verifyBrowserToken } from "@/services/auth.service"
+ import { connectDB } from "@/lib/db"
+ import { User } from "@/models/user.model"
+ import { ForumSettings, ForumAttachment } from "@/features/community/models"
+@@ -11,7 +11,7 @@
+ export const runtime = "nodejs"
+ export async function POST(req: Request) {
+   try {
+-    const token = (await cookies()).get("token")?.value, claims = token ? verifyToken(token) : null
++    const token = (await cookies()).get("token")?.value, claims = token ? await verifyBrowserToken(token) : null
+     if (!claims?.sub)
+       return NextResponse.json({ error: "Cần đăng nhập" }, { status: 401 })
+     await connectDB()
+--- a/src/app/api/marketplace/store-media/route.ts
++++ b/src/app/api/marketplace/store-media/route.ts
+@@ -2,7 +2,7 @@
+ import { NextResponse } from "next/server"
+ import { randomBytes } from "node:crypto"
+ import { cookies } from "next/headers"
+-import { verifyToken } from "@/services/auth.service"
++import { verifyBrowserToken } from "@/services/auth.service"
+ import { User } from "@/models/user.model"
+ import { MarketStore } from "@/features/marketplace/models"
+ import { connectDB } from "@/lib/db"
+@@ -22,7 +22,7 @@
+ export async function POST(req: Request) {
+   try {
+     const token = (await cookies()).get("token")?.value
+-    const claims = token ? verifyToken(token) : null
++    const claims = token ? await verifyBrowserToken(token) : null
+     if (!claims?.sub)
+       return NextResponse.json({ error: "Cần đăng nhập" }, { status: 401 })
+     await connectDB()
+--- a/src/app/api/system-status/route.ts
++++ b/src/app/api/system-status/route.ts
+@@ -1,185 +1,185 @@
+-/**
+- * System Status API — returns real CPU, RAM, Disk, Uptime, and system info.
+- * Works on both Windows (wmic) and Linux/macOS (df) servers.
+- *
+- * Auth: chỉ admin được gọi. Trả 403 nếu không phải admin.
+- */
+-import { NextResponse } from "next/server"
+-import os from "os"
+-import { exec } from "child_process"
+-import { promisify } from "util"
+-import { cookies } from "next/headers"
+-import { verifyToken, getCurrentUser } from "@/services/auth.service"
+-
+-export const runtime = "nodejs"
+-export const dynamic = "force-dynamic"
+-
+-const execAsync = promisify(exec)
+-
+-interface DiskInfo {
+-  total: number
+-  used: number
+-  free: number
+-  percent: number
+-}
+-
+-async function getDiskInfo(): Promise<DiskInfo> {
+-  try {
+-    const platform = os.platform()
+-    if (platform === "win32") {
+-      const { stdout } = await execAsync(
+-        'wmic logicaldisk where "DriveType=3" get Size,FreeSpace /format:csv',
+-        { timeout: 5000 }
+-      )
+-      const lines = stdout
+-        .trim()
+-        .split("\n")
+-        .filter((l) => l.trim() && !l.startsWith("Node"))
+-      let totalAll = 0
+-      let freeAll = 0
+-      for (const line of lines) {
+-        const parts = line.trim().split(",")
+-        if (parts.length >= 3) {
+-          const free = parseInt(parts[1]) || 0
+-          const total = parseInt(parts[2]) || 0
+-          totalAll += total
+-          freeAll += free
+-        }
+-      }
+-      return {
+-        total: totalAll,
+-        free: freeAll,
+-        used: totalAll - freeAll,
+-        percent: totalAll > 0 ? Math.round(((totalAll - freeAll) / totalAll) * 100) : 0,
+-      }
+-    } else {
+-      // Linux / macOS — POSIX df, root filesystem
+-      const { stdout } = await execAsync("df -B1 / | tail -1", { timeout: 5000 })
+-      const parts = stdout.trim().split(/\s+/)
+-      const total = parseInt(parts[1]) || 0
+-      const used = parseInt(parts[2]) || 0
+-      const free = parseInt(parts[3]) || 0
+-      return {
+-        total,
+-        used,
+-        free,
+-        percent: total > 0 ? Math.round((used / total) * 100) : 0,
+-      }
+-    }
+-  } catch {
+-    return { total: 0, used: 0, free: 0, percent: 0 }
+-  }
+-}
+-
+-function getCpuUsage(): Promise<number> {
+-  const cpus1 = os.cpus()
+-  return new Promise((resolve) => {
+-    setTimeout(() => {
+-      const cpus2 = os.cpus()
+-      let totalIdle = 0
+-      let totalTick = 0
+-      for (let i = 0; i < cpus2.length; i++) {
+-        const c1 = cpus1[i].times
+-        const c2 = cpus2[i].times
+-        const idle = c2.idle - c1.idle
+-        const total =
+-          c2.user - c1.user +
+-          (c2.nice - c1.nice) +
+-          (c2.sys - c1.sys) +
+-          (c2.idle - c1.idle) +
+-          (c2.irq - c1.irq)
+-        totalIdle += idle
+-        totalTick += total
+-      }
+-      const percent = totalTick > 0 ? Math.round(((totalTick - totalIdle) / totalTick) * 100) : 0
+-      resolve(percent)
+-    }, 200)
+-  })
+-}
+-
+-function formatBytes(bytes: number): string {
+-  if (bytes === 0) return "0 Bytes"
+-  const k = 1024
+-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"]
+-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i]
+-}
+-
+-function formatUptime(seconds: number): string {
+-  const d = Math.floor(seconds / 86400)
+-  const h = Math.floor((seconds % 86400) / 3600)
+-  const m = Math.floor((seconds % 3600) / 60)
+-  if (d > 0) return `${d}d ${h}h`
+-  if (h > 0) return `${h}h ${m}m`
+-  return `${m}m`
+-}
+-
+-async function getKernelVersion(): Promise<string> {
+-  try {
+-    if (os.platform() === "win32") return os.release()
+-    const { stdout } = await execAsync("uname -r", { timeout: 3000 })
+-    return stdout.trim()
+-  } catch {
+-    return os.release()
+-  }
+-}
+-
+-async function ensureAdmin() {
+-  const cookieStore = await cookies()
+-  const token = cookieStore.get("token")?.value
+-  if (!token) return false
+-  const payload = verifyToken(token)
+-  if (!payload) return false
+-  const user = await getCurrentUser(payload.sub)
+-  return Boolean(user && user.admin === 1 && user.banned !== 1)
+-}
+-
+-export async function GET() {
+-  if (!(await ensureAdmin())) {
+-    return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+-  }
+-
+-  try {
+-    const [cpuPercent, disk, kernel] = await Promise.all([
+-      getCpuUsage(),
+-      getDiskInfo(),
+-      getKernelVersion(),
+-    ])
+-
+-    const totalMem = os.totalmem()
+-    const freeMem = os.freemem()
+-    const usedMem = totalMem - freeMem
+-    const ramPercent = Math.round((usedMem / totalMem) * 100)
+-
+-    const cpuModel = os.cpus()[0]?.model || "Unknown CPU"
+-    const cpuCores = os.cpus().length
+-    const uptime = os.uptime()
+-    const hostname = os.hostname()
+-    const platform = `${os.platform()} (${os.arch()})`
+-
+-    return NextResponse.json({
+-      cpu: { percent: cpuPercent, model: cpuModel, cores: cpuCores },
+-      ram: {
+-        percent: ramPercent,
+-        used: formatBytes(usedMem),
+-        total: formatBytes(totalMem),
+-      },
+-      disk: {
+-        percent: disk.percent,
+-        used: formatBytes(disk.used),
+-        free: formatBytes(disk.free),
+-        total: formatBytes(disk.total),
+-      },
+-      uptime: { formatted: formatUptime(uptime), seconds: uptime },
+-      system: {
+-        hostname,
+-        platform,
+-        kernel,
+-        nodeVersion: process.version,
+-      },
+-    })
+-  } catch (error) {
+-    console.error("System status error:", error)
+-    return NextResponse.json({ error: "Failed to get system status" }, { status: 500 })
+-  }
+-}
++/**
++ * System Status API — returns real CPU, RAM, Disk, Uptime, and system info.
++ * Works on both Windows (wmic) and Linux/macOS (df) servers.
++ *
++ * Auth: chỉ admin được gọi. Trả 403 nếu không phải admin.
++ */
++import { NextResponse } from "next/server"
++import os from "os"
++import { exec } from "child_process"
++import { promisify } from "util"
++import { cookies } from "next/headers"
++import { verifyBrowserToken, getCurrentUser } from "@/services/auth.service"
++
++export const runtime = "nodejs"
++export const dynamic = "force-dynamic"
++
++const execAsync = promisify(exec)
++
++interface DiskInfo {
++  total: number
++  used: number
++  free: number
++  percent: number
++}
++
++async function getDiskInfo(): Promise<DiskInfo> {
++  try {
++    const platform = os.platform()
++    if (platform === "win32") {
++      const { stdout } = await execAsync(
++        'wmic logicaldisk where "DriveType=3" get Size,FreeSpace /format:csv',
++        { timeout: 5000 }
++      )
++      const lines = stdout
++        .trim()
++        .split("\n")
++        .filter((l) => l.trim() && !l.startsWith("Node"))
++      let totalAll = 0
++      let freeAll = 0
++      for (const line of lines) {
++        const parts = line.trim().split(",")
++        if (parts.length >= 3) {
++          const free = parseInt(parts[1]) || 0
++          const total = parseInt(parts[2]) || 0
++          totalAll += total
++          freeAll += free
++        }
++      }
++      return {
++        total: totalAll,
++        free: freeAll,
++        used: totalAll - freeAll,
++        percent: totalAll > 0 ? Math.round(((totalAll - freeAll) / totalAll) * 100) : 0,
++      }
++    } else {
++      // Linux / macOS — POSIX df, root filesystem
++      const { stdout } = await execAsync("df -B1 / | tail -1", { timeout: 5000 })
++      const parts = stdout.trim().split(/\s+/)
++      const total = parseInt(parts[1]) || 0
++      const used = parseInt(parts[2]) || 0
++      const free = parseInt(parts[3]) || 0
++      return {
++        total,
++        used,
++        free,
++        percent: total > 0 ? Math.round((used / total) * 100) : 0,
++      }
++    }
++  } catch {
++    return { total: 0, used: 0, free: 0, percent: 0 }
++  }
++}
++
++function getCpuUsage(): Promise<number> {
++  const cpus1 = os.cpus()
++  return new Promise((resolve) => {
++    setTimeout(() => {
++      const cpus2 = os.cpus()
++      let totalIdle = 0
++      let totalTick = 0
++      for (let i = 0; i < cpus2.length; i++) {
++        const c1 = cpus1[i].times
++        const c2 = cpus2[i].times
++        const idle = c2.idle - c1.idle
++        const total =
++          c2.user - c1.user +
++          (c2.nice - c1.nice) +
++          (c2.sys - c1.sys) +
++          (c2.idle - c1.idle) +
++          (c2.irq - c1.irq)
++        totalIdle += idle
++        totalTick += total
++      }
++      const percent = totalTick > 0 ? Math.round(((totalTick - totalIdle) / totalTick) * 100) : 0
++      resolve(percent)
++    }, 200)
++  })
++}
++
++function formatBytes(bytes: number): string {
++  if (bytes === 0) return "0 Bytes"
++  const k = 1024
++  const sizes = ["Bytes", "KB", "MB", "GB", "TB"]
++  const i = Math.floor(Math.log(bytes) / Math.log(k))
++  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i]
++}
++
++function formatUptime(seconds: number): string {
++  const d = Math.floor(seconds / 86400)
++  const h = Math.floor((seconds % 86400) / 3600)
++  const m = Math.floor((seconds % 3600) / 60)
++  if (d > 0) return `${d}d ${h}h`
++  if (h > 0) return `${h}h ${m}m`
++  return `${m}m`
++}
++
++async function getKernelVersion(): Promise<string> {
++  try {
++    if (os.platform() === "win32") return os.release()
++    const { stdout } = await execAsync("uname -r", { timeout: 3000 })
++    return stdout.trim()
++  } catch {
++    return os.release()
++  }
++}
++
++async function ensureAdmin() {
++  const cookieStore = await cookies()
++  const token = cookieStore.get("token")?.value
++  if (!token) return false
++  const payload = await verifyBrowserToken(token)
++  if (!payload) return false
++  const user = await getCurrentUser(payload.sub)
++  return Boolean(user && user.admin === 1 && user.banned !== 1)
++}
++
++export async function GET() {
++  if (!(await ensureAdmin())) {
++    return NextResponse.json({ error: "Forbidden" }, { status: 403 })
++  }
++
++  try {
++    const [cpuPercent, disk, kernel] = await Promise.all([
++      getCpuUsage(),
++      getDiskInfo(),
++      getKernelVersion(),
++    ])
++
++    const totalMem = os.totalmem()
++    const freeMem = os.freemem()
++    const usedMem = totalMem - freeMem
++    const ramPercent = Math.round((usedMem / totalMem) * 100)
++
++    const cpuModel = os.cpus()[0]?.model || "Unknown CPU"
++    const cpuCores = os.cpus().length
++    const uptime = os.uptime()
++    const hostname = os.hostname()
++    const platform = `${os.platform()} (${os.arch()})`
++
++    return NextResponse.json({
++      cpu: { percent: cpuPercent, model: cpuModel, cores: cpuCores },
++      ram: {
++        percent: ramPercent,
++        used: formatBytes(usedMem),
++        total: formatBytes(totalMem),
++      },
++      disk: {
++        percent: disk.percent,
++        used: formatBytes(disk.used),
++        free: formatBytes(disk.free),
++        total: formatBytes(disk.total),
++      },
++      uptime: { formatted: formatUptime(uptime), seconds: uptime },
++      system: {
++        hostname,
++        platform,
++        kernel,
++        nodeVersion: process.version,
++      },
++    })
++  } catch (error) {
++    console.error("System status error:", error)
++    return NextResponse.json({ error: "Failed to get system status" }, { status: 500 })
++  }
++}
+--- a/src/app/authentication/layout.tsx
++++ b/src/app/authentication/layout.tsx
+@@ -1,178 +1,178 @@
+-import type { ReactNode } from "react"
+-import Link from "next/link"
+-import { cookies } from "next/headers"
+-import { redirect } from "next/navigation"
+-import { ThemeProvider } from "@/components/theme-provider"
+-import { TRPCReactProvider } from "@/trpc/client"
+-import { getCachedGeneralSettings } from "@/services/settings.service"
+-import { isSetupComplete } from "@/services/setup.service"
+-import { verifyToken } from "@/services/auth.service"
+-import { AnimatedGridPattern } from "@/components/ui/animated-grid-pattern"
+-import { AuthBrandProvider } from "@/components/auth/auth-brand-context"
+-import { cn } from "@/lib/utils"
+-
+-// Auth layout gating redirect /setup theo DB → phải chạy runtime mỗi request.
+-export const dynamic = "force-dynamic"
+-
+-/* ── Duotone feature icons (branding panel) ── */
+-function ShieldDuo({ className }: { className?: string }) {
+-  return (
+-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden>
+-      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 01-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 011-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 011.52 0C14.51 3.81 17 5 19 5a1 1 0 011 1z" opacity=".5" />
+-      <path d="M9 12l2 2 4-4" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+-    </svg>
+-  )
+-}
+-function RocketDuo({ className }: { className?: string }) {
+-  return (
+-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden>
+-      <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 00-2.91-.09z" opacity=".5" />
+-      <path d="M12 15l-3-3c1-4 4.5-7.5 10-9-1.5 5.5-5 9-9 12z" />
+-    </svg>
+-  )
+-}
+-function BoltDuo({ className }: { className?: string }) {
+-  return (
+-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden>
+-      <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z" opacity=".55" />
+-    </svg>
+-  )
+-}
+-
+-const HIGHLIGHTS = [
+-  { Icon: ShieldDuo, title: "Bảo mật 2FA", desc: "Mã hóa & giám sát 24/7" },
+-  { Icon: RocketDuo, title: "Kích hoạt tức thì", desc: "Tự động ngay sau thanh toán" },
+-  { Icon: BoltDuo, title: "Uptime 99.9%", desc: "Hạ tầng ổn định, tốc độ cao" },
+-]
+-
+-export default async function AuthLayout({ children }: { children: ReactNode }) {
+-  // Gate: chưa setup → redirect /setup
+-  const setupDone = await isSetupComplete()
+-  if (!setupDone) {
+-    redirect("/setup")
+-  }
+-
+-  // Gate: đã đăng nhập → đẩy thẳng dashboard, không hiện form login/register.
+-  // Tránh user nhầm là "hết session" khi vào lại /authentication/login.
+-  // Lưu ý: redirect() throw NEXT_REDIRECT — phải gọi NGOÀI try/catch.
+-  const cookieStore = await cookies()
+-  const token = cookieStore.get("token")?.value
+-  let isAuthed = false
+-  if (token) {
+-    try {
+-      const payload = verifyToken(token)
+-      if (payload?.sub) isAuthed = true
+-    } catch {
+-      // Token hỏng/expired → cho qua, hiện form login để user đăng nhập lại.
+-    }
+-  }
+-  if (isAuthed) {
+-    redirect("/dashboard")
+-  }
+-
+-  const site = await getCachedGeneralSettings()
+-  const title = site.siteTitle || "vanchungdev"
+-  const desc =
+-    site.siteDescription ||
+-    "Nền tảng cung cấp mã nguồn, hosting, tên miền và dịch vụ số uy tín."
+-  const logo = site.logoDark || site.logoLight || null
+-
+-  return (
+-    <ThemeProvider>
+-      <AuthBrandProvider logo={logo} title={title}>
+-        <div className="grid min-h-dvh lg:grid-cols-[1.05fr_1fr]">
+-          {/* ── Left: Form area ── */}
+-          <main className="relative flex flex-col items-center justify-center bg-background px-6 py-10 md:px-10">
+-            {/* subtle top accent bar */}
+-            <div className="pointer-events-none absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-primary via-violet-500 to-primary/0" />
+-
+-            <div className="relative z-10 w-full max-w-md">
+-              <TRPCReactProvider>{children}</TRPCReactProvider>
+-            </div>
+-
+-            <p className="relative z-10 mt-10 text-center text-xs text-muted-foreground">
+-              © {new Date().getFullYear()} {title}. Bảo lưu mọi quyền.
+-            </p>
+-          </main>
+-
+-          {/* ── Right: Branding panel with animated grid ── */}
+-          <aside className="relative hidden flex-col justify-between overflow-hidden bg-zinc-950 p-12 text-white lg:flex xl:p-16">
+-            {/* Animated grid background */}
+-            <AnimatedGridPattern
+-              numSquares={40}
+-              maxOpacity={0.35}
+-              duration={3}
+-              repeatDelay={0.8}
+-              width={48}
+-              height={48}
+-              className={cn(
+-                "inset-0 h-full w-full skew-y-0 fill-primary/25 stroke-primary/25",
+-                "[mask-image:radial-gradient(600px_circle_at_center,white,transparent)]"
+-              )}
+-            />
+-            {/* Color wash */}
+-            <div className="pointer-events-none absolute inset-0">
+-              <div className="absolute inset-0 bg-gradient-to-tr from-primary/25 via-transparent to-violet-500/20" />
+-              <div className="absolute -top-24 -right-24 size-[420px] rounded-full bg-primary/20 blur-[130px]" />
+-              <div className="absolute -bottom-32 -left-24 size-[420px] rounded-full bg-violet-500/15 blur-[130px]" />
+-            </div>
+-
+-            {/* Top: logo */}
+-            <div className="relative z-10">
+-              <Link href="/" className="inline-flex items-center gap-2">
+-                {logo ? (
+-                  /* eslint-disable-next-line @next/next/no-img-element */
+-                  <img src={logo} alt={title} className="h-10 w-auto" />
+-                ) : (
+-                  <span className="text-xl font-extrabold tracking-tight text-white">{title}</span>
+-                )}
+-              </Link>
+-            </div>
+-
+-            {/* Middle: headline + highlights */}
+-            <div className="relative z-10 space-y-10">
+-              <div>
+-                <span className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs font-medium text-zinc-300 backdrop-blur-sm">
+-                  <span className="size-1.5 rounded-full bg-emerald-400" />
+-                  Nền tảng dịch vụ số #1
+-                </span>
+-                <h2 className="mt-5 text-3xl font-bold leading-tight xl:text-4xl">
+-                  Mọi dịch vụ số,
+-                  <br />
+-                  <span className="bg-gradient-to-r from-primary to-violet-400 bg-clip-text text-transparent">
+-                    trong một nền tảng.
+-                  </span>
+-                </h2>
+-                <p className="mt-4 max-w-md text-sm leading-relaxed text-zinc-400">{desc}</p>
+-              </div>
+-
+-              <ul className="space-y-4">
+-                {HIGHLIGHTS.map((h, i) => (
+-                  <li key={i} className="flex items-center gap-4">
+-                    <div className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/5 backdrop-blur-sm">
+-                      <h.Icon className="size-6 text-primary" />
+-                    </div>
+-                    <div>
+-                      <h4 className="text-sm font-semibold text-white">{h.title}</h4>
+-                      <p className="text-xs text-zinc-400">{h.desc}</p>
+-                    </div>
+-                  </li>
+-                ))}
+-              </ul>
+-            </div>
+-
+-            {/* Bottom: quote */}
+-            <div className="relative z-10">
+-              <blockquote className="border-l-2 border-primary/50 pl-4">
+-                <p className="text-sm italic text-zinc-300">
+-                  &ldquo;Hệ thống ổn định, thanh toán nhanh, giao hàng tức thì.&rdquo;
+-                </p>
+-                <footer className="mt-2 text-xs text-zinc-500">— Hàng nghìn khách hàng tin dùng</footer>
+-              </blockquote>
+-            </div>
+-          </aside>
+-        </div>
+-      </AuthBrandProvider>
+-    </ThemeProvider>
+-  )
+-}
++import type { ReactNode } from "react"
++import Link from "next/link"
++import { cookies } from "next/headers"
++import { redirect } from "next/navigation"
++import { ThemeProvider } from "@/components/theme-provider"
++import { TRPCReactProvider } from "@/trpc/client"
++import { getCachedGeneralSettings } from "@/services/settings.service"
++import { isSetupComplete } from "@/services/setup.service"
++import { verifyBrowserToken } from "@/services/auth.service"
++import { AnimatedGridPattern } from "@/components/ui/animated-grid-pattern"
++import { AuthBrandProvider } from "@/components/auth/auth-brand-context"
++import { cn } from "@/lib/utils"
++
++// Auth layout gating redirect /setup theo DB → phải chạy runtime mỗi request.
++export const dynamic = "force-dynamic"
++
++/* ── Duotone feature icons (branding panel) ── */
++function ShieldDuo({ className }: { className?: string }) {
++  return (
++    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden>
++      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 01-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 011-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 011.52 0C14.51 3.81 17 5 19 5a1 1 0 011 1z" opacity=".5" />
++      <path d="M9 12l2 2 4-4" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
++    </svg>
++  )
++}
++function RocketDuo({ className }: { className?: string }) {
++  return (
++    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden>
++      <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 00-2.91-.09z" opacity=".5" />
++      <path d="M12 15l-3-3c1-4 4.5-7.5 10-9-1.5 5.5-5 9-9 12z" />
++    </svg>
++  )
++}
++function BoltDuo({ className }: { className?: string }) {
++  return (
++    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden>
++      <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z" opacity=".55" />
++    </svg>
++  )
++}
++
++const HIGHLIGHTS = [
++  { Icon: ShieldDuo, title: "Bảo mật 2FA", desc: "Mã hóa & giám sát 24/7" },
++  { Icon: RocketDuo, title: "Kích hoạt tức thì", desc: "Tự động ngay sau thanh toán" },
++  { Icon: BoltDuo, title: "Uptime 99.9%", desc: "Hạ tầng ổn định, tốc độ cao" },
++]
++
++export default async function AuthLayout({ children }: { children: ReactNode }) {
++  // Gate: chưa setup → redirect /setup
++  const setupDone = await isSetupComplete()
++  if (!setupDone) {
++    redirect("/setup")
++  }
++
++  // Gate: đã đăng nhập → đẩy thẳng dashboard, không hiện form login/register.
++  // Tránh user nhầm là "hết session" khi vào lại /authentication/login.
++  // Lưu ý: redirect() throw NEXT_REDIRECT — phải gọi NGOÀI try/catch.
++  const cookieStore = await cookies()
++  const token = cookieStore.get("token")?.value
++  let isAuthed = false
++  if (token) {
++    try {
++      const payload = await verifyBrowserToken(token)
++      if (payload?.sub) isAuthed = true
++    } catch {
++      // Token hỏng/expired → cho qua, hiện form login để user đăng nhập lại.
++    }
++  }
++  if (isAuthed) {
++    redirect("/dashboard")
++  }
++
++  const site = await getCachedGeneralSettings()
++  const title = site.siteTitle || "vanchungdev"
++  const desc =
++    site.siteDescription ||
++    "Nền tảng cung cấp mã nguồn, hosting, tên miền và dịch vụ số uy tín."
++  const logo = site.logoDark || site.logoLight || null
++
++  return (
++    <ThemeProvider>
++      <AuthBrandProvider logo={logo} title={title}>
++        <div className="grid min-h-dvh lg:grid-cols-[1.05fr_1fr]">
++          {/* ── Left: Form area ── */}
++          <main className="relative flex flex-col items-center justify-center bg-background px-6 py-10 md:px-10">
++            {/* subtle top accent bar */}
++            <div className="pointer-events-none absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-primary via-violet-500 to-primary/0" />
++
++            <div className="relative z-10 w-full max-w-md">
++              <TRPCReactProvider>{children}</TRPCReactProvider>
++            </div>
++
++            <p className="relative z-10 mt-10 text-center text-xs text-muted-foreground">
++              © {new Date().getFullYear()} {title}. Bảo lưu mọi quyền.
++            </p>
++          </main>
++
++          {/* ── Right: Branding panel with animated grid ── */}
++          <aside className="relative hidden flex-col justify-between overflow-hidden bg-zinc-950 p-12 text-white lg:flex xl:p-16">
++            {/* Animated grid background */}
++            <AnimatedGridPattern
++              numSquares={40}
++              maxOpacity={0.35}
++              duration={3}
++              repeatDelay={0.8}
++              width={48}
++              height={48}
++              className={cn(
++                "inset-0 h-full w-full skew-y-0 fill-primary/25 stroke-primary/25",
++                "[mask-image:radial-gradient(600px_circle_at_center,white,transparent)]"
++              )}
++            />
++            {/* Color wash */}
++            <div className="pointer-events-none absolute inset-0">
++              <div className="absolute inset-0 bg-gradient-to-tr from-primary/25 via-transparent to-violet-500/20" />
++              <div className="absolute -top-24 -right-24 size-[420px] rounded-full bg-primary/20 blur-[130px]" />
++              <div className="absolute -bottom-32 -left-24 size-[420px] rounded-full bg-violet-500/15 blur-[130px]" />
++            </div>
++
++            {/* Top: logo */}
++            <div className="relative z-10">
++              <Link href="/" className="inline-flex items-center gap-2">
++                {logo ? (
++                  /* eslint-disable-next-line @next/next/no-img-element */
++                  <img src={logo} alt={title} className="h-10 w-auto" />
++                ) : (
++                  <span className="text-xl font-extrabold tracking-tight text-white">{title}</span>
++                )}
++              </Link>
++            </div>
++
++            {/* Middle: headline + highlights */}
++            <div className="relative z-10 space-y-10">
++              <div>
++                <span className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs font-medium text-zinc-300 backdrop-blur-sm">
++                  <span className="size-1.5 rounded-full bg-emerald-400" />
++                  Nền tảng dịch vụ số #1
++                </span>
++                <h2 className="mt-5 text-3xl font-bold leading-tight xl:text-4xl">
++                  Mọi dịch vụ số,
++                  <br />
++                  <span className="bg-gradient-to-r from-primary to-violet-400 bg-clip-text text-transparent">
++                    trong một nền tảng.
++                  </span>
++                </h2>
++                <p className="mt-4 max-w-md text-sm leading-relaxed text-zinc-400">{desc}</p>
++              </div>
++
++              <ul className="space-y-4">
++                {HIGHLIGHTS.map((h, i) => (
++                  <li key={i} className="flex items-center gap-4">
++                    <div className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/5 backdrop-blur-sm">
++                      <h.Icon className="size-6 text-primary" />
++                    </div>
++                    <div>
++                      <h4 className="text-sm font-semibold text-white">{h.title}</h4>
++                      <p className="text-xs text-zinc-400">{h.desc}</p>
++                    </div>
++                  </li>
++                ))}
++              </ul>
++            </div>
++
++            {/* Bottom: quote */}
++            <div className="relative z-10">
++              <blockquote className="border-l-2 border-primary/50 pl-4">
++                <p className="text-sm italic text-zinc-300">
++                  &ldquo;Hệ thống ổn định, thanh toán nhanh, giao hàng tức thì.&rdquo;
++                </p>
++                <footer className="mt-2 text-xs text-zinc-500">— Hàng nghìn khách hàng tin dùng</footer>
++              </blockquote>
++            </div>
++          </aside>
++        </div>
++      </AuthBrandProvider>
++    </ThemeProvider>
++  )
++}
+--- a/src/app/reffer/route.ts
++++ b/src/app/reffer/route.ts
+@@ -1,78 +1,78 @@
+-/**
+- * GET /reffer?aff=<refId>
+- *
+- * Route handler — không phải page. Chạy server-side với runtime nodejs:
+- *  1. Validate refId (24 hex)
+- *  2. Track click (anti-fraud: bot UA, self-click, throttle)
+- *  3. Set cookie aff_ref 30 ngày
+- *  4. Redirect:
+- *     - Đã login → /dashboard
+- *     - Chưa login → /authentication/register (cookie tự pickup)
+- */
+-import { NextRequest, NextResponse } from "next/server"
+-import { trackAffiliateClick } from "@/services/affiliate.service"
+-import { verifyToken } from "@/services/auth.service"
+-import { buildAbsoluteUrl } from "@/lib/url"
+-
+-export const runtime = "nodejs"
+-export const dynamic = "force-dynamic"
+-
+-export async function GET(request: NextRequest) {
+-  const refId = request.nextUrl.searchParams.get("aff")?.trim() || ""
+-  const isValid = /^[a-f0-9]{24}$/i.test(refId)
+-  const token = request.cookies.get("token")?.value
+-  const isAuthed = !!token
+-
+-  // Lookup authed userId (best-effort) để chống self-click
+-  let authedUserId: string | null = null
+-  if (isAuthed && token) {
+-    try {
+-      const payload = verifyToken(token)
+-      authedUserId = payload?.sub ?? null
+-    } catch {
+-      authedUserId = null
+-    }
+-  }
+-
+-  // Click track — phải AWAIT (route handler trả response xong sẽ kill async)
+-  if (isValid) {
+-    const ip =
+-      request.headers.get("x-forwarded-for")?.split(",")[0].trim() ||
+-      request.headers.get("x-real-ip") ||
+-      null
+-    const userAgent = request.headers.get("user-agent")
+-    try {
+-      await trackAffiliateClick({
+-        refId: refId.toLowerCase(),
+-        ip,
+-        userAgent,
+-        authedUserId,
+-      })
+-    } catch {
+-      // ignore — track click best-effort
+-    }
+-  }
+-
+-  // Build redirect target — KHÔNG kèm ?aff= trên URL (cookie đã đủ).
+-  // Dùng buildAbsoluteUrl để lấy origin thật sau reverse proxy
+-  // (request.url của Next.js có thể trả 0.0.0.0:3000).
+-  const target = buildAbsoluteUrl(
+-    request,
+-    isAuthed ? "/dashboard" : "/authentication/register"
+-  )
+-
+-  const res = NextResponse.redirect(target)
+-
+-  // Set cookie aff_ref 30 ngày (sameSite=lax, không httpOnly để client đọc)
+-  if (isValid && !request.cookies.get("aff_ref")?.value) {
+-    res.cookies.set("aff_ref", refId.toLowerCase(), {
+-      httpOnly: false,
+-      secure: process.env.NODE_ENV === "production",
+-      sameSite: "lax",
+-      path: "/",
+-      maxAge: 30 * 24 * 60 * 60,
+-    })
+-  }
+-
+-  return res
+-}
++/**
++ * GET /reffer?aff=<refId>
++ *
++ * Route handler — không phải page. Chạy server-side với runtime nodejs:
++ *  1. Validate refId (24 hex)
++ *  2. Track click (anti-fraud: bot UA, self-click, throttle)
++ *  3. Set cookie aff_ref 30 ngày
++ *  4. Redirect:
++ *     - Đã login → /dashboard
++ *     - Chưa login → /authentication/register (cookie tự pickup)
++ */
++import { NextRequest, NextResponse } from "next/server"
++import { trackAffiliateClick } from "@/services/affiliate.service"
++import { verifyBrowserToken } from "@/services/auth.service"
++import { buildAbsoluteUrl } from "@/lib/url"
++
++export const runtime = "nodejs"
++export const dynamic = "force-dynamic"
++
++export async function GET(request: NextRequest) {
++  const refId = request.nextUrl.searchParams.get("aff")?.trim() || ""
++  const isValid = /^[a-f0-9]{24}$/i.test(refId)
++  const token = request.cookies.get("token")?.value
++  const claims = token ? await verifyBrowserToken(token) : null
++  const isAuthed = Boolean(claims)
++
++  // Lookup authed userId (best-effort) để chống self-click
++  let authedUserId: string | null = null
++  if (isAuthed && token) {
++    try {
++      authedUserId = claims?.sub ?? null
++    } catch {
++      authedUserId = null
++    }
++  }
++
++  // Click track — phải AWAIT (route handler trả response xong sẽ kill async)
++  if (isValid) {
++    const ip =
++      request.headers.get("x-forwarded-for")?.split(",")[0].trim() ||
++      request.headers.get("x-real-ip") ||
++      null
++    const userAgent = request.headers.get("user-agent")
++    try {
++      await trackAffiliateClick({
++        refId: refId.toLowerCase(),
++        ip,
++        userAgent,
++        authedUserId,
++      })
++    } catch {
++      // ignore — track click best-effort
++    }
++  }
++
++  // Build redirect target — KHÔNG kèm ?aff= trên URL (cookie đã đủ).
++  // Dùng buildAbsoluteUrl để lấy origin thật sau reverse proxy
++  // (request.url của Next.js có thể trả 0.0.0.0:3000).
++  const target = buildAbsoluteUrl(
++    request,
++    isAuthed ? "/dashboard" : "/authentication/register"
++  )
++
++  const res = NextResponse.redirect(target)
++
++  // Set cookie aff_ref 30 ngày (sameSite=lax, không httpOnly để client đọc)
++  if (isValid && !request.cookies.get("aff_ref")?.value) {
++    res.cookies.set("aff_ref", refId.toLowerCase(), {
++      httpOnly: false,
++      secure: process.env.NODE_ENV === "production",
++      sameSite: "lax",
++      path: "/",
++      maxAge: 30 * 24 * 60 * 60,
++    })
++  }
++
++  return res
++}
+--- a/src/app/smm/layout.tsx
++++ b/src/app/smm/layout.tsx
+@@ -1,5 +1,6 @@
+ import type { ReactNode } from "react"
+ import { SmmLocaleProvider, SmmLanguageSwitcher } from "@/components/smm/SmmLocaleProvider"
++import { SmmNavigation } from "@/components/smm/SmmNavigation"
+ export default function SmmLayout({ children }: { children: ReactNode }) {
+-  return <SmmLocaleProvider><SmmLanguageSwitcher />{children}</SmmLocaleProvider>
++  return <SmmLocaleProvider><SmmLanguageSwitcher /><SmmNavigation />{children}</SmmLocaleProvider>
+ }
+--- a/src/app/smm/page.tsx
++++ b/src/app/smm/page.tsx
+@@ -3,6 +3,7 @@
+ import { useQuery } from "@tanstack/react-query"
+ import { useTRPC } from "@/trpc/client"
+ import Link from "next/link"
++import { SmmUtmConsent } from "@/components/smm/SmmUtmConsent"
+ import { MarketAppFrame, MarketHeading } from "@/components/marketplace/market-app-frame"
+ import { useSmmLocale } from "@/components/smm/SmmLocaleProvider"
+ import { formatDisplayConversion, type SmmDisplayCurrency } from "@/lib/smm/currency"
+@@ -30,6 +31,7 @@
+   })
+   return <MarketAppFrame>
+     <main className="mx-auto max-w-5xl space-y-6 p-4">
++      <SmmUtmConsent />
+       <MarketHeading title={t("catalog.title")} subtitle={t("catalog.subtitle")} />
+       {infoError && <p role="alert" className="rounded-lg border p-4 text-destructive">{infoError.message}</p>}
+       {info?.mode === "disabled" ? <div className="rounded-xl border p-5">{t("catalog.disabled")}</div> : <>
+--- a/src/lib/session.ts
++++ b/src/lib/session.ts
+@@ -1,83 +1,83 @@
+-/**
+- * Server-side session helper.
+- *
+- * Sử dụng `cache()` của React để dedupe trong 1 request — nhiều RSC
+- * cùng gọi `getSession()` chỉ chạy 1 lần đọc cookie + DB.
+- *
+- * KHÔNG dùng ở Client Component. Truyền session qua props/Provider.
+- */
+-import "server-only"
+-import { cache } from "react"
+-import { cookies } from "next/headers"
+-import { redirect } from "next/navigation"
+-import { verifyToken, getCurrentUser } from "@/services/auth.service"
+-
+-export type SessionUser = {
+-  _id: string
+-  username: string
+-  fullname: string | null
+-  avatar: string | null
+-  email: string
+-  admin: number
+-  banned: number
+-  money: number
+-  totalMoney: number
+-  rewardPoints: number
+-  refMoney: number
+-  refId: string | null
+-  status2fa: number
+-  createdAt: string | null
+-  updatedAt: string | null
+-  lastSeen: string | null
+-  [key: string]: any
+-}
+-
+-export const getSession = cache(async (): Promise<SessionUser | null> => {
+-  const c = await cookies()
+-  const token = c.get("token")?.value
+-  if (!token) return null
+-
+-  const payload = verifyToken(token)
+-  if (!payload?.sub) return null
+-
+-  const user = await getCurrentUser(payload.sub)
+-  if (!user) return null
+-
+-  // Defensive: nếu user bị banned thì không trả về session hợp lệ
+-  if (user.banned === 1) return null
+-
+-  // Serialize cho boundary RSC -> Client: ObjectId -> string, Date -> ISO.
+-  return {
+-    ...user,
+-    _id: String(user._id),
+-    createdAt: serializeDate(user.createdAt),
+-    updatedAt: serializeDate(user.updatedAt),
+-    lastSeen: serializeDate(user.lastSeen),
+-  } as unknown as SessionUser
+-})
+-
+-function serializeDate(v: any): string | null {
+-  if (!v) return null
+-  if (v instanceof Date) return v.toISOString()
+-  if (typeof v === "string") return v
+-  return null
+-}
+-
+-/**
+- * Bắt buộc có session, redirect về login nếu chưa auth.
+- * Dùng trong layout của route group cần auth.
+- */
+-export async function requireSession(redirectTo = "/authentication/login"): Promise<SessionUser> {
+-  const u = await getSession()
+-  if (!u) redirect(redirectTo)
+-  return u
+-}
+-
+-/**
+- * Bắt buộc admin role, redirect về dashboard nếu không phải admin.
+- */
+-export async function requireAdmin(): Promise<SessionUser> {
+-  const u = await requireSession()
+-  if (u.admin !== 1) redirect("/dashboard")
+-  return u
+-}
++/**
++ * Server-side session helper.
++ *
++ * Sử dụng `cache()` của React để dedupe trong 1 request — nhiều RSC
++ * cùng gọi `getSession()` chỉ chạy 1 lần đọc cookie + DB.
++ *
++ * KHÔNG dùng ở Client Component. Truyền session qua props/Provider.
++ */
++import "server-only"
++import { cache } from "react"
++import { cookies } from "next/headers"
++import { redirect } from "next/navigation"
++import { verifyBrowserToken, getCurrentUser } from "@/services/auth.service"
++
++export type SessionUser = {
++  _id: string
++  username: string
++  fullname: string | null
++  avatar: string | null
++  email: string
++  admin: number
++  banned: number
++  money: number
++  totalMoney: number
++  rewardPoints: number
++  refMoney: number
++  refId: string | null
++  status2fa: number
++  createdAt: string | null
++  updatedAt: string | null
++  lastSeen: string | null
++  [key: string]: any
++}
++
++export const getSession = cache(async (): Promise<SessionUser | null> => {
++  const c = await cookies()
++  const token = c.get("token")?.value
++  if (!token) return null
++
++  const payload = await verifyBrowserToken(token)
++  if (!payload?.sub) return null
++
++  const user = await getCurrentUser(payload.sub)
++  if (!user) return null
++
++  // Defensive: nếu user bị banned thì không trả về session hợp lệ
++  if (user.banned === 1) return null
++
++  // Serialize cho boundary RSC -> Client: ObjectId -> string, Date -> ISO.
++  return {
++    ...user,
++    _id: String(user._id),
++    createdAt: serializeDate(user.createdAt),
++    updatedAt: serializeDate(user.updatedAt),
++    lastSeen: serializeDate(user.lastSeen),
++  } as unknown as SessionUser
++})
++
++function serializeDate(v: any): string | null {
++  if (!v) return null
++  if (v instanceof Date) return v.toISOString()
++  if (typeof v === "string") return v
++  return null
++}
++
++/**
++ * Bắt buộc có session, redirect về login nếu chưa auth.
++ * Dùng trong layout của route group cần auth.
++ */
++export async function requireSession(redirectTo = "/authentication/login"): Promise<SessionUser> {
++  const u = await getSession()
++  if (!u) redirect(redirectTo)
++  return u
++}
++
++/**
++ * Bắt buộc admin role, redirect về dashboard nếu không phải admin.
++ */
++export async function requireAdmin(): Promise<SessionUser> {
++  const u = await requireSession()
++  if (u.admin !== 1) redirect("/dashboard")
++  return u
++}
+--- a/src/services/auth.service.ts
++++ b/src/services/auth.service.ts
+@@ -60,6 +60,15 @@
+   } catch {
+     return null
+   }
++}
++
++/** X05: async validation adds a revocation check only when explicitly enabled. */
++export async function verifyBrowserToken(token: string) {
++  const claims = verifyToken(token)
++  if (!claims) return null
++  const { validBrowserSession } = await import("@/services/smm/session-control.service")
++  if (!await validBrowserSession(claims.sub, token)) return null
++  return claims
+ }
+ 
+ /** Strip sensitive fields from user (object form) */
+--- a/src/socket/io.ts
++++ b/src/socket/io.ts
+@@ -21,7 +21,7 @@
+ import mongoose from "mongoose"
+ import { RateLimiterMemory, RateLimiterRedis } from "rate-limiter-flexible"
+ import Redis from "ioredis"
+-import { randomUUID } from "node:crypto"
++import { randomUUID, createHash } from "node:crypto"
+ import { socketLog } from "./logger"
+ 
+ interface SocketUser {
+@@ -53,7 +53,7 @@
+ }
+ 
+ /** Verify JWT cookie → user payload (zero-DB). Null nếu thiếu/sai. */
+-function verifySocketUser(socket: Socket): SocketUser | null {
++async function verifySocketUser(socket: Socket): Promise<SocketUser | null> {
+   const cookies = parseCookies(socket.handshake.headers.cookie || "")
+   const token = cookies.token || (socket.handshake.auth?.token as string | undefined)
+   const secret = requireJwtSecret()
+@@ -61,6 +61,17 @@
+   try {
+     const payload = jwt.verify(token, secret, { algorithms: ["HS256"] }) as { sub?: string; admin?: number; purpose?: string }
+     if (!payload?.sub || payload.purpose !== undefined) return null
++    if (process.env.SMM_SESSION_CONTROL_ENABLED === "true") {
++      // Same DB-backed opt-in revocation check as HTTP. Socket.IO uses relative imports only.
++      const db = mongoose.connection.db
++      if (!db || !mongoose.isValidObjectId(payload.sub) || token.length > 8192) return null
++      const tokenDigest = createHash("sha256").update(token).digest("hex")
++      const session = await db.collection("auth_browser_sessions").findOne({
++        userId: new mongoose.Types.ObjectId(payload.sub), tokenDigest,
++        revokedAt: null, expiresAt: { $gt: new Date() },
++      }, { projection: { _id: 1 } })
++      if (!session) return null
++    }
+     return { userId: payload.sub, admin: payload.admin || 0 }
+   } catch {
+     return null
+@@ -185,8 +196,8 @@
+ // ─── /customer namespace ──────────────────────────────────────────────────
+ function setupCustomerNamespace(ns: Namespace, eventLimiter: RateLimiterMemory | RateLimiterRedis) {
+   // #1 Middleware: verify JWT → gắn user. Ẩn danh KHÔNG cho qua (vùng login).
+-  ns.use((socket, next) => {
+-    const user = verifySocketUser(socket)
++  ns.use(async (socket, next) => {
++    const user = await verifySocketUser(socket)
+     if (!user) {
+       socketLog.authFail({ ns: "/customer", socketId: socket.id, ip: getIp(socket), reason: "no/invalid token" })
+       return next(new Error("UNAUTHORIZED"))
+@@ -232,8 +243,8 @@
+ // ─── /admin namespace ───────────────────────────────────────────────────────
+ function setupAdminNamespace(ns: Namespace, eventLimiter: RateLimiterMemory | RateLimiterRedis) {
+   // Middleware: verify JWT + bắt buộc admin === 1 (chặn user thường vào ns admin).
+-  ns.use((socket, next) => {
+-    const user = verifySocketUser(socket)
++  ns.use(async (socket, next) => {
++    const user = await verifySocketUser(socket)
+     if (!user) {
+       socketLog.authFail({ ns: "/admin", socketId: socket.id, ip: getIp(socket), reason: "no/invalid token" })
+       return next(new Error("UNAUTHORIZED"))
+--- a/src/trpc/init.ts
++++ b/src/trpc/init.ts
+@@ -1,7 +1,7 @@
+ import { initTRPC, TRPCError } from "@trpc/server"
+ import superjson from "superjson"
+ import { cookies } from "next/headers"
+-import { verifyToken, getCurrentUser } from "@/services/auth.service"
++import { verifyBrowserToken, getCurrentUser } from "@/services/auth.service"
+ import { assertNotMaintenance } from "@/lib/maintenance-guard"
+ import { User } from "@/models/user.model"
+ import { logger } from "@/lib/logger"
+@@ -12,7 +12,7 @@
+ 
+   let userId: string | null = null
+   if (token) {
+-    const payload = verifyToken(token)
++    const payload = await verifyBrowserToken(token)
+     if (payload) userId = payload.sub
+   }
+ 
+--- a/src/trpc/routers/admin-smm.router.ts
++++ b/src/trpc/routers/admin-smm.router.ts
+@@ -1,3 +1,6 @@
++import { SMM_MENU_KEYS, SMM_ACCENTS } from "@/lib/smm/menu"
++import { getSmmMenu, saveSmmMenu } from "@/services/smm/menu.service"
++import { listSmmUtmSummary } from "@/services/smm/utm.service"
+ import { z } from "zod"
+ import { assertSmmAdminPermission, assignSmmAdminRole, listSmmAdminAssignments } from "@/services/smm/admin-rbac.service"
+ import { getSmmAdminReport } from "@/services/smm/report.service"
+@@ -121,4 +124,17 @@
+       return result
+     }),
+ 
++  menuConfig: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "catalog.read"); return next({ ctx }) })
++    .query(() => getSmmMenu()),
++  saveMenuConfig: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "access.manage"); return next({ ctx }) })
++    .input(z.object({ accent: z.enum(SMM_ACCENTS), entries: z.array(z.object({ key: z.enum(SMM_MENU_KEYS), enabled: z.boolean() }).strict()).length(SMM_MENU_KEYS.length) }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("admin.smm.menu", String(ctx.user._id)), "admin.smm.menu")
++      const result = await saveSmmMenu(input as Parameters<typeof saveSmmMenu>[0], String(ctx.user._id))
++      await insertLog({ userId: ctx.user._id, action: "SMM: cập nhật menu và màu giao diện SMM", ip: ctx.ip }).catch(() => {})
++      return result
++    }),
++  utmSummary: adminProcedure.use(async ({ ctx, next }) => { await assertSmmAdminPermission(String(ctx.user._id), "reports.read"); return next({ ctx }) })
++    .query(() => listSmmUtmSummary()),
++
+ })
+--- a/src/trpc/routers/auth.router.ts
++++ b/src/trpc/routers/auth.router.ts
+@@ -1,372 +1,382 @@
+-import { z } from "zod"
+-import { zObjectId, zObjectIdArray } from "@/lib/zod-schemas"
+-import { TRPCError } from "@trpc/server"
+-import { baseProcedure, protectedProcedure, createTRPCRouter, loggedProcedure } from "../init"
+-import { registerUser, loginUser, logoutUser } from "@/services/auth.service"
+-import { User } from "@/models/user.model"
+-import { insertLog } from "@/services/log.service"
+-import { cookies, headers } from "next/headers"
+-import { authLimiter, consumeRateLimit, composeKey } from "@/lib/rate-limit"
+-import { consumeAuthLimit } from "@/lib/auth-rate-limit"
+-import { logger } from "@/lib/logger"
+-
+-const registerInput = z.object({
+-  username: z.string().min(3).max(30).regex(/^[a-zA-Z0-9_]+$/, "Username chỉ chứa chữ, số và dấu _"),
+-  fullname: z.string().min(2).max(100).trim(),
+-  email: z.string().email("Email không hợp lệ").max(255),
+-  password: z.string().min(6).max(128),
+-  confirmPassword: z.string().min(6).max(128),
+-  refId: z.string().max(50).optional(),
+-  captchaToken: z.string().max(2000).optional(),
+-})
+-
+-const loginInput = z.object({
+-  identifier: z.string().min(1).max(255).trim(),
+-  password: z.string().min(1).max(128),
+-  captchaToken: z.string().max(2000).optional(),
+-})
+-
+-export const authRouter = createTRPCRouter({
+-  register: loggedProcedure
+-    .input(registerInput)
+-    .mutation(async ({ input, ctx }) => {
+-      // Check register_enabled từ DB
+-      const { getSecurityConfig } = await import("@/lib/security-config")
+-      const secCfg = await getSecurityConfig()
+-      if (!secCfg.registerEnabled) {
+-        throw new TRPCError({ code: "FORBIDDEN", message: "Đăng ký tài khoản hiện đang tạm đóng" })
+-      }
+-
+-      // Rate-limit theo IP — chống brute-force tạo tài khoản (admin cấu hình)
+-      await consumeAuthLimit("register", composeKey("register", ctx.ip))
+-
+-      // Verify captcha (nếu admin bật)
+-      const { verifyCaptcha } = await import("@/lib/captcha")
+-      const captchaOk = await verifyCaptcha(input.captchaToken, "register", ctx.ip || undefined)
+-      if (!captchaOk) {
+-        throw new TRPCError({ code: "BAD_REQUEST", message: "Xác minh captcha thất bại" })
+-      }
+-
+-      if (input.password !== input.confirmPassword) {
+-        throw new TRPCError({ code: "BAD_REQUEST", message: "Mật khẩu xác nhận không khớp" })
+-      }
+-
+-      // ─── Affiliate ref auto-pickup từ cookie nếu form không gửi ────────────
+-      const cookieStore = await cookies()
+-      let refIdFinal: string | null = input.refId?.trim() || null
+-      if (!refIdFinal) {
+-        const cookie = cookieStore.get("aff_ref")?.value
+-        if (cookie && /^[a-f0-9]{24}$/i.test(cookie)) {
+-          refIdFinal = cookie.toLowerCase()
+-        }
+-      }
+-      // Validate format nếu form gửi (zod chỉ check max length)
+-      if (refIdFinal && !/^[a-f0-9]{24}$/i.test(refIdFinal)) {
+-        refIdFinal = null
+-      }
+-
+-      try {
+-        const user = await registerUser({
+-          username: input.username,
+-          fullname: input.fullname,
+-          email: input.email,
+-          password: input.password,
+-          refId: refIdFinal,
+-        })
+-
+-        // Clear aff cookie sau register — ngăn cookie cũ leak qua user khác
+-        cookieStore.delete("aff_ref")
+-
+-        // Lưu ip + device vào user (best effort)
+-        const h = await headers()
+-        const ip = ctx.ip || h.get("x-real-ip") || null
+-        const device = h.get("user-agent") || null
+-        User.updateOne({ _id: user._id }, { $set: { ip, device } }).catch(() => {})
+-
+-        // Log activity (best effort)
+-        await insertLog({
+-          userId: user._id,
+-          action: "Đăng ký tài khoản mới",
+-          ip,
+-          device,
+-        }).catch((err) => logger.error("insertLog failed", err, { module: "auth.register" }))
+-
+-        // Notify admin (best-effort)
+-        void import("@/services/notify.service").then((m) =>
+-          m.notifyRegister({
+-            userId: user._id as any,
+-            ip,
+-            device,
+-            ref: refIdFinal,
+-          })
+-        )
+-
+-        return { success: true, user }
+-      } catch (error: any) {
+-        if (error.message === "USERNAME_EXISTS") {
+-          throw new TRPCError({ code: "CONFLICT", message: "Tên đăng nhập đã tồn tại" })
+-        }
+-        if (error.message === "EMAIL_EXISTS") {
+-          throw new TRPCError({ code: "CONFLICT", message: "Email đã được sử dụng" })
+-        }
+-        logger.error("register failed", error, { module: "auth.register" })
+-        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Đã xảy ra lỗi" })
+-      }
+-    }),
+-
+-  login: loggedProcedure
+-    .input(loginInput)
+-    .mutation(async ({ input, ctx }) => {
+-      // Load security config 1 lần — quyết định session TTL
+-      const { getSecurityConfig } = await import("@/lib/security-config")
+-      const secCfg = await getSecurityConfig()
+-
+-      // Rate-limit STRICT (admin cấu hình): theo IP + theo identifier (chống credential stuffing)
+-      const ipKey = composeKey("login:ip", ctx.ip)
+-      const idKey = composeKey("login:id", input.identifier.toLowerCase())
+-      await consumeAuthLimit("login", ipKey)
+-      await consumeAuthLimit("login", idKey)
+-
+-      // Verify captcha (nếu admin bật)
+-      const { verifyCaptcha } = await import("@/lib/captcha")
+-      const captchaOk = await verifyCaptcha(input.captchaToken, "login", ctx.ip || undefined)
+-      if (!captchaOk) {
+-        throw new TRPCError({ code: "BAD_REQUEST", message: "Xác minh captcha thất bại" })
+-      }
+-
+-      try {
+-        const { user, token } = await loginUser(input.identifier, input.password, secCfg.sessionTtl)
+-
+-        // Nếu user bật 2FA → trả tempToken, yêu cầu verify OTP
+-        if (user.status2fa === 1) {
+-          const { generateTempToken } = await import("@/services/auth.service")
+-          const tempToken = generateTempToken(String(user._id))
+-          return { success: true, requires2FA: true, tempToken, user: null }
+-        }
+-
+-        const cookieStore = await cookies()
+-        cookieStore.set("token", token, {
+-          httpOnly: true,
+-          secure: process.env.NODE_ENV === "production",
+-          sameSite: "lax",
+-          path: "/",
+-          maxAge: secCfg.sessionTtl,
+-        })
+-        // Hint cookie (non-httpOnly) → client biết đã login để mở socket.
+-        // Token thật vẫn httpOnly; hint chỉ là cờ "1", không chứa dữ liệu nhạy cảm.
+-        cookieStore.set("auth", "1", {
+-          httpOnly: false,
+-          secure: process.env.NODE_ENV === "production",
+-          sameSite: "lax",
+-          path: "/",
+-          maxAge: secCfg.sessionTtl,
+-        })
+-
+-        // Lưu ip + device vào user
+-        const h = await headers()
+-        const ip = ctx.ip || h.get("x-real-ip") || null
+-        const device = h.get("user-agent") || null
+-        User.updateOne({ _id: user._id }, { $set: { ip, device } }).catch(() => {})
+-
+-        // Log activity
+-        await insertLog({
+-          userId: user._id,
+-          action: "Đăng nhập vào hệ thống",
+-          ip,
+-          device,
+-        }).catch((err) => logger.error("insertLog failed", err, { module: "auth.login" }))
+-
+-        // Notify login (mail + tele user) — best-effort
+-        void import("@/services/notify.service").then((m) =>
+-          m.notifyLogin({ userId: user._id as any, ip, device })
+-        )
+-
+-        return { success: true, requires2FA: false, tempToken: null, user }
+-      } catch (error: any) {
+-        if (error.message === "INVALID_CREDENTIALS") {
+-          throw new TRPCError({ code: "UNAUTHORIZED", message: "Tên đăng nhập hoặc mật khẩu không đúng" })
+-        }
+-        if (error.message === "ACCOUNT_BANNED") {
+-          throw new TRPCError({ code: "FORBIDDEN", message: "Tài khoản đã bị khóa" })
+-        }
+-        logger.error("login failed", error, { module: "auth.login" })
+-        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Đã xảy ra lỗi" })
+-      }
+-    }),
+-
+-  logout: protectedProcedure.mutation(async ({ ctx }) => {
+-    const cookieStore = await cookies()
+-    cookieStore.delete("token")
+-    cookieStore.delete("auth")
+-    // Invalidate server-side token to prevent stolen-token reuse
+-    await logoutUser(ctx.user._id.toString()).catch((err) =>
+-      logger.warn("logoutUser failed", { module: "auth.logout", error: (err as Error).message })
+-    )
+-    return { success: true }
+-  }),
+-
+-  me: protectedProcedure.query(async ({ ctx }) => {
+-    return ctx.user
+-  }),
+-
+-  verify2FA: loggedProcedure
+-    .input(
+-      z.object({
+-        tempToken: z.string().min(1),
+-        code: z.string().regex(/^\d{6}$/, "Mã xác minh phải gồm 6 chữ số"),
+-      }).strict()
+-    )
+-    .mutation(async ({ input, ctx }) => {
+-      await consumeRateLimit(authLimiter, composeKey("verify2fa", ctx.ip), "verify2fa")
+-
+-      const { verifyTempToken, generateToken } = await import("@/services/auth.service")
+-      const userId = verifyTempToken(input.tempToken)
+-      if (!userId) {
+-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Phiên xác thực đã hết hạn" })
+-      }
+-
+-      // Verify TOTP
+-      const { connectDB } = await import("@/lib/db")
+-      await connectDB()
+-      const user = await User.findById(userId)
+-      if (!user || !user.secretKey2fa) {
+-        throw new TRPCError({ code: "NOT_FOUND", message: "Tài khoản không tồn tại" })
+-      }
+-
+-      // Import verifyTotp helper
+-      const { authenticator } = await import("otplib")
+-      authenticator.options = { window: 1, step: 30, digits: 6 }
+-
+-      // hex → base32
+-      const hexToBase32 = (hex: string) => {
+-        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+-        const bytes = new Uint8Array(hex.match(/.{1,2}/g)!.map((b) => parseInt(b, 16)))
+-        let bits = ""
+-        for (const byte of bytes) bits += byte.toString(2).padStart(8, "0")
+-        let result = ""
+-        for (let i = 0; i < bits.length; i += 5) {
+-          const chunk = bits.slice(i, i + 5).padEnd(5, "0")
+-          result += alphabet[parseInt(chunk, 2)]
+-        }
+-        return result
+-      }
+-
+-      const base32 = hexToBase32(user.secretKey2fa)
+-      const valid = authenticator.verify({ token: input.code, secret: base32 })
+-      if (!valid) {
+-        throw new TRPCError({ code: "BAD_REQUEST", message: "Mã xác minh không đúng" })
+-      }
+-
+-      // Set cookie — login hoàn tất (session TTL từ security config)
+-      const { getSecurityConfig: _gsc2 } = await import("@/lib/security-config")
+-      const secCfg2 = await _gsc2()
+-      const token = generateToken(userId, user.admin || 0, secCfg2.sessionTtl)
+-      await User.updateOne({ _id: userId }, { $set: { token } })
+-
+-      const cookieStore = await cookies()
+-      cookieStore.set("token", token, {
+-        httpOnly: true,
+-        secure: process.env.NODE_ENV === "production",
+-        sameSite: "lax",
+-        path: "/",
+-        maxAge: secCfg2.sessionTtl,
+-      })
+-      // Hint cookie (non-httpOnly) → client mở socket sau khi verify 2FA.
+-      cookieStore.set("auth", "1", {
+-        httpOnly: false,
+-        secure: process.env.NODE_ENV === "production",
+-        sameSite: "lax",
+-        path: "/",
+-        maxAge: secCfg2.sessionTtl,
+-      })
+-
+-      // Lưu ip + device
+-      const h = await headers()
+-      const ip = ctx.ip || h.get("x-real-ip") || null
+-      const device = h.get("user-agent") || null
+-      User.updateOne({ _id: userId }, { $set: { ip, device } }).catch(() => {})
+-
+-      // Log
+-      insertLog({
+-        userId: user._id,
+-        action: "Đăng nhập (2FA verified)",
+-        ip,
+-        device,
+-      }).catch(() => {})
+-
+-      // Notify login (mail + tele user) — best-effort
+-      void import("@/services/notify.service").then((m) =>
+-        m.notifyLogin({ userId: user._id as any, ip, device })
+-      )
+-
+-      return { success: true }
+-    }),
+-
+-  // ─── Forgot / Reset password (link-based) ──────────────────────────────────
+-  forgotPassword: loggedProcedure
+-    .input(
+-      z.object({
+-        email: z.string().email("Email không hợp lệ").max(255),
+-        captchaToken: z.string().max(2000).optional(),
+-      }).strict()
+-    )
+-    .mutation(async ({ input, ctx }) => {
+-      // Rate-limit theo IP (admin cấu hình)
+-      await consumeAuthLimit("forgot", composeKey("forgot", ctx.ip))
+-
+-      // Verify captcha (nếu admin bật)
+-      const { verifyCaptcha } = await import("@/lib/captcha")
+-      const captchaOk = await verifyCaptcha(input.captchaToken, "forgot_password", ctx.ip || undefined)
+-      if (!captchaOk) {
+-        throw new TRPCError({ code: "BAD_REQUEST", message: "Xác minh captcha thất bại" })
+-      }
+-
+-      const { requestPasswordReset } = await import("@/services/password-reset.service")
+-      await requestPasswordReset(input.email)
+-
+-      // Luôn trả message giống nhau — không lộ email tồn tại
+-      return { success: true, message: "Nếu email tồn tại, link đặt lại đã được gửi" }
+-    }),
+-
+-  resetPassword: loggedProcedure
+-    .input(
+-      z.object({
+-        uid: zObjectId,
+-        token: z.string().min(16).max(200),
+-        newPassword: z.string().min(6).max(128),
+-        captchaToken: z.string().max(2000).optional(),
+-      }).strict()
+-    )
+-    .mutation(async ({ input, ctx }) => {
+-      await consumeRateLimit(authLimiter, composeKey("resetpw", ctx.ip), "resetpw")
+-
+-      const { verifyCaptcha } = await import("@/lib/captcha")
+-      const captchaOk = await verifyCaptcha(input.captchaToken, "forgot_password", ctx.ip || undefined)
+-      if (!captchaOk) {
+-        throw new TRPCError({ code: "BAD_REQUEST", message: "Xác minh captcha thất bại" })
+-      }
+-
+-      const { resetPassword } = await import("@/services/password-reset.service")
+-      const result = await resetPassword({
+-        uid: input.uid,
+-        token: input.token,
+-        newPassword: input.newPassword,
+-      })
+-
+-      // Log + notify đổi mật khẩu (best-effort)
+-      const h = await headers()
+-      const ip = ctx.ip || h.get("x-real-ip") || null
+-      const device = h.get("user-agent") || null
+-      insertLog({
+-        userId: result.userId,
+-        action: "Đặt lại mật khẩu qua email",
+-        ip,
+-        device,
+-      }).catch(() => {})
+-      void import("@/services/notify.service").then((m) =>
+-        m.notifyChangePassword({ userId: result.userId, ip, device })
+-      )
+-
+-      return { success: true, message: "Đặt lại mật khẩu thành công" }
+-    }),
+-})
++import { z } from "zod"
++import { zObjectId, zObjectIdArray } from "@/lib/zod-schemas"
++import { TRPCError } from "@trpc/server"
++import { baseProcedure, protectedProcedure, createTRPCRouter, loggedProcedure } from "../init"
++import { registerUser, loginUser, logoutUser } from "@/services/auth.service"
++import { User } from "@/models/user.model"
++import { insertLog } from "@/services/log.service"
++import { cookies, headers } from "next/headers"
++import { authLimiter, consumeRateLimit, composeKey } from "@/lib/rate-limit"
++import { consumeAuthLimit } from "@/lib/auth-rate-limit"
++import { logger } from "@/lib/logger"
++
++const registerInput = z.object({
++  username: z.string().min(3).max(30).regex(/^[a-zA-Z0-9_]+$/, "Username chỉ chứa chữ, số và dấu _"),
++  fullname: z.string().min(2).max(100).trim(),
++  email: z.string().email("Email không hợp lệ").max(255),
++  password: z.string().min(6).max(128),
++  confirmPassword: z.string().min(6).max(128),
++  refId: z.string().max(50).optional(),
++  captchaToken: z.string().max(2000).optional(),
++})
++
++const loginInput = z.object({
++  identifier: z.string().min(1).max(255).trim(),
++  password: z.string().min(1).max(128),
++  captchaToken: z.string().max(2000).optional(),
++})
++
++export const authRouter = createTRPCRouter({
++  register: loggedProcedure
++    .input(registerInput)
++    .mutation(async ({ input, ctx }) => {
++      // Check register_enabled từ DB
++      const { getSecurityConfig } = await import("@/lib/security-config")
++      const secCfg = await getSecurityConfig()
++      if (!secCfg.registerEnabled) {
++        throw new TRPCError({ code: "FORBIDDEN", message: "Đăng ký tài khoản hiện đang tạm đóng" })
++      }
++
++      // Rate-limit theo IP — chống brute-force tạo tài khoản (admin cấu hình)
++      await consumeAuthLimit("register", composeKey("register", ctx.ip))
++
++      // Verify captcha (nếu admin bật)
++      const { verifyCaptcha } = await import("@/lib/captcha")
++      const captchaOk = await verifyCaptcha(input.captchaToken, "register", ctx.ip || undefined)
++      if (!captchaOk) {
++        throw new TRPCError({ code: "BAD_REQUEST", message: "Xác minh captcha thất bại" })
++      }
++
++      if (input.password !== input.confirmPassword) {
++        throw new TRPCError({ code: "BAD_REQUEST", message: "Mật khẩu xác nhận không khớp" })
++      }
++
++      // ─── Affiliate ref auto-pickup từ cookie nếu form không gửi ────────────
++      const cookieStore = await cookies()
++      let refIdFinal: string | null = input.refId?.trim() || null
++      if (!refIdFinal) {
++        const cookie = cookieStore.get("aff_ref")?.value
++        if (cookie && /^[a-f0-9]{24}$/i.test(cookie)) {
++          refIdFinal = cookie.toLowerCase()
++        }
++      }
++      // Validate format nếu form gửi (zod chỉ check max length)
++      if (refIdFinal && !/^[a-f0-9]{24}$/i.test(refIdFinal)) {
++        refIdFinal = null
++      }
++
++      try {
++        const user = await registerUser({
++          username: input.username,
++          fullname: input.fullname,
++          email: input.email,
++          password: input.password,
++          refId: refIdFinal,
++        })
++
++        // Clear aff cookie sau register — ngăn cookie cũ leak qua user khác
++        cookieStore.delete("aff_ref")
++
++        // Lưu ip + device vào user (best effort)
++        const h = await headers()
++        const ip = ctx.ip || h.get("x-real-ip") || null
++        const device = h.get("user-agent") || null
++        User.updateOne({ _id: user._id }, { $set: { ip, device } }).catch(() => {})
++
++        // Log activity (best effort)
++        await insertLog({
++          userId: user._id,
++          action: "Đăng ký tài khoản mới",
++          ip,
++          device,
++        }).catch((err) => logger.error("insertLog failed", err, { module: "auth.register" }))
++
++        // Notify admin (best-effort)
++        void import("@/services/notify.service").then((m) =>
++          m.notifyRegister({
++            userId: user._id as any,
++            ip,
++            device,
++            ref: refIdFinal,
++          })
++        )
++
++        return { success: true, user }
++      } catch (error: any) {
++        if (error.message === "USERNAME_EXISTS") {
++          throw new TRPCError({ code: "CONFLICT", message: "Tên đăng nhập đã tồn tại" })
++        }
++        if (error.message === "EMAIL_EXISTS") {
++          throw new TRPCError({ code: "CONFLICT", message: "Email đã được sử dụng" })
++        }
++        logger.error("register failed", error, { module: "auth.register" })
++        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Đã xảy ra lỗi" })
++      }
++    }),
++
++  login: loggedProcedure
++    .input(loginInput)
++    .mutation(async ({ input, ctx }) => {
++      // Load security config 1 lần — quyết định session TTL
++      const { getSecurityConfig } = await import("@/lib/security-config")
++      const secCfg = await getSecurityConfig()
++
++      // Rate-limit STRICT (admin cấu hình): theo IP + theo identifier (chống credential stuffing)
++      const ipKey = composeKey("login:ip", ctx.ip)
++      const idKey = composeKey("login:id", input.identifier.toLowerCase())
++      await consumeAuthLimit("login", ipKey)
++      await consumeAuthLimit("login", idKey)
++
++      // Verify captcha (nếu admin bật)
++      const { verifyCaptcha } = await import("@/lib/captcha")
++      const captchaOk = await verifyCaptcha(input.captchaToken, "login", ctx.ip || undefined)
++      if (!captchaOk) {
++        throw new TRPCError({ code: "BAD_REQUEST", message: "Xác minh captcha thất bại" })
++      }
++
++      try {
++        const { user, token } = await loginUser(input.identifier, input.password, secCfg.sessionTtl)
++
++        // Nếu user bật 2FA → trả tempToken, yêu cầu verify OTP
++        if (user.status2fa === 1) {
++          const { generateTempToken } = await import("@/services/auth.service")
++          const tempToken = generateTempToken(String(user._id))
++          return { success: true, requires2FA: true, tempToken, user: null }
++        }
++
++        const { registerBrowserSession } = await import("@/services/smm/session-control.service")
++        const loginHeaders = await headers()
++        await registerBrowserSession(String(user._id), token, secCfg.sessionTtl, loginHeaders.get("user-agent"))
++        const cookieStore = await cookies()
++        cookieStore.set("token", token, {
++          httpOnly: true,
++          secure: process.env.NODE_ENV === "production",
++          sameSite: "lax",
++          path: "/",
++          maxAge: secCfg.sessionTtl,
++        })
++        // Hint cookie (non-httpOnly) → client biết đã login để mở socket.
++        // Token thật vẫn httpOnly; hint chỉ là cờ "1", không chứa dữ liệu nhạy cảm.
++        cookieStore.set("auth", "1", {
++          httpOnly: false,
++          secure: process.env.NODE_ENV === "production",
++          sameSite: "lax",
++          path: "/",
++          maxAge: secCfg.sessionTtl,
++        })
++
++        // Lưu ip + device vào user
++        const h = await headers()
++        const ip = ctx.ip || h.get("x-real-ip") || null
++        const device = h.get("user-agent") || null
++        User.updateOne({ _id: user._id }, { $set: { ip, device } }).catch(() => {})
++
++        // Log activity
++        await insertLog({
++          userId: user._id,
++          action: "Đăng nhập vào hệ thống",
++          ip,
++          device,
++        }).catch((err) => logger.error("insertLog failed", err, { module: "auth.login" }))
++
++        // Notify login (mail + tele user) — best-effort
++        void import("@/services/notify.service").then((m) =>
++          m.notifyLogin({ userId: user._id as any, ip, device })
++        )
++
++        return { success: true, requires2FA: false, tempToken: null, user }
++      } catch (error: any) {
++        if (error.message === "INVALID_CREDENTIALS") {
++          throw new TRPCError({ code: "UNAUTHORIZED", message: "Tên đăng nhập hoặc mật khẩu không đúng" })
++        }
++        if (error.message === "ACCOUNT_BANNED") {
++          throw new TRPCError({ code: "FORBIDDEN", message: "Tài khoản đã bị khóa" })
++        }
++        logger.error("login failed", error, { module: "auth.login" })
++        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Đã xảy ra lỗi" })
++      }
++    }),
++
++  logout: protectedProcedure.mutation(async ({ ctx }) => {
++    const cookieStore = await cookies()
++    const activeToken = cookieStore.get("token")?.value
++    if (activeToken) {
++      const { revokeCurrentBrowserSession } = await import("@/services/smm/session-control.service")
++      await revokeCurrentBrowserSession(String(ctx.user._id), activeToken)
++    }
++    cookieStore.delete("token")
++    cookieStore.delete("auth")
++    // Invalidate server-side token to prevent stolen-token reuse
++    await logoutUser(ctx.user._id.toString()).catch((err) =>
++      logger.warn("logoutUser failed", { module: "auth.logout", error: (err as Error).message })
++    )
++    return { success: true }
++  }),
++
++  me: protectedProcedure.query(async ({ ctx }) => {
++    return ctx.user
++  }),
++
++  verify2FA: loggedProcedure
++    .input(
++      z.object({
++        tempToken: z.string().min(1),
++        code: z.string().regex(/^\d{6}$/, "Mã xác minh phải gồm 6 chữ số"),
++      }).strict()
++    )
++    .mutation(async ({ input, ctx }) => {
++      await consumeRateLimit(authLimiter, composeKey("verify2fa", ctx.ip), "verify2fa")
++
++      const { verifyTempToken, generateToken } = await import("@/services/auth.service")
++      const userId = verifyTempToken(input.tempToken)
++      if (!userId) {
++        throw new TRPCError({ code: "UNAUTHORIZED", message: "Phiên xác thực đã hết hạn" })
++      }
++
++      // Verify TOTP
++      const { connectDB } = await import("@/lib/db")
++      await connectDB()
++      const user = await User.findById(userId)
++      if (!user || !user.secretKey2fa) {
++        throw new TRPCError({ code: "NOT_FOUND", message: "Tài khoản không tồn tại" })
++      }
++
++      // Import verifyTotp helper
++      const { authenticator } = await import("otplib")
++      authenticator.options = { window: 1, step: 30, digits: 6 }
++
++      // hex → base32
++      const hexToBase32 = (hex: string) => {
++        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
++        const bytes = new Uint8Array(hex.match(/.{1,2}/g)!.map((b) => parseInt(b, 16)))
++        let bits = ""
++        for (const byte of bytes) bits += byte.toString(2).padStart(8, "0")
++        let result = ""
++        for (let i = 0; i < bits.length; i += 5) {
++          const chunk = bits.slice(i, i + 5).padEnd(5, "0")
++          result += alphabet[parseInt(chunk, 2)]
++        }
++        return result
++      }
++
++      const base32 = hexToBase32(user.secretKey2fa)
++      const valid = authenticator.verify({ token: input.code, secret: base32 })
++      if (!valid) {
++        throw new TRPCError({ code: "BAD_REQUEST", message: "Mã xác minh không đúng" })
++      }
++
++      // Set cookie — login hoàn tất (session TTL từ security config)
++      const { getSecurityConfig: _gsc2 } = await import("@/lib/security-config")
++      const secCfg2 = await _gsc2()
++      const token = generateToken(userId, user.admin || 0, secCfg2.sessionTtl)
++      const { registerBrowserSession } = await import("@/services/smm/session-control.service")
++      await registerBrowserSession(userId, token, secCfg2.sessionTtl, (await headers()).get("user-agent"))
++      await User.updateOne({ _id: userId }, { $set: { token } })
++
++      const cookieStore = await cookies()
++      cookieStore.set("token", token, {
++        httpOnly: true,
++        secure: process.env.NODE_ENV === "production",
++        sameSite: "lax",
++        path: "/",
++        maxAge: secCfg2.sessionTtl,
++      })
++      // Hint cookie (non-httpOnly) → client mở socket sau khi verify 2FA.
++      cookieStore.set("auth", "1", {
++        httpOnly: false,
++        secure: process.env.NODE_ENV === "production",
++        sameSite: "lax",
++        path: "/",
++        maxAge: secCfg2.sessionTtl,
++      })
++
++      // Lưu ip + device
++      const h = await headers()
++      const ip = ctx.ip || h.get("x-real-ip") || null
++      const device = h.get("user-agent") || null
++      User.updateOne({ _id: userId }, { $set: { ip, device } }).catch(() => {})
++
++      // Log
++      insertLog({
++        userId: user._id,
++        action: "Đăng nhập (2FA verified)",
++        ip,
++        device,
++      }).catch(() => {})
++
++      // Notify login (mail + tele user) — best-effort
++      void import("@/services/notify.service").then((m) =>
++        m.notifyLogin({ userId: user._id as any, ip, device })
++      )
++
++      return { success: true }
++    }),
++
++  // ─── Forgot / Reset password (link-based) ──────────────────────────────────
++  forgotPassword: loggedProcedure
++    .input(
++      z.object({
++        email: z.string().email("Email không hợp lệ").max(255),
++        captchaToken: z.string().max(2000).optional(),
++      }).strict()
++    )
++    .mutation(async ({ input, ctx }) => {
++      // Rate-limit theo IP (admin cấu hình)
++      await consumeAuthLimit("forgot", composeKey("forgot", ctx.ip))
++
++      // Verify captcha (nếu admin bật)
++      const { verifyCaptcha } = await import("@/lib/captcha")
++      const captchaOk = await verifyCaptcha(input.captchaToken, "forgot_password", ctx.ip || undefined)
++      if (!captchaOk) {
++        throw new TRPCError({ code: "BAD_REQUEST", message: "Xác minh captcha thất bại" })
++      }
++
++      const { requestPasswordReset } = await import("@/services/password-reset.service")
++      await requestPasswordReset(input.email)
++
++      // Luôn trả message giống nhau — không lộ email tồn tại
++      return { success: true, message: "Nếu email tồn tại, link đặt lại đã được gửi" }
++    }),
++
++  resetPassword: loggedProcedure
++    .input(
++      z.object({
++        uid: zObjectId,
++        token: z.string().min(16).max(200),
++        newPassword: z.string().min(6).max(128),
++        captchaToken: z.string().max(2000).optional(),
++      }).strict()
++    )
++    .mutation(async ({ input, ctx }) => {
++      await consumeRateLimit(authLimiter, composeKey("resetpw", ctx.ip), "resetpw")
++
++      const { verifyCaptcha } = await import("@/lib/captcha")
++      const captchaOk = await verifyCaptcha(input.captchaToken, "forgot_password", ctx.ip || undefined)
++      if (!captchaOk) {
++        throw new TRPCError({ code: "BAD_REQUEST", message: "Xác minh captcha thất bại" })
++      }
++
++      const { resetPassword } = await import("@/services/password-reset.service")
++      const result = await resetPassword({
++        uid: input.uid,
++        token: input.token,
++        newPassword: input.newPassword,
++      })
++
++      // Log + notify đổi mật khẩu (best-effort)
++      const h = await headers()
++      const ip = ctx.ip || h.get("x-real-ip") || null
++      const device = h.get("user-agent") || null
++      insertLog({
++        userId: result.userId,
++        action: "Đặt lại mật khẩu qua email",
++        ip,
++        device,
++      }).catch(() => {})
++      void import("@/services/notify.service").then((m) =>
++        m.notifyChangePassword({ userId: result.userId, ip, device })
++      )
++
++      return { success: true, message: "Đặt lại mật khẩu thành công" }
++    }),
++})
+--- a/src/trpc/routers/passkey.router.ts
++++ b/src/trpc/routers/passkey.router.ts
+@@ -1,235 +1,237 @@
+-/**
+- * Passkey (WebAuthn) router — thin tRPC layer.
+- *
+- * Flow:
+- *  Đăng ký (protected):
+- *    registerOptions → set cookie challenge (JWT 5m) → client startRegistration
+- *    registerVerify  → đọc cookie challenge → verify → lưu Passkey
+- *  Đăng nhập (public):
+- *    loginOptions → set cookie challenge → client startAuthentication
+- *    loginVerify  → đọc cookie challenge → verify → set token cookie (login xong)
+- */
+-import { z } from "zod"
+-import { TRPCError } from "@trpc/server"
+-import { cookies, headers } from "next/headers"
+-import { createTRPCRouter, baseProcedure, protectedProcedure, loggedProcedure } from "../init"
+-import { connectDB } from "@/lib/db"
+-import { User } from "@/models/user.model"
+-import { objectIdSchema } from "@/lib/sanitize"
+-import { insertLog } from "@/services/log.service"
+-import { generateToken } from "@/services/auth.service"
+-import {
+-  authLimiter,
+-  mutationLimiter,
+-  consumeRateLimit,
+-  composeKey,
+-} from "@/lib/rate-limit"
+-import {
+-  buildRegistrationOptions,
+-  verifyAndSaveRegistration,
+-  buildAuthenticationOptions,
+-  verifyAuthentication,
+-  listUserPasskeys,
+-  renamePasskey,
+-  deletePasskey,
+-  generateChallengeToken,
+-  verifyChallengeToken,
+-} from "@/services/passkey.service"
+-
+-const REG_COOKIE = "pk_reg_challenge"
+-const AUTH_COOKIE = "pk_auth_challenge"
+-const CHALLENGE_MAX_AGE = 5 * 60 // 5 phút
+-
+-// WebAuthn response JSON là object phức tạp — validate ở simplewebauthn, ở đây
+-// chỉ cần đảm bảo là object hợp lý (cap size để tránh abuse).
+-const webauthnResponseSchema = z.record(z.string(), z.any())
+-
+-export const passkeyRouter = createTRPCRouter({
+-  // ─── List (protected) ──────────────────────────────────────────────────────
+-  list: protectedProcedure.query(async ({ ctx }) => {
+-    await connectDB()
+-    return await listUserPasskeys(ctx.user._id as any)
+-  }),
+-
+-  // ─── Registration: options (protected) ───────────────────────────────────────
+-  registerOptions: protectedProcedure.mutation(async ({ ctx }) => {
+-    await consumeRateLimit(mutationLimiter, composeKey("pk.regOpt", String(ctx.user._id)), "pkRegOpt")
+-    await connectDB()
+-
+-    const { options, challenge } = await buildRegistrationOptions(
+-      ctx.user._id as any,
+-      ctx.user.username,
+-      ctx.user.fullname
+-    )
+-
+-    const cookieStore = await cookies()
+-    cookieStore.set(REG_COOKIE, generateChallengeToken(challenge, "passkey-reg"), {
+-      httpOnly: true,
+-      secure: process.env.NODE_ENV === "production",
+-      sameSite: "lax",
+-      path: "/",
+-      maxAge: CHALLENGE_MAX_AGE,
+-    })
+-
+-    return options
+-  }),
+-
+-  // ─── Registration: verify (protected) ────────────────────────────────────────
+-  registerVerify: protectedProcedure
+-    .input(
+-      z
+-        .object({
+-          response: webauthnResponseSchema,
+-          name: z.string().trim().min(1).max(64),
+-        })
+-        .strict()
+-    )
+-    .mutation(async ({ ctx, input }) => {
+-      await consumeRateLimit(mutationLimiter, composeKey("pk.regVer", String(ctx.user._id)), "pkRegVer")
+-      await connectDB()
+-
+-      const cookieStore = await cookies()
+-      const expectedChallenge = verifyChallengeToken(
+-        cookieStore.get(REG_COOKIE)?.value,
+-        "passkey-reg"
+-      )
+-      if (!expectedChallenge) {
+-        throw new TRPCError({ code: "BAD_REQUEST", message: "Phiên đăng ký Passkey đã hết hạn" })
+-      }
+-
+-      const result = await verifyAndSaveRegistration({
+-        userId: ctx.user._id as any,
+-        response: input.response as any,
+-        expectedChallenge,
+-        name: input.name,
+-      })
+-
+-      cookieStore.delete(REG_COOKIE)
+-
+-      insertLog({
+-        userId: ctx.user._id,
+-        action: `Thêm Passkey: ${result.name}`,
+-        ip: ctx.ip,
+-        device: ctx.headers.get("user-agent"),
+-      }).catch(() => {})
+-
+-      return { success: true, ...result }
+-    }),
+-
+-  // ─── Rename (protected) ──────────────────────────────────────────────────────
+-  rename: protectedProcedure
+-    .input(z.object({ id: objectIdSchema, name: z.string().trim().min(1).max(64) }).strict())
+-    .mutation(async ({ ctx, input }) => {
+-      await connectDB()
+-      await renamePasskey(ctx.user._id as any, input.id, input.name)
+-      return { success: true }
+-    }),
+-
+-  // ─── Delete (protected) ──────────────────────────────────────────────────────
+-  delete: protectedProcedure
+-    .input(z.object({ id: objectIdSchema }).strict())
+-    .mutation(async ({ ctx, input }) => {
+-      await connectDB()
+-      await deletePasskey(ctx.user._id as any, input.id)
+-      insertLog({
+-        userId: ctx.user._id,
+-        action: `Xóa Passkey ${input.id}`,
+-        ip: ctx.ip,
+-        device: ctx.headers.get("user-agent"),
+-      }).catch(() => {})
+-      return { success: true }
+-    }),
+-
+-  // ─── Login: options (public) ─────────────────────────────────────────────────
+-  loginOptions: loggedProcedure.mutation(async ({ ctx }) => {
+-    await consumeRateLimit(authLimiter, composeKey("pk.loginOpt", ctx.ip), "pkLoginOpt")
+-
+-    const { options, challenge } = await buildAuthenticationOptions()
+-
+-    const cookieStore = await cookies()
+-    cookieStore.set(AUTH_COOKIE, generateChallengeToken(challenge, "passkey-auth"), {
+-      httpOnly: true,
+-      secure: process.env.NODE_ENV === "production",
+-      sameSite: "lax",
+-      path: "/",
+-      maxAge: CHALLENGE_MAX_AGE,
+-    })
+-
+-    return options
+-  }),
+-
+-  // ─── Login: verify (public) → set token cookie ───────────────────────────────
+-  loginVerify: loggedProcedure
+-    .input(z.object({ response: webauthnResponseSchema }).strict())
+-    .mutation(async ({ ctx, input }) => {
+-      await consumeRateLimit(authLimiter, composeKey("pk.loginVer", ctx.ip), "pkLoginVer")
+-      await connectDB()
+-
+-      const cookieStore = await cookies()
+-      const expectedChallenge = verifyChallengeToken(
+-        cookieStore.get(AUTH_COOKIE)?.value,
+-        "passkey-auth"
+-      )
+-      if (!expectedChallenge) {
+-        throw new TRPCError({ code: "BAD_REQUEST", message: "Phiên đăng nhập Passkey đã hết hạn" })
+-      }
+-
+-      const { userId } = await verifyAuthentication({
+-        response: input.response as any,
+-        expectedChallenge,
+-      })
+-      cookieStore.delete(AUTH_COOKIE)
+-
+-      // Load user → check ban + lấy admin claim
+-      const user = await User.findById(userId).select("admin banned").lean<{
+-        admin: number
+-        banned: number
+-      } | null>()
+-      if (!user) {
+-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Tài khoản không tồn tại" })
+-      }
+-      if (user.banned === 1) {
+-        throw new TRPCError({ code: "FORBIDDEN", message: "Tài khoản đã bị khóa" })
+-      }
+-
+-      // Session TTL từ security config
+-      const { getSecurityConfig } = await import("@/lib/security-config")
+-      const secCfg = await getSecurityConfig()
+-      const token = generateToken(userId, user.admin || 0, secCfg.sessionTtl)
+-      await User.updateOne({ _id: userId }, { $set: { token } })
+-
+-      cookieStore.set("token", token, {
+-        httpOnly: true,
+-        secure: process.env.NODE_ENV === "production",
+-        sameSite: "lax",
+-        path: "/",
+-        maxAge: secCfg.sessionTtl,
+-      })
+-      cookieStore.set("auth", "1", {
+-        httpOnly: false,
+-        secure: process.env.NODE_ENV === "production",
+-        sameSite: "lax",
+-        path: "/",
+-        maxAge: secCfg.sessionTtl,
+-      })
+-
+-      // ip + device + log + notify (best-effort)
+-      const h = await headers()
+-      const ip = ctx.ip || h.get("x-real-ip") || null
+-      const device = h.get("user-agent") || null
+-      User.updateOne({ _id: userId }, { $set: { ip, device } }).catch(() => {})
+-
+-      insertLog({
+-        userId: userId as any,
+-        action: "Đăng nhập bằng Passkey",
+-        ip,
+-        device,
+-      }).catch(() => {})
+-
+-      void import("@/services/notify.service").then((m) =>
+-        m.notifyLogin({ userId: userId as any, ip, device })
+-      )
+-
+-      return { success: true }
+-    }),
+-})
++/**
++ * Passkey (WebAuthn) router — thin tRPC layer.
++ *
++ * Flow:
++ *  Đăng ký (protected):
++ *    registerOptions → set cookie challenge (JWT 5m) → client startRegistration
++ *    registerVerify  → đọc cookie challenge → verify → lưu Passkey
++ *  Đăng nhập (public):
++ *    loginOptions → set cookie challenge → client startAuthentication
++ *    loginVerify  → đọc cookie challenge → verify → set token cookie (login xong)
++ */
++import { z } from "zod"
++import { TRPCError } from "@trpc/server"
++import { cookies, headers } from "next/headers"
++import { createTRPCRouter, baseProcedure, protectedProcedure, loggedProcedure } from "../init"
++import { connectDB } from "@/lib/db"
++import { User } from "@/models/user.model"
++import { objectIdSchema } from "@/lib/sanitize"
++import { insertLog } from "@/services/log.service"
++import { generateToken } from "@/services/auth.service"
++import {
++  authLimiter,
++  mutationLimiter,
++  consumeRateLimit,
++  composeKey,
++} from "@/lib/rate-limit"
++import {
++  buildRegistrationOptions,
++  verifyAndSaveRegistration,
++  buildAuthenticationOptions,
++  verifyAuthentication,
++  listUserPasskeys,
++  renamePasskey,
++  deletePasskey,
++  generateChallengeToken,
++  verifyChallengeToken,
++} from "@/services/passkey.service"
++
++const REG_COOKIE = "pk_reg_challenge"
++const AUTH_COOKIE = "pk_auth_challenge"
++const CHALLENGE_MAX_AGE = 5 * 60 // 5 phút
++
++// WebAuthn response JSON là object phức tạp — validate ở simplewebauthn, ở đây
++// chỉ cần đảm bảo là object hợp lý (cap size để tránh abuse).
++const webauthnResponseSchema = z.record(z.string(), z.any())
++
++export const passkeyRouter = createTRPCRouter({
++  // ─── List (protected) ──────────────────────────────────────────────────────
++  list: protectedProcedure.query(async ({ ctx }) => {
++    await connectDB()
++    return await listUserPasskeys(ctx.user._id as any)
++  }),
++
++  // ─── Registration: options (protected) ───────────────────────────────────────
++  registerOptions: protectedProcedure.mutation(async ({ ctx }) => {
++    await consumeRateLimit(mutationLimiter, composeKey("pk.regOpt", String(ctx.user._id)), "pkRegOpt")
++    await connectDB()
++
++    const { options, challenge } = await buildRegistrationOptions(
++      ctx.user._id as any,
++      ctx.user.username,
++      ctx.user.fullname
++    )
++
++    const cookieStore = await cookies()
++    cookieStore.set(REG_COOKIE, generateChallengeToken(challenge, "passkey-reg"), {
++      httpOnly: true,
++      secure: process.env.NODE_ENV === "production",
++      sameSite: "lax",
++      path: "/",
++      maxAge: CHALLENGE_MAX_AGE,
++    })
++
++    return options
++  }),
++
++  // ─── Registration: verify (protected) ────────────────────────────────────────
++  registerVerify: protectedProcedure
++    .input(
++      z
++        .object({
++          response: webauthnResponseSchema,
++          name: z.string().trim().min(1).max(64),
++        })
++        .strict()
++    )
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("pk.regVer", String(ctx.user._id)), "pkRegVer")
++      await connectDB()
++
++      const cookieStore = await cookies()
++      const expectedChallenge = verifyChallengeToken(
++        cookieStore.get(REG_COOKIE)?.value,
++        "passkey-reg"
++      )
++      if (!expectedChallenge) {
++        throw new TRPCError({ code: "BAD_REQUEST", message: "Phiên đăng ký Passkey đã hết hạn" })
++      }
++
++      const result = await verifyAndSaveRegistration({
++        userId: ctx.user._id as any,
++        response: input.response as any,
++        expectedChallenge,
++        name: input.name,
++      })
++
++      cookieStore.delete(REG_COOKIE)
++
++      insertLog({
++        userId: ctx.user._id,
++        action: `Thêm Passkey: ${result.name}`,
++        ip: ctx.ip,
++        device: ctx.headers.get("user-agent"),
++      }).catch(() => {})
++
++      return { success: true, ...result }
++    }),
++
++  // ─── Rename (protected) ──────────────────────────────────────────────────────
++  rename: protectedProcedure
++    .input(z.object({ id: objectIdSchema, name: z.string().trim().min(1).max(64) }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await connectDB()
++      await renamePasskey(ctx.user._id as any, input.id, input.name)
++      return { success: true }
++    }),
++
++  // ─── Delete (protected) ──────────────────────────────────────────────────────
++  delete: protectedProcedure
++    .input(z.object({ id: objectIdSchema }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await connectDB()
++      await deletePasskey(ctx.user._id as any, input.id)
++      insertLog({
++        userId: ctx.user._id,
++        action: `Xóa Passkey ${input.id}`,
++        ip: ctx.ip,
++        device: ctx.headers.get("user-agent"),
++      }).catch(() => {})
++      return { success: true }
++    }),
++
++  // ─── Login: options (public) ─────────────────────────────────────────────────
++  loginOptions: loggedProcedure.mutation(async ({ ctx }) => {
++    await consumeRateLimit(authLimiter, composeKey("pk.loginOpt", ctx.ip), "pkLoginOpt")
++
++    const { options, challenge } = await buildAuthenticationOptions()
++
++    const cookieStore = await cookies()
++    cookieStore.set(AUTH_COOKIE, generateChallengeToken(challenge, "passkey-auth"), {
++      httpOnly: true,
++      secure: process.env.NODE_ENV === "production",
++      sameSite: "lax",
++      path: "/",
++      maxAge: CHALLENGE_MAX_AGE,
++    })
++
++    return options
++  }),
++
++  // ─── Login: verify (public) → set token cookie ───────────────────────────────
++  loginVerify: loggedProcedure
++    .input(z.object({ response: webauthnResponseSchema }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(authLimiter, composeKey("pk.loginVer", ctx.ip), "pkLoginVer")
++      await connectDB()
++
++      const cookieStore = await cookies()
++      const expectedChallenge = verifyChallengeToken(
++        cookieStore.get(AUTH_COOKIE)?.value,
++        "passkey-auth"
++      )
++      if (!expectedChallenge) {
++        throw new TRPCError({ code: "BAD_REQUEST", message: "Phiên đăng nhập Passkey đã hết hạn" })
++      }
++
++      const { userId } = await verifyAuthentication({
++        response: input.response as any,
++        expectedChallenge,
++      })
++      cookieStore.delete(AUTH_COOKIE)
++
++      // Load user → check ban + lấy admin claim
++      const user = await User.findById(userId).select("admin banned").lean<{
++        admin: number
++        banned: number
++      } | null>()
++      if (!user) {
++        throw new TRPCError({ code: "UNAUTHORIZED", message: "Tài khoản không tồn tại" })
++      }
++      if (user.banned === 1) {
++        throw new TRPCError({ code: "FORBIDDEN", message: "Tài khoản đã bị khóa" })
++      }
++
++      // Session TTL từ security config
++      const { getSecurityConfig } = await import("@/lib/security-config")
++      const secCfg = await getSecurityConfig()
++      const token = generateToken(userId, user.admin || 0, secCfg.sessionTtl)
++      const { registerBrowserSession } = await import("@/services/smm/session-control.service")
++      await registerBrowserSession(userId, token, secCfg.sessionTtl, (await headers()).get("user-agent"))
++      await User.updateOne({ _id: userId }, { $set: { token } })
++
++      cookieStore.set("token", token, {
++        httpOnly: true,
++        secure: process.env.NODE_ENV === "production",
++        sameSite: "lax",
++        path: "/",
++        maxAge: secCfg.sessionTtl,
++      })
++      cookieStore.set("auth", "1", {
++        httpOnly: false,
++        secure: process.env.NODE_ENV === "production",
++        sameSite: "lax",
++        path: "/",
++        maxAge: secCfg.sessionTtl,
++      })
++
++      // ip + device + log + notify (best-effort)
++      const h = await headers()
++      const ip = ctx.ip || h.get("x-real-ip") || null
++      const device = h.get("user-agent") || null
++      User.updateOne({ _id: userId }, { $set: { ip, device } }).catch(() => {})
++
++      insertLog({
++        userId: userId as any,
++        action: "Đăng nhập bằng Passkey",
++        ip,
++        device,
++      }).catch(() => {})
++
++      void import("@/services/notify.service").then((m) =>
++        m.notifyLogin({ userId: userId as any, ip, device })
++      )
++
++      return { success: true }
++    }),
++})
+--- a/src/trpc/routers/smm.router.ts
++++ b/src/trpc/routers/smm.router.ts
+@@ -1,7 +1,11 @@
+ import { z } from "zod"
++import { cookies } from "next/headers"
+ import { previewSmmBatch } from "@/services/smm/batch-preview.service"
+ import { smmApiKeyInfo, rotateSmmApiKey, revokeSmmApiKey } from "@/services/smm/api-key.service"
+ import { insertLog } from "@/services/log.service"
++import { listMyBrowserSessions, revokeMyBrowserSession } from "@/services/smm/session-control.service"
++import { getSmmMenu } from "@/services/smm/menu.service"
++import { recordConsentUtm } from "@/services/smm/utm.service"
+ import { createTRPCRouter, protectedProcedure } from "../init"
+ import { getSmmQuote, listSmmCatalog } from "@/services/smm/catalog.service"
+ import { smmMode } from "@/lib/smm/core"
+@@ -12,6 +16,27 @@
+ import { consultSmmAi, draftSmmComments } from "@/services/smm/assistant.service"
+ import { listMySmmAftercareOrders, listMySmmAftercareRequests, requestSmmAftercare } from "@/services/smm/aftercare.service"
+ export const smmRouter = createTRPCRouter({
++  browserSessions: protectedProcedure.query(async ({ ctx }) => {
++    const token = (await cookies()).get("token")?.value
++    if (!token) return { enabled: false, sessions: [] }
++    return listMyBrowserSessions(String(ctx.user._id), token)
++  }),
++  revokeBrowserSession: protectedProcedure.input(z.object({ sessionId: z.string().regex(/^[a-f0-9]{24}$/i) }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("smm.session-revoke", String(ctx.user._id)), "smm.session-revoke")
++      const token = (await cookies()).get("token")?.value
++      if (!token) throw new Error("AUTH_REQUIRED")
++      const result = await revokeMyBrowserSession(String(ctx.user._id), token, input.sessionId)
++      await insertLog({ userId: ctx.user._id, action: "Thu hồi phiên đăng nhập khác", ip: ctx.ip }).catch(() => {})
++      return result
++    }),
++  menu: protectedProcedure.query(() => getSmmMenu()),
++  recordUtm: protectedProcedure.input(z.object({ consent: z.literal(true),
++    source: z.string().min(1).max(60), medium: z.string().max(60).optional(), campaign: z.string().max(60).optional() }).strict())
++    .mutation(async ({ ctx, input }) => {
++      await consumeRateLimit(mutationLimiter, composeKey("smm.utm.consent", String(ctx.user._id)), "smm.utm.consent")
++      return recordConsentUtm(input)
++    }),
+   info: protectedProcedure.query(() => ({ mode: smmMode(process.env.SMM_MODE), checkoutEnabled: false as const, readOnlyApiEnabled: smmReadOnlyApiEnabled(process.env.SMM_MODE, process.env.SMM_READONLY_API_ENABLED), aftercareRequestsEnabled: process.env.SMM_MODE === "live" && process.env.SMM_AFTERCARE_REQUESTS_ENABLED === "true", aiConsultEnabled: smmMode(process.env.SMM_MODE) !== "disabled" && process.env.SMM_AI_CONSULT_ENABLED === "true", aiDraftEnabled: smmMode(process.env.SMM_MODE) !== "disabled" && process.env.SMM_AI_DRAFT_ENABLED === "true" })),
+   catalog: protectedProcedure.query(({ ctx }) => listSmmCatalog(String(ctx.user._id))),
+   displayRates: protectedProcedure.query(() => smmMode(process.env.SMM_MODE) === "disabled" ? [] : listSmmDisplayRates()),
+--- /dev/null
++++ b/scripts/smm-p20-security-analytics-preflight.ts
+@@ -0,0 +1,37 @@
++/**
++ * P20 READ-ONLY preflight for optional X05/X06/X07 collections.
++ * No data writes, no index creation, and NEVER run against production.
++ */
++import mongoose from "mongoose"
++import { connectDB } from "../src/lib/db"
++
++async function run() {
++  const expected = process.env.SMM_P20_STAGING_DB_NAME?.trim()
++  if (process.env.NODE_ENV === "production" || process.env.SMM_DB_PREFLIGHT_ACK !== "STAGING_READ_ONLY" ||
++      process.env.SMM_MODE !== "mock" || process.env.SMM_CHECKOUT_ENABLED !== "false" ||
++      !expected || !/(^|[_-])(staging|sandbox|test|qa)([_-]|$)/i.test(expected) || !process.env.MONGODB_URI) {
++    throw new Error("P20 preflight yêu cầu MongoDB staging riêng, chế độ mock, không checkout")
++  }
++  await connectDB()
++  const db = mongoose.connection.db
++  if (!db || db.databaseName !== expected) throw new Error("Database name không khớp SMM_P20_STAGING_DB_NAME")
++  const hello = await db.admin().command({ hello: 1 })
++  if (!hello.setName) throw new Error("Yêu cầu MongoDB replica set staging")
++  const required = [
++    { collection: "auth_browser_sessions", unique: ["tokenDigest"], ttl: "expiresAt" },
++    { collection: "smm_menu_config", unique: ["configKey"] },
++    { collection: "smm_utm_daily", unique: ["day", "source", "medium", "campaign"], ttl: "expiresAt" },
++  ]
++  for (const group of required) {
++    const indexes = await db.collection(group.collection).listIndexes().toArray()
++    const unique = indexes.some(i => i.unique === true && Object.keys(i.key).join(",") === group.unique.join(",") &&
++      group.unique.every(f => i.key[f] === 1))
++    if (!unique) throw new Error(`Missing unique index: ${group.collection}(${group.unique.join(",")})`)
++    if (group.ttl && !indexes.some(i => i.key[group.ttl!] === 1 && i.expireAfterSeconds === 0)) {
++      throw new Error(`Missing TTL index: ${group.collection}(${group.ttl})`)
++    }
++  }
++  console.log("PASS: P20 staging indexes verified read-only; no data changed")
++}
++run().catch(error => { console.error(error instanceof Error ? error.message : "P20 preflight failed"); process.exitCode = 1 })
++  .finally(async () => { await mongoose.disconnect() })
+--- /dev/null
++++ b/src/app/adminPanel/smm/attribution/page.tsx
+@@ -0,0 +1,17 @@
++"use client"
++import Link from "next/link"
++import { useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++export default function SmmAttributionPage() {
++  const trpc = useTRPC()
++  const summary = useQuery(trpc.adminSmm.utmSummary.queryOptions())
++  return <main className="mx-auto max-w-4xl space-y-4 p-6">
++    <h1 className="text-2xl font-semibold">Thống kê nguồn truy cập SMM</h1><Link href="/adminPanel/smm" className="underline">Về SMM</Link>
++    <p className="text-sm text-muted-foreground">Chỉ tính lượt đồng ý rõ ràng trên trang SMM. Số liệu tổng hợp, không đại diện lượt truy cập thực tế. Không lưu định danh/IP và tự hết hạn sau {summary.data?.retentionDays ?? 90} ngày. Không dọn đơn hàng hoặc sổ ví.</p>
++    {summary.data?.enabled === false && <p>Chưa bật thống kê UTM.</p>}
++    {summary.error && <p role="alert">Không thể đọc thống kê.</p>}
++    <div className="overflow-x-auto"><table className="min-w-full text-sm"><thead><tr className="border-b text-left"><th>Ngày UTC</th><th>Nguồn</th><th>Medium</th><th>Campaign</th><th>Lượt đồng ý</th></tr></thead><tbody>
++      {summary.data?.rows.map(r=><tr key={`${r.day}:${r.source}:${r.medium}:${r.campaign}`} className="border-b"><td className="p-2">{r.day}</td><td>{r.source}</td><td>{r.medium}</td><td>{r.campaign}</td><td>{r.visits}</td></tr>)}
++    </tbody></table></div>
++  </main>
++}
+--- /dev/null
++++ b/src/app/adminPanel/smm/menu/page.tsx
+@@ -0,0 +1,33 @@
++"use client"
++import Link from "next/link"
++import { useEffect, useState } from "react"
++import { useMutation, useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++import { SMM_MENU_ITEMS, defaultSmmMenu, type SmmMenuPreferences } from "@/lib/smm/menu"
++export default function SmmMenuConfigPage() {
++  const trpc = useTRPC()
++  const config = useQuery(trpc.adminSmm.menuConfig.queryOptions())
++  const [form, setForm] = useState<SmmMenuPreferences>(defaultSmmMenu())
++  useEffect(() => { if (config.data) setForm(config.data) }, [config.data])
++  const save = useMutation(trpc.adminSmm.saveMenuConfig.mutationOptions({ onSuccess: () => config.refetch() }))
++  function move(index: number, delta: number) {
++    setForm(prev => { const next = [...prev.entries]; const to = index + delta; if (to < 0 || to >= next.length) return prev;
++      [next[index], next[to]] = [next[to], next[index]]; return { ...prev, entries: next } })
++  }
++  return <main className="mx-auto max-w-3xl space-y-4 p-6">
++    <h1 className="text-2xl font-semibold">Menu và màu giao diện SMM</h1>
++    <Link href="/adminPanel/smm" className="underline">Về SMM</Link>
++    <p className="text-sm text-muted-foreground">Chỉ sắp xếp và ẩn/hiện đường dẫn SMM trong danh sách được phép. Danh mục luôn hiển thị. Không can thiệp menu quản trị, theme hoặc đường dẫn các dịch vụ VNHOST khác.</p>
++    {config.error && <p role="alert">Không thể tải cấu hình.</p>}
++    <label className="block">Màu nhấn SMM<select className="ml-2 rounded border p-2" value={form.accent} onChange={e=>setForm(p=>({ ...p, accent: e.target.value as SmmMenuPreferences["accent"] }))}>
++      <option value="neutral">Trung tính</option><option value="indigo">Indigo</option><option value="teal">Teal</option></select></label>
++    <div className="space-y-2">{form.entries.map((entry, i) => <div key={entry.key} className="flex items-center justify-between gap-2 rounded border p-3 text-sm">
++      <label className="flex gap-3"><input type="checkbox" checked={entry.enabled} disabled={entry.key === "catalog"} onChange={e=>setForm(p=>({ ...p, entries: p.entries.map(x=>x.key===entry.key?{ ...x, enabled:e.target.checked }:x) }))}/>
++        {SMM_MENU_ITEMS.find(x => x.key===entry.key)?.label}</label>
++      <div className="flex gap-2"><button disabled={i===0} className="rounded border px-2 py-1 disabled:opacity-30" onClick={()=>move(i,-1)} aria-label={`Đưa ${entry.key} lên`}>Lên</button>
++        <button disabled={i===form.entries.length-1} className="rounded border px-2 py-1 disabled:opacity-30" onClick={()=>move(i,1)} aria-label={`Đưa ${entry.key} xuống`}>Xuống</button></div>
++    </div>)}</div>
++    <button disabled={save.isPending} className="rounded bg-primary px-4 py-2 text-primary-foreground disabled:opacity-50" onClick={()=>save.mutate(form)}>Lưu menu SMM</button>
++    {save.isSuccess && <p role="status">Đã lưu menu.</p>}{save.error && <p role="alert" className="text-destructive">Không thể lưu cấu hình; có thể công tắc đang tắt hoặc không đủ quyền.</p>}
++  </main>
++}
+--- /dev/null
++++ b/src/app/smm/sessions/page.tsx
+@@ -0,0 +1,22 @@
++"use client"
++import Link from "next/link"
++import { useQuery, useMutation } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++export default function SmmSessionsPage() {
++  const trpc = useTRPC()
++  const sessions = useQuery(trpc.smm.browserSessions.queryOptions())
++  const revoke = useMutation(trpc.smm.revokeBrowserSession.mutationOptions({ onSuccess: () => sessions.refetch() }))
++  return <main className="mx-auto max-w-3xl space-y-4 p-5">
++    <h1 className="text-2xl font-semibold">Các phiên đăng nhập</h1>
++    <Link href="/smm" className="underline">Về SMM</Link>
++    <p className="text-sm text-muted-foreground">Quản lý phiên trình duyệt đã được đăng ký khi hệ thống bật bảo vệ phiên nâng cao. Phiên hiện tại có thể kết thúc bằng nút Đăng xuất VNHOST.</p>
++    {sessions.isLoading && <p>Đang tải phiên...</p>}
++    {sessions.error && <p role="alert">Không thể tải thông tin phiên.</p>}
++    {sessions.data?.enabled === false && <p className="rounded border p-3">Chức năng quản lý phiên chưa bật. Việc thu hồi phiên cũ không áp dụng cho tài khoản trước khi kích hoạt.</p>}
++    {sessions.data?.sessions.map(s => <section key={s.id} className="flex flex-wrap items-center justify-between gap-3 rounded border p-3 text-sm">
++      <div><strong>{s.deviceLabel}</strong>{s.current && <span> · Phiên này</span>}<p>Đăng nhập: {new Date(s.createdAt).toLocaleString("vi-VN")}</p><p>Hết hạn: {new Date(s.expiresAt).toLocaleString("vi-VN")}</p></div>
++      {!s.current && <button className="rounded border px-3 py-2 disabled:opacity-50" disabled={revoke.isPending} onClick={() => revoke.mutate({ sessionId: s.id })}>Thu hồi phiên</button>}
++    </section>)}
++    {revoke.error && <p role="alert" className="text-destructive">Không thể thu hồi phiên, vui lòng thử lại.</p>}
++  </main>
++}
+--- /dev/null
++++ b/src/components/smm/SmmNavigation.tsx
+@@ -0,0 +1,18 @@
++"use client"
++import Link from "next/link"
++import { useQuery } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++import { defaultSmmMenu, visibleSmmMenu, type SmmAccent } from "@/lib/smm/menu"
++const accents: Record<SmmAccent, string> = {
++  neutral: "border-border bg-background", indigo: "border-indigo-300 bg-indigo-50 text-indigo-950 dark:border-indigo-800 dark:bg-indigo-950 dark:text-indigo-100",
++  teal: "border-teal-300 bg-teal-50 text-teal-950 dark:border-teal-800 dark:bg-teal-950 dark:text-teal-100",
++}
++export function SmmNavigation() {
++  const trpc = useTRPC()
++  const { data } = useQuery(trpc.smm.menu.queryOptions())
++  const config = data ?? defaultSmmMenu()
++  return <nav aria-label="Dịch vụ SMM" className={`mx-auto my-2 flex max-w-6xl flex-wrap gap-2 rounded-lg border p-2 ${accents[config.accent]}`}>
++    {visibleSmmMenu(config).map(item => <Link key={item.key} href={item.href}
++      className="rounded-md border border-current/20 px-3 py-2 text-sm hover:underline focus-visible:outline-2 focus-visible:outline-offset-2">{item.label}</Link>)}
++  </nav>
++}
+--- /dev/null
++++ b/src/components/smm/SmmUtmConsent.tsx
+@@ -0,0 +1,26 @@
++"use client"
++import { useEffect, useState } from "react"
++import { useMutation } from "@tanstack/react-query"
++import { useTRPC } from "@/trpc/client"
++/** No tracking without a deliberate button click. No cookie, IP or user identifier is stored. */
++export function SmmUtmConsent() {
++  const trpc = useTRPC()
++  const [source, setSource] = useState("")
++  const [medium, setMedium] = useState("")
++  const [campaign, setCampaign] = useState("")
++  const [dismissed, setDismissed] = useState(false)
++  useEffect(() => {
++    const params = new URLSearchParams(window.location.search)
++    setSource(params.get("utm_source") || "")
++    setMedium(params.get("utm_medium") || "")
++    setCampaign(params.get("utm_campaign") || "")
++  }, [])
++  const record = useMutation(trpc.smm.recordUtm.mutationOptions({ onSuccess: () => setDismissed(true) }))
++  if (!source || dismissed) return null
++  return <aside className="space-y-2 rounded-lg border p-3 text-sm" aria-label="Đồng ý thống kê nguồn truy cập">
++    <p>Cho phép ghi nhận nguồn giới thiệu <strong>{source.slice(0, 60)}</strong> dưới dạng số lượt tổng hợp trong 90 ngày? Không lưu IP hoặc danh tính của bạn.</p>
++    <div className="flex gap-3"><button className="rounded border px-3 py-1.5 disabled:opacity-50" disabled={record.isPending} onClick={() => record.mutate({ consent: true, source, medium, campaign })}>Đồng ý thống kê</button>
++      <button className="rounded border px-3 py-1.5" onClick={() => setDismissed(true)}>Không đồng ý</button></div>
++    {record.error && <p role="alert" className="text-destructive">Không thể ghi thống kê; chức năng có thể đang tắt.</p>}
++  </aside>
++}
+--- /dev/null
++++ b/src/lib/smm/menu.ts
+@@ -0,0 +1,32 @@
++/** X06: no client-controlled URLs, JSX or executable theme configuration. */
++export const SMM_MENU_ITEMS = [
++  { key: "catalog", label: "Danh mục", href: "/smm" },
++  { key: "plan", label: "Đặt lịch / Dripfeed", href: "/smm/plan" },
++  { key: "api", label: "API đại lý", href: "/smm/api" },
++  { key: "aftercare", label: "Hủy / Refill", href: "/smm/aftercare" },
++  { key: "notifications", label: "Thông báo", href: "/smm/notifications" },
++  { key: "assistant", label: "AI SMM", href: "/smm/assistant" },
++  { key: "sessions", label: "Phiên đăng nhập", href: "/smm/sessions" },
++] as const
++export const SMM_MENU_KEYS = ["catalog", "plan", "api", "aftercare", "notifications", "assistant", "sessions"] as const
++export const SMM_ACCENTS = ["neutral", "indigo", "teal"] as const
++export type SmmAccent = typeof SMM_ACCENTS[number]
++export type SmmMenuKey = typeof SMM_MENU_ITEMS[number]["key"]
++export interface SmmMenuPreferences { entries: { key: SmmMenuKey; enabled: boolean }[]; accent: SmmAccent }
++export function defaultSmmMenu(): SmmMenuPreferences {
++  return { entries: SMM_MENU_ITEMS.map(item => ({ key: item.key, enabled: true })), accent: "neutral" }
++}
++export function validateSmmMenu(input: SmmMenuPreferences): SmmMenuPreferences {
++  if (!input || !Array.isArray(input.entries) || input.entries.length !== SMM_MENU_ITEMS.length) throw new Error("INVALID_MENU")
++  const seen = new Set<string>()
++  for (const item of input.entries) {
++    if (!SMM_MENU_KEYS.includes(item.key) || typeof item.enabled !== "boolean" || seen.has(item.key)) throw new Error("INVALID_MENU")
++    seen.add(item.key)
++  }
++  if (!SMM_ACCENTS.includes(input.accent) || input.entries.find(x => x.key === "catalog")?.enabled !== true) throw new Error("INVALID_MENU")
++  return { accent: input.accent, entries: input.entries.map(e => ({ key: e.key, enabled: e.enabled })) }
++}
++export function visibleSmmMenu(config: SmmMenuPreferences) {
++  const valid = validateSmmMenu(config)
++  return valid.entries.filter(e => e.enabled).map(e => SMM_MENU_ITEMS.find(item => item.key === e.key)!)
++}
+--- /dev/null
++++ b/src/lib/smm/session-control.ts
+@@ -0,0 +1,19 @@
++import { createHash } from "node:crypto"
++/** X05: opt-in registry; never use the raw JWT as a database key or in API responses. */
++export const sessionControlEnabled = (value: unknown) => value === "true"
++export function digestBrowserToken(token: string): string {
++  if (!token || token.length > 8192) throw new Error("INVALID_SESSION_TOKEN")
++  return createHash("sha256").update(token).digest("hex")
++}
++export function safeDeviceLabel(userAgent: string | null | undefined): string {
++  const agent = (userAgent ?? "").slice(0, 512)
++  if (/Android/i.test(agent)) return "Android"
++  if (/iPhone|iPad/i.test(agent)) return "iPhone/iPad"
++  if (/Windows/i.test(agent)) return "Windows"
++  if (/Macintosh|Mac OS/i.test(agent)) return "macOS"
++  if (/Linux/i.test(agent)) return "Linux"
++  return "Thiết bị không xác định"
++}
++export function sessionIsLive(revokedAt: Date | null, expiresAt: Date, now = new Date()) {
++  return !revokedAt && expiresAt.getTime() > now.getTime()
++}
+--- /dev/null
++++ b/src/lib/smm/utm.ts
+@@ -0,0 +1,14 @@
++/** X07 marketing ONLY: no IP, user id, cookie, target links or payment records. */
++export const UTM_RETENTION_DAYS = 90
++const slug = /^[a-z0-9][a-z0-9._-]{0,59}$/
++export function normalizedUtm(value: string | undefined): string {
++  const normalized = (value ?? "").trim().toLowerCase()
++  if (!normalized || !slug.test(normalized)) throw new Error("INVALID_UTM_VALUE")
++  return normalized
++}
++export function utmDay(now: Date): string { return now.toISOString().slice(0, 10) }
++export function utmExpiry(now: Date): Date {
++  const midnight = new Date(`${utmDay(now)}T00:00:00.000Z`)
++  return new Date(midnight.getTime() + UTM_RETENTION_DAYS * 86400_000)
++}
++export function utmConsentAllowed(consent: unknown, enabled: unknown): boolean { return consent === true && enabled === "true" }
+--- /dev/null
++++ b/src/models/auth-browser-session.model.ts
+@@ -0,0 +1,22 @@
++import mongoose, { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++/** Optional X05 registry; never persist a plaintext bearer/JWT or raw user-agent/IP. */
++export interface IAuthBrowserSession extends Document {
++  userId: mongoose.Types.ObjectId
++  tokenDigest: string
++  deviceLabel: string
++  expiresAt: Date
++  revokedAt: Date | null
++  createdAt: Date
++}
++const schema = new Schema<IAuthBrowserSession>({
++  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
++  tokenDigest: { type: String, required: true, minlength: 64, maxlength: 64, select: false },
++  deviceLabel: { type: String, required: true, maxlength: 50 },
++  expiresAt: { type: Date, required: true },
++  revokedAt: { type: Date, default: null },
++}, { timestamps: true, collection: "auth_browser_sessions" })
++schema.index({ tokenDigest: 1 }, { unique: true })
++schema.index({ userId: 1, expiresAt: -1 })
++schema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
++export const AuthBrowserSession = registerModel<IAuthBrowserSession>("AuthBrowserSession", schema)
+--- /dev/null
++++ b/src/models/smm-menu-config.model.ts
+@@ -0,0 +1,17 @@
++import { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++import { SMM_MENU_KEYS, SMM_ACCENTS } from "@/lib/smm/menu"
++export interface ISmmMenuConfig extends Document {
++  configKey: string
++  entries: { key: string; enabled: boolean }[]
++  accent: string
++  updatedBy: string
++}
++const schema = new Schema<ISmmMenuConfig>({
++  configKey: { type: String, required: true, enum: ["smm-global"] },
++  entries: [{ _id: false, key: { type: String, required: true, enum: SMM_MENU_KEYS }, enabled: { type: Boolean, required: true } }],
++  accent: { type: String, enum: SMM_ACCENTS, required: true, default: "neutral" },
++  updatedBy: { type: String, required: true },
++}, { timestamps: true, collection: "smm_menu_config" })
++schema.index({ configKey: 1 }, { unique: true })
++export const SmmMenuConfig = registerModel<ISmmMenuConfig>("SmmMenuConfig", schema)
+--- /dev/null
++++ b/src/models/smm-utm-daily.model.ts
+@@ -0,0 +1,18 @@
++import { Schema, type Document } from "mongoose"
++import { registerModel } from "@/lib/register-model"
++export interface ISmmUtmDaily extends Document {
++  day: string; source: string; medium: string; campaign: string
++  visits: number; expiresAt: Date
++}
++const schema = new Schema<ISmmUtmDaily>({
++  day: { type: String, required: true, maxlength: 10 },
++  source: { type: String, required: true, maxlength: 60 },
++  medium: { type: String, required: true, maxlength: 60 },
++  campaign: { type: String, required: true, maxlength: 60 },
++  visits: { type: Number, required: true, min: 0, default: 0 },
++  expiresAt: { type: Date, required: true },
++}, { timestamps: true, collection: "smm_utm_daily" })
++schema.index({ day: 1, source: 1, medium: 1, campaign: 1 }, { unique: true })
++// Automatic deletion after 90 days. Does not affect orders, wallet, audit evidence or user accounts.
++schema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
++export const SmmUtmDaily = registerModel<ISmmUtmDaily>("SmmUtmDaily", schema)
+--- /dev/null
++++ b/src/services/smm/menu.service.ts
+@@ -0,0 +1,20 @@
++import { connectDB } from "@/lib/db"
++import { SmmMenuConfig } from "@/models/smm-menu-config.model"
++import { defaultSmmMenu, validateSmmMenu, type SmmMenuPreferences } from "@/lib/smm/menu"
++export async function getSmmMenu(): Promise<SmmMenuPreferences> {
++  if (process.env.SMM_MENU_CONFIG_ENABLED !== "true") return defaultSmmMenu()
++  await connectDB()
++  const row = await SmmMenuConfig.findOne({ configKey: "smm-global" }).lean()
++  try { return row ? validateSmmMenu({ entries: row.entries as SmmMenuPreferences["entries"],
++    accent: row.accent as SmmMenuPreferences["accent"] }) : defaultSmmMenu() }
++  catch { return defaultSmmMenu() }
++}
++export async function saveSmmMenu(menu: SmmMenuPreferences, adminId: string) {
++  if (process.env.SMM_MENU_CONFIG_ENABLED !== "true") throw new Error("SMM_MENU_CONFIG_DISABLED")
++  const config = validateSmmMenu(menu)
++  await connectDB()
++  await SmmMenuConfig.findOneAndUpdate({ configKey: "smm-global" },
++    { $set: { entries: config.entries, accent: config.accent, updatedBy: adminId } },
++    { upsert: true, runValidators: true, new: true })
++  return config
++}
+--- /dev/null
++++ b/src/services/smm/session-control.service.ts
+@@ -0,0 +1,58 @@
++import { Types } from "mongoose"
++import { connectDB } from "@/lib/db"
++import { AuthBrowserSession } from "@/models/auth-browser-session.model"
++import { digestBrowserToken, safeDeviceLabel, sessionControlEnabled } from "@/lib/smm/session-control"
++const enabled = () => sessionControlEnabled(process.env.SMM_SESSION_CONTROL_ENABLED)
++const isOid = (id: string) => /^[0-9a-f]{24}$/i.test(id)
++
++/** Must be called after successful primary authentication, never on 2FA challenge tokens. */
++export async function registerBrowserSession(userId: string, token: string, ttlSeconds: number,
++  userAgent?: string | null) {
++  if (!enabled()) return
++  if (!isOid(userId) || !Number.isSafeInteger(ttlSeconds) || ttlSeconds < 60 || ttlSeconds > 60 * 60 * 24 * 365) {
++    throw new Error("INVALID_SESSION_REGISTRATION")
++  }
++  await connectDB()
++  await AuthBrowserSession.create({ userId: new Types.ObjectId(userId), tokenDigest: digestBrowserToken(token),
++    deviceLabel: safeDeviceLabel(userAgent), expiresAt: new Date(Date.now() + ttlSeconds * 1000), revokedAt: null })
++}
++/** When enabled, missing session registration or database failure MUST reject the request. */
++export async function validBrowserSession(userId: string, token: string): Promise<boolean> {
++  if (!enabled()) return true
++  if (!isOid(userId)) return false
++  try {
++    await connectDB()
++    return Boolean(await AuthBrowserSession.exists({ userId: new Types.ObjectId(userId),
++      tokenDigest: digestBrowserToken(token), revokedAt: null, expiresAt: { $gt: new Date() } }))
++  } catch {
++    return false
++  }
++}
++export async function listMyBrowserSessions(userId: string, currentToken: string) {
++  if (!enabled()) return { enabled: false, sessions: [] as Array<{ id: string; current: boolean; deviceLabel: string; createdAt: string; expiresAt: string }> }
++  await connectDB()
++  const digest = digestBrowserToken(currentToken)
++  const rows = await AuthBrowserSession.find({ userId: new Types.ObjectId(userId),
++    revokedAt: null, expiresAt: { $gt: new Date() } }).select("+tokenDigest deviceLabel expiresAt createdAt")
++    .sort({ createdAt: -1 }).limit(30).lean()
++  return { enabled: true, sessions: rows.map(row => ({ id: String(row._id),
++    current: row.tokenDigest === digest, deviceLabel: row.deviceLabel,
++    createdAt: new Date(row.createdAt).toISOString(), expiresAt: row.expiresAt.toISOString() })) }
++}
++/** Users may revoke a different session; current session is revoked through normal logout. */
++export async function revokeMyBrowserSession(userId: string, currentToken: string, targetId: string) {
++  if (!enabled()) throw new Error("SESSION_CONTROL_DISABLED")
++  if (!isOid(targetId)) throw new Error("INVALID_SESSION_ID")
++  await connectDB()
++  const current = digestBrowserToken(currentToken)
++  const row = await AuthBrowserSession.findOneAndUpdate({ _id: new Types.ObjectId(targetId),
++    userId: new Types.ObjectId(userId), tokenDigest: { $ne: current }, revokedAt: null },
++  { $set: { revokedAt: new Date() } }, { new: true }).select("_id").lean()
++  return { revoked: Boolean(row) }
++}
++export async function revokeCurrentBrowserSession(userId: string, token: string) {
++  if (!enabled()) return
++  await connectDB()
++  await AuthBrowserSession.updateOne({ userId: new Types.ObjectId(userId), tokenDigest: digestBrowserToken(token) },
++    { $set: { revokedAt: new Date() } })
++}
+--- /dev/null
++++ b/src/services/smm/utm.service.ts
+@@ -0,0 +1,23 @@
++import { connectDB } from "@/lib/db"
++import { SmmUtmDaily } from "@/models/smm-utm-daily.model"
++import { normalizedUtm, utmConsentAllowed, utmDay, utmExpiry, UTM_RETENTION_DAYS } from "@/lib/smm/utm"
++/** Explicit consent on each submission. No identifiers persisted; counters are approximate. */
++export async function recordConsentUtm(input: { consent: true; source: string; medium?: string; campaign?: string }) {
++  if (!utmConsentAllowed(input.consent, process.env.SMM_UTM_ENABLED)) throw new Error("UTM_DISABLED_OR_NO_CONSENT")
++  const source = normalizedUtm(input.source)
++  const medium = normalizedUtm(input.medium || "none")
++  const campaign = normalizedUtm(input.campaign || "none")
++  const now = new Date()
++  await connectDB()
++  await SmmUtmDaily.updateOne({ day: utmDay(now), source, medium, campaign },
++    { $inc: { visits: 1 }, $setOnInsert: { expiresAt: utmExpiry(now) } }, { upsert: true, setDefaultsOnInsert: false })
++  return { recorded: true }
++}
++export async function listSmmUtmSummary() {
++  if (process.env.SMM_UTM_ENABLED !== "true") return { enabled: false, retentionDays: UTM_RETENTION_DAYS, rows: [] }
++  await connectDB()
++  const rows = await SmmUtmDaily.find({ expiresAt: { $gt: new Date() } })
++    .select("day source medium campaign visits -_id").sort({ day: -1, visits: -1 }).limit(100).lean()
++  return { enabled: true, retentionDays: UTM_RETENTION_DAYS,
++    rows: rows.map(r => ({ day: r.day, source: r.source, medium: r.medium, campaign: r.campaign, visits: r.visits })) }
++}
+--- /dev/null
++++ b/tests/smm-p20-menu.test.mjs
+@@ -0,0 +1,27 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { defaultSmmMenu, validateSmmMenu, visibleSmmMenu, SMM_MENU_ITEMS } from "../src/lib/smm/menu.ts"
++const src = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
++test("X06 only fixed SMM routes are configurable", () => {
++  const menu = defaultSmmMenu()
++  assert.equal(menu.entries.length, SMM_MENU_ITEMS.length)
++  assert.ok(visibleSmmMenu(menu).every(x => x.href.startsWith("/smm")))
++  assert.equal(menu.entries.find(x => x.key === "catalog")?.enabled, true)
++})
++test("X06 rejects hidden catalog, duplicated menu entries, invalid theme and extra URLs", () => {
++  const defaultMenu = defaultSmmMenu()
++  assert.throws(() => validateSmmMenu({ ...defaultMenu, entries: defaultMenu.entries.map(e => e.key === "catalog" ? { ...e, enabled: false } : e) }))
++  assert.throws(() => validateSmmMenu({ ...defaultMenu, entries: [defaultMenu.entries[0], ...defaultMenu.entries.slice(0, -1)] }))
++  assert.throws(() => validateSmmMenu({ ...defaultMenu, accent: "javascript:alert(1)" }))
++  assert.throws(() => validateSmmMenu({ ...defaultMenu, entries: [...defaultMenu.entries, { key: "evil", enabled: true }] }))
++  const reordered = { ...defaultMenu, entries: [...defaultMenu.entries].reverse() }
++  assert.equal(visibleSmmMenu(reordered).at(-1)?.href, "/smm")
++})
++test("X06 menu writes use SMM RBAC and cannot edit whole-site menu", () => {
++  const admin = src("src/trpc/routers/admin-smm.router.ts")
++  assert.match(admin, /saveMenuConfig:/)
++  assert.match(admin, /"access.manage"/)
++  assert.match(src("src/services/smm/menu.service.ts"), /SMM_MENU_CONFIG_ENABLED/)
++  assert.doesNotMatch(src("src/services/smm/menu.service.ts"), /adminNavSections|siteOptions/)
++})
+--- /dev/null
++++ b/tests/smm-p20-session.test.mjs
+@@ -0,0 +1,35 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { digestBrowserToken, sessionControlEnabled, safeDeviceLabel, sessionIsLive } from "../src/lib/smm/session-control.ts"
++const src = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
++test("X05 disabled by default and hashed tokens do not expose bearer values", () => {
++  assert.equal(sessionControlEnabled("false"), false)
++  assert.equal(sessionControlEnabled(undefined), false)
++  assert.equal(sessionControlEnabled("true"), true)
++  assert.match(digestBrowserToken("eyJWT-sensitive-value"), /^[a-f\d]{64}$/)
++  assert.notEqual(digestBrowserToken("a"), digestBrowserToken("b"))
++  assert.throws(() => digestBrowserToken(""))
++  assert.throws(() => digestBrowserToken("a".repeat(8193)))
++})
++test("X05 safe device names do not store raw user-agent", () => {
++  assert.equal(safeDeviceLabel("Mozilla on Windows NT 10; secret=AAA"), "Windows")
++  assert.equal(safeDeviceLabel("Agent with secret identifier"), "Thiết bị không xác định")
++  assert.equal(sessionIsLive(null, new Date("2030-01-01"), new Date("2029-01-01")), true)
++  assert.equal(sessionIsLive(new Date("2028-01-01"), new Date("2030-01-01"), new Date("2029-01-01")), false)
++})
++test("X05 issued sessions cover password, TOTP, passkey and OAuth; revoked sessions enforced", () => {
++  for (const path of ["src/trpc/routers/auth.router.ts", "src/trpc/routers/passkey.router.ts", "src/app/api/auth/oauth/callback/[provider]/route.ts"]) {
++    assert.match(src(path), /registerBrowserSession\(/, path)
++  }
++  for (const path of ["src/lib/session.ts", "src/trpc/init.ts", "src/app/authentication/layout.tsx", "src/app/api/admin/upload-source/route.ts"]) {
++    assert.match(src(path), /verifyBrowserToken\(/, path)
++  }
++  const service = src("src/services/smm/session-control.service.ts")
++  assert.match(service, /revokedAt: null, expiresAt: \{ \$gt: new Date\(\) \}/)
++  assert.match(service, /\$ne: current/)
++  assert.doesNotMatch(service, /password:|rawIp:/)
++  assert.match(src(".env.example"), /SMM_SESSION_CONTROL_ENABLED=false/)
++  assert.match(src("src/socket/io.ts"), /auth_browser_sessions/)
++  assert.match(src("src/socket/io.ts"), /await verifySocketUser\(socket\)/)
++})
+--- /dev/null
++++ b/tests/smm-p20-utm.test.mjs
+@@ -0,0 +1,30 @@
++import test from "node:test"
++import assert from "node:assert/strict"
++import { readFileSync } from "node:fs"
++import { normalizedUtm, utmConsentAllowed, utmDay, utmExpiry, UTM_RETENTION_DAYS } from "../src/lib/smm/utm.ts"
++const src = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
++test("X07 explicit consent and opt-in flag are both mandatory", () => {
++  assert.equal(utmConsentAllowed(true, "true"), true)
++  for (const yes of [undefined, false, null, "true"]) assert.equal(utmConsentAllowed(yes, "true"), false)
++  assert.equal(utmConsentAllowed(true, "false"), false)
++  assert.equal(utmConsentAllowed(true, undefined), false)
++})
++test("X07 UTM slugs are bounded and contain no markup/PII", () => {
++  assert.equal(normalizedUtm(" Google_ads "), "google_ads")
++  for (const value of ["", "?x", "space bar", "https://evil", "a".repeat(61), "<script>"]) assert.throws(() => normalizedUtm(value))
++  const now = new Date("2026-11-22T23:00:00.000Z")
++  assert.equal(utmDay(now), "2026-11-22")
++  assert.equal(UTM_RETENTION_DAYS, 90)
++  assert.equal((utmExpiry(now).getTime() - Date.parse("2026-11-22T00:00:00.000Z")) / 86400000, 90)
++})
++test("X07 Mongo TTL only clears aggregate attribution; user explicitly clicks before recording", () => {
++  const model = src("src/models/smm-utm-daily.model.ts")
++  const service = src("src/services/smm/utm.service.ts")
++  const widget = src("src/components/smm/SmmUtmConsent.tsx")
++  assert.match(model, /expireAfterSeconds: 0/)
++  assert.match(service, /\$inc: \{ visits: 1 \}/)
++  assert.match(service, /setDefaultsOnInsert: false/)
++  assert.doesNotMatch(service, /SmmWalletOperation|SmmOrder|User\.delete|deleteMany/)
++  assert.match(widget, /onClick=\{\(\) => record\.mutate/)
++  assert.doesNotMatch(widget, /useEffect\([^)]*record\.mutate/)
++})

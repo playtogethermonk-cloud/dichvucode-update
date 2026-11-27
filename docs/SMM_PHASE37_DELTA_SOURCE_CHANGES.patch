@@ -1,0 +1,502 @@
+diff --git a/.github/workflows/smm-p37-ephemeral-replica-set.yml b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+new file mode 100644
+index 0000000..c5c2ffc
+--- /dev/null
++++ b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+@@ -0,0 +1,70 @@
++name: SMM P37 - isolated replica-set transaction smoke
++on:
++  workflow_dispatch:
++  pull_request:
++    paths:
++      - 'src/services/smm/**'
++      - 'src/lib/smm/**'
++      - 'src/models/smm-*.ts'
++      - 'scripts/smm-p*.ts'
++      - 'tests/smm-*.test.mjs'
++      - 'package.json'
++      - 'package-lock.json'
++      - '.github/workflows/smm-p37-ephemeral-replica-set.yml'
++permissions:
++  contents: read
++jobs:
++  synthetic-mongo-transactions:
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    env:
++      CI: 'true'
++      NODE_ENV: development
++      NEXT_TELEMETRY_DISABLED: '1'
++      SMM_MODE: mock
++      SMM_CHECKOUT_ENABLED: 'false'
++      SMM_FINANCE_QA_ENABLED: STAGING_ONLY_I_ACCEPT
++      SMM_DISPATCH_QA_ENABLED: STAGING_ONLY_I_ACCEPT
++      SMM_UNKNOWN_REVIEW_QA_ENABLED: STAGING_ONLY_I_ACCEPT
++      SMM_NOTIFICATION_DELIVERY_ENABLED: 'false'
++      SMM_FINANCE_STAGING_DB_NAME: vnhost_smm_ci_staging
++      MONGODB_URI: 'mongodb://127.0.0.1:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true'
++      SMM_P37_CI_ACK: EPHEMERAL_P37_MONGO_WRITES_ARE_OK
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++          cache: npm
++      - name: Install locked dependencies
++        run: npm ci
++      - name: Run deterministic SMM unit tests
++        run: npm run test:smm
++      - name: Start disposable local MongoDB replica set (no external DB or secrets)
++        shell: bash
++        run: |
++          set -euo pipefail
++          docker run -d --name smm-p37-ephemeral \
++            --publish 127.0.0.1:27017:27017 \
++            mongo:7 --replSet rs0 --bind_ip_all
++          for i in $(seq 1 45); do
++            if docker exec smm-p37-ephemeral mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' | grep -q '^1$'; then break; fi
++            sleep 2
++          done
++          docker exec smm-p37-ephemeral mongosh --quiet --eval \
++            'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
++          ready=0
++          for i in $(seq 1 45); do
++            if docker exec smm-p37-ephemeral mongosh --quiet --eval \
++                'db.hello().isWritablePrimary' | grep -q '^true$'; then ready=1; break; fi
++            sleep 2
++          done
++          test "$ready" -eq 1
++      - name: Run real MongoDB transaction, rollback and competing-review QA suite
++        run: npm run smm:ci:staging
++      - name: Show isolated MongoDB diagnostics on failure
++        if: failure()
++        run: docker logs --tail 100 smm-p37-ephemeral || true
++      - name: Destroy ephemeral MongoDB container
++        if: always()
++        run: docker rm -f smm-p37-ephemeral || true
+diff --git a/SMM_P37_RELEASE_NOTES.md b/SMM_P37_RELEASE_NOTES.md
+new file mode 100644
+index 0000000..d2aeffa
+--- /dev/null
++++ b/SMM_P37_RELEASE_NOTES.md
+@@ -0,0 +1,10 @@
++# P37 release – VNHOST V4.5.4 + SMM
++
++- Base P36 kept byte-identically for all unchanged files.
++- Added disposable, local MongoDB rs0 GitHub Actions integration harness and strictly guarded synthetic fixtures.
++- P24/P26/P36 scripts can now run in CI with no external NCC traffic and a fresh QA-only database, provided GitHub Actions installs dependencies and starts MongoDB.
++- Offline test evidence: SMM 282/282; Marketplace 175/175; TS/TSX syntax 1,136; pure TypeScript gate checks pass.
++- **Not yet executed on MongoDB in this runtime. GitHub Actions workflow outcome unknown until it runs.** No full-project typecheck/build. Production checkout and real NCC operations remain disabled.
++- Total function status: 29/29 have partial code, 0/29 fully accepted, 29/29 require completion or acceptance.
++
++See `docs/SMM_IMPLEMENTATION_PHASE37_PROGRESS.md` and `docs/SMM_P37_STATUS_29.md`.
+diff --git a/docs/SMM_IMPLEMENTATION_PHASE37_PROGRESS.md b/docs/SMM_IMPLEMENTATION_PHASE37_PROGRESS.md
+new file mode 100644
+index 0000000..6026386
+--- /dev/null
++++ b/docs/SMM_IMPLEMENTATION_PHASE37_PROGRESS.md
+@@ -0,0 +1,35 @@
++# P37 – CI chạy kiểm thử giao dịch SMM trên MongoDB replica set riêng
++
++**Nguồn kế thừa:** `VNHOST_V454_SMM_P36_REVIEW_RACE_ROLLBACK_LATEST_SAFE_SOURCE.zip` (2.172 file, được giữ nguyên ngoài phạm vi thay đổi).
++
++## Vấn đề và thay đổi
++
++Trước P37, các script P24/P26/P36 yêu cầu người vận hành tự dựng replica set, thêm user/admin có sẵn tiền và thêm NCC/dịch vụ QA, khiến kiểm thử giao dịch khó lặp lại và **chưa từng có kết quả chạy thực trong môi trường này**. P37 tạo tuyến CI có dữ liệu giả riêng thay vì tiếp tục chỉ thêm assertion đọc file:
++
++- `src/lib/smm/ephemeral-ci-gate.ts`: quy tắc thuần chỉ chấp nhận đồng thời `CI=true`, `GITHUB_ACTIONS=true`, `NODE_ENV=development`, `SMM_MODE=mock`, `SMM_CHECKOUT_ENABLED=false`, các cờ tài chính/dispatch/review QA, ACK P37 và URI MongoDB **chính xác** tới `127.0.0.1:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true`; từ chối URI remote, user/pass, db khác hay tùy chọn kết nối lạ.
++- `scripts/smm-p37-ephemeral-ci-integration.ts`: từ chối môi trường sai **trước khi mở kết nối**; tắt `autoCreate`/`autoIndex` mặc định trước khi kết nối, kiểm tra database trống và replica set `rs0`, tạo unique index thực tế **chỉ trong DB disposable**, user giả 1 khách + 3 admin, NCC/dịch vụ giả. Sau đó chạy các smoke P24 (accepted/partial/rejected/timeout), P26 (race+rollback), P36 (Admin B/C cạnh tranh và rollback). Mọi subprocess phải exit 0; kiểm tra tổng cuối không có đơn production, không có NCC request, không trùng businessKey và số tiền giữ khớp.
++- `.github/workflows/smm-p37-ephemeral-replica-set.yml`: khi mở Pull Request liên quan SMM hoặc chạy thủ công, runner mới cài dependencies qua `npm ci`, dựng Docker MongoDB 7 `rs0` local, chạy test logic và smoke P37, xóa container **dù job thành công hay thất bại**. Không đọc secrets, không liên hệ NCC.
++- `tests/smm-p37-ephemeral-ci.test.mjs`: 6 kiểm thử mới về gate, URI ngoài phạm vi, workflow, bootstrap trước I/O và bất biến kiểm toán cuối.
++- `package.json`: thêm `npm run smm:ci:staging`.
++
++## Kiểm thử thực hiện trong lượt P37 này
++
++| Kiểm tra | Kết quả |
++|---|---|
++| `npm run test:smm:offline` | **282/282 đạt**, trong đó P37 mới 6/6 |
++| `node --test tests/marketplace-*.test.mjs` | **175/175 đạt** |
++| `node scripts/marketplace-static-smoke.cjs` | Đạt |
++| `node scripts/marketplace-parse-check.cjs` | **1.136 TS/TSX, 0 lỗi parse** (không phải typecheck) |
++| `tsc --noEmit ... src/lib/smm/ephemeral-ci-gate.ts` | Đạt |
++| Phân tích cú pháp YAML | Hợp lệ |
++| `npm ci`, `typecheck`, `build` toàn dự án | **Chưa xác nhận tại máy hiện tại** (không có dependencies) |
++| Workflow MongoDB 7 trên GitHub Actions | **Chưa chạy**; chỉ đã chuẩn bị mã và cấu hình |
++| NCC sandbox/production | **Không chạy**, vẫn khóa |
++
++## Cách thực thi và tiêu chuẩn nghiệm thu
++
++Khi đưa P37 vào repository GitHub, dùng **Actions → SMM P37 - isolated replica-set transaction smoke → Run workflow**, hoặc tạo Pull Request thay đổi SMM để workflow tự chạy. Kiểm tra log `P37 outcome: PASS` / JSON kết thúc, số lần gọi NCC bằng 0, kết quả P24/P26/P36 và kết quả `npm ci`. Job phải thành công trên máy runner mới có thể ghi **"MongoDB replica-set integration smoke đạt"**.
++
++Điều kiện để nghiệm thu chức năng **C05/C06** còn bao gồm: chạy các trường hợp với NCC sandbox thật (một nhà cung cấp thử nghiệm), đối chiếu ví VNHOST staging có dữ liệu tương thích, typecheck/build toàn dự án, xét duyệt bảo mật và kiểm tra hồi quy đầy đủ. P37 **không bật checkout, không mở lệnh `add/cancel/refill` thật và không chứng minh production an toàn**.
++
++**Số đếm:** 29 có mã một phần; 0 nghiệm thu 100%; 29 còn cần hoàn thiện/nghiệm thu.
+diff --git a/docs/SMM_P37_STATUS_29.md b/docs/SMM_P37_STATUS_29.md
+new file mode 100644
+index 0000000..13c3835
+--- /dev/null
++++ b/docs/SMM_P37_STATUS_29.md
+@@ -0,0 +1,62 @@
++# Trạng thái VNHOST + SMM sau P37
++
++**Tổng cộng 29 chức năng: 29 có mã triển khai một phần, 0 chưa bắt đầu, 0 đã nghiệm thu 100%, 29 còn phải hoàn thiện/nghiệm thu.** Không đồng nhất “đã có code” với “đã hoàn thành”.
++
++| Mã | Chức năng | Trạng thái và phụ thuộc nghiệm thu |
++|---|---|---|
++| C01 | NCC SMMv2 | Một phần; NCC sandbox và secrets thật chưa nghiệm thu |
++| C02 | Đồng bộ dịch vụ | Một phần; đã viết transaction nguyên tử và smoke rollback, nhưng chưa chạy trên replica set staging |
++| C03 | Giá/lợi nhuận | Một phần; đối chiếu giá vốn NCC thật chưa xong |
++| C04 | Giao diện đặt đơn | Một phần; checkout production đang tắt |
++| C05 | Thanh toán ví VNHOST | Một phần; P31 thêm kiểm tra định danh sổ ví QA; P32 siết duyệt UNKNOWN; P33 chặn hoàn tất/đọc lại nếu thiếu, trùng hoặc sai bút toán CAPTURE/RELEASE/REFUND; MongoDB staging và checkout thật chưa nghiệm thu |
++| C06 | Đối soát và hoàn tiền | Một phần; P31 siết kiểm toán tiền; P32 chặn duyệt UNKNOWN nếu sai send-intent/worker; P33 xác minh chứng cứ ví/worker trước xử lý và khi đọc lại kết quả; status NCC/hoàn tiền thực chưa nghiệm thu; P29 có audit QA hậu mãi |
++| C07 | Cancel và Refill | Một phần; P28 QA intent, P29 audit chỉ đọc; chưa gọi NCC thật |
++| C08 | Quản lý đơn SMM | Một phần; workflow admin hoàn chỉnh chưa nghiệm thu |
++| C09 | API SMMv2 đại lý | Một phần; chỉ đọc, chưa có add/cancel/refill thật |
++| C10 | Báo cáo doanh thu/lợi nhuận | Một phần; giá vốn chưa quyết toán NCC |
++| A01 | Lên lịch | Một phần; mới xem trước, chưa có worker thật |
++| A02 | Dripfeed | Một phần; chưa có batch settlement |
++| A03 | Bulk nhiều link | Một phần; chỉ xem trước |
++| A04 | AI bình luận | Một phần; bản nháp, chưa test provider thật |
++| A05 | Giá theo hạng khách | Một phần; checkout snapshot chưa nghiệm thu |
++| A06 | AI chat | Một phần; chưa test AI thật |
++| A07 | Thông báo Email/Telegram | Một phần; outbox chưa nối live |
++| A08 | Coupon/Affiliate | Một phần; chưa consume và quyết toán live |
++| A09 | Ticket nâng cao | Một phần; chưa nghiệm thu tích hợp Ticket/AI |
++| A10 | Import dữ liệu cũ | Một phần; staging chưa chạy |
++| A11 | Child Panel | Một phần; chưa cấp DNS/SSL/checkout tenant |
++| A12 | Admin API | Một phần; chỉ ghi yêu cầu rà soát QA |
++| X02 | Đa tiền tệ | Một phần; chủ yếu hiển thị trong SMM |
++| X03 | Đa ngôn ngữ | Một phần; chỉ màn hình SMM chọn lọc |
++| X04 | RBAC Admin | Một phần; chưa triển khai/kiểm chứng rộng toàn VNHOST |
++| X05 | Bảo mật phiên | Một phần; chưa ngắt mọi WebSocket đang mở |
++| X06 | Menu/theme động | Một phần; chỉ vùng SMM |
++| X07 | Log/UTM | Một phần; TTL UTM, chưa dọn toàn hệ thống |
++| X08 | Admin hỗ trợ khách | Một phần; chỉ xem khi đồng ý, chưa nghiệm thu DB/RBAC |
++
++**P31:** Bộ kiểm toán QA tài chính (C05/C06) đối chiếu thêm orderId, userId, businessKey của từng bút toán, quyền sở hữu send-intent và hai admin, kiểm tra unique index (chỉ đọc), không đổi số nghiệm thu. C02 P30 vẫn chưa chạy staging rollback. P30 vẫn không mở gửi NCC thật hay giao dịch ví production.
++
++
++**P32:** Bổ sung kiểm soát NGAY TRONG transaction duyệt UNKNOWN QA: xác thực chủ đơn/chủ ví/NCC, trạng thái worker kết thúc, dấu claim, thời điểm ghi kết quả và chưa có bút toán terminal. Lệnh duyệt lặp phải đối chiếu bút toán CAPTURE/RELEASE đã có, đúng người, đúng khoá và chỉ có một bút toán. Không mở NCC/checkout production. **Nghiệm thu vẫn 0/29.**
++
++
++**P33:** Thêm fence trong transaction QA tại `qaSimulateSmmDispatchResult` cho cả xử lý lần đầu và kết quả idempotent: định danh đơn/chủ ví/NCC; một khoản RESERVE; không có CAPTURE/RELEASE/REFUND trước khi xử lý; bằng chứng CAPTURE/RELEASE hợp lệ khi lặp; hoàn tiền PARTIAL/CANCELED hợp lệ; dấu worker và thời điểm. Bổ sung smoke staging mới (chưa chạy MongoDB thật). Không có NCC HTTP, không bật thanh toán production. **Nghiệm thu 0/29.**
++
++
++**P34:** Đã bổ sung fence tài chính cho bước cách ly worker QA `CLAIMED` bị treo; xác thực một RESERVE, không có CAPTURE/RELEASE/REFUND, đúng orderId/userId/providerId, dấu claim và thời điểm trong một transaction. Có công cụ staging chỉ đọc báo cáo worker treo và lệnh cách ly thủ công từng đơn, mặc định khóa. Chưa chạy MongoDB staging thật, NCC thật hoặc build toàn dự án. **Vẫn 0/29 nghiệm thu đầy đủ.**
++
++
++## Bổ sung P35
++
++P35 siết C05/C06: kiểm tra **toàn bộ sổ tiền** (một RESERVE, đúng chủ/đơn, không có dòng lạ) trước khi quyết toán UNKNOWN và chứng cứ REFUND/trạng thái ví khi lặp lại phê duyệt. **Chưa có thử nghiệm MongoDB staging thật hoặc NCC sandbox**, do đó **0/29 chức năng nghiệm thu đầy đủ**.
++
++## Bổ sung P36
++
++Đã bổ sung chốt kiểm tra **unique index thực tế, đầy đủ và không partial/sparse** trước giao dịch duyệt `UNKNOWN_UPSTREAM` (C05/C06), cùng fault injection sau khi ghi toàn bộ state trong transaction và staging smoke cho **3 admin: 1 đề xuất, 2 cạnh tranh phê duyệt**. Các thay đổi này mới được kiểm chứng bằng 276 kiểm thử SMM offline và 175 Marketplace; chưa chạy MongoDB replica set staging hay NCC sandbox. **Vẫn 29/29 có mã một phần, 0/29 nghiệm thu đầy đủ, 29 cần hoàn thiện/nghiệm thu.**
++
++
++## Bổ sung P37 – Bài kiểm thử MongoDB replica set CI có thể chạy độc lập
++
++P37 cung cấp một workflow GitHub Actions tạo **MongoDB replica set `rs0` trong container cục bộ**, dựng fixture QA hoàn toàn giả và chạy các kịch bản P24 (4 kết quả NCC giả), P26 (cạnh tranh giữ tiền và rollback), P36 (3 Admin cạnh tranh và rollback sau ghi sổ). Trước khi kết nối DB, script từ chối mọi URI không phải `127.0.0.1:27017/vnhost_smm_ci_staging`, chế độ production và thiếu ACK CI. Không cần dữ liệu hoặc khóa NCC production. Bài test được thiết kế chạy trong CI và **chưa có biên bản chạy GitHub Actions/MongoDB thật**.
++
++**Tổng trạng thái giữ nguyên:** 29/29 có mã một phần; 0/29 nghiệm thu đầy đủ; 29/29 còn cần hoàn thiện/kiểm chứng.
+diff --git a/docs/SMM_PHASE37_CHANGED_FILES.md b/docs/SMM_PHASE37_CHANGED_FILES.md
+new file mode 100644
+index 0000000..4772d5f
+--- /dev/null
++++ b/docs/SMM_PHASE37_CHANGED_FILES.md
+@@ -0,0 +1,15 @@
++# P36 → P37: changed paths
++
++1. `.github/workflows/smm-p37-ephemeral-replica-set.yml` — MongoDB replica set CI job (new).
++2. `src/lib/smm/ephemeral-ci-gate.ts` — offline, fail-closed CLI+URI gate (new).
++3. `scripts/smm-p37-ephemeral-ci-integration.ts` — create synthetic users/service; execute P24/P26/P36 smoke; verify cross-run invariants (new).
++4. `tests/smm-p37-ephemeral-ci.test.mjs` — six offline tests for environment and CI harness (new).
++5. `package.json` — `smm:ci:staging` script (modified).
++6. `docs/SMM_IMPLEMENTATION_PHASE37_PROGRESS.md` — status and execution instructions (new).
++7. `docs/SMM_P37_STATUS_29.md` — full 29-function progress ledger (new).
++8. `SMM_P37_RELEASE_NOTES.md` — release notes (new).
++9. `docs/SMM_PHASE37_CHANGED_FILES.md` — this list (new).
++10. `docs/SMM_PHASE37_DELTA_SOURCE_CHANGES.patch` — reproducible git patch against P36 (new, excluded from its own diff).
++11. `docs/SMM_PHASE37_SHA256_MANIFEST.txt` — SHA256 for changed source files and patch (new, excluded from its own diff).
++
++No existing production SMM route, checkout, wallet, NCC adapter or VNHOST identity files are modified.
+diff --git a/package.json b/package.json
+index 2474ffe..055914d 100644
+--- a/package.json
++++ b/package.json
+@@ -33,7 +33,8 @@
+     "smm:smoke:catalog:staging": "tsx scripts/smm-p30-catalog-atomic-smoke.ts",
+     "smm:smoke:dispatch-evidence:staging": "tsx scripts/smm-p33-dispatch-evidence-smoke.ts",
+     "smm:worker:recovery:staging": "tsx scripts/smm-p34-stale-worker-recovery.ts",
+-    "smm:smoke:review-race:staging": "tsx scripts/smm-p36-unknown-review-race-rollback-smoke.ts"
++    "smm:smoke:review-race:staging": "tsx scripts/smm-p36-unknown-review-race-rollback-smoke.ts",
++    "smm:ci:staging": "tsx scripts/smm-p37-ephemeral-ci-integration.ts --execute"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1057.0",
+diff --git a/scripts/smm-p37-ephemeral-ci-integration.ts b/scripts/smm-p37-ephemeral-ci-integration.ts
+new file mode 100644
+index 0000000..3752854
+--- /dev/null
++++ b/scripts/smm-p37-ephemeral-ci-integration.ts
+@@ -0,0 +1,139 @@
++/**
++ * P37 CI-only real MongoDB replica-set integration harness.
++ * Seeds exclusively a DISPOSABLE local database, then runs existing P24, P26
++ * and P36 QA scripts as child processes. Never sends HTTP/NCC requests.
++ * CI, localhost, exact database name, mock mode and explicit ACK are mandatory
++ * BEFORE connecting or creating collections. CI tears down MongoDB afterward.
++ *
++ * CI=true GITHUB_ACTIONS=true NODE_ENV=development SMM_MODE=mock \
++ * SMM_CHECKOUT_ENABLED=false SMM_FINANCE_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_DISPATCH_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_UNKNOWN_REVIEW_QA_ENABLED=STAGING_ONLY_I_ACCEPT \
++ * SMM_FINANCE_STAGING_DB_NAME=vnhost_smm_ci_staging \
++ * MONGODB_URI='mongodb://127.0.0.1:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true' \
++ * SMM_P37_CI_ACK=EPHEMERAL_P37_MONGO_WRITES_ARE_OK \
++ * npm run smm:ci:staging
++ */
++import { randomUUID } from "node:crypto"
++import { spawnSync } from "node:child_process"
++import mongoose from "mongoose"
++import { connectDB } from "../src/lib/db"
++import { smmP37EphemeralCiAllowed } from "../src/lib/smm/ephemeral-ci-gate"
++import { SmmOrder } from "../src/models/smm-order.model"
++import { SmmProvider } from "../src/models/smm-provider.model"
++import { SmmCategory } from "../src/models/smm-category.model"
++import { SmmService } from "../src/models/smm-service.model"
++import { SmmWalletOperation } from "../src/models/smm-wallet-operation.model"
++import { SmmDispatchAttempt } from "../src/models/smm-dispatch-attempt.model"
++import { SmmDispatchReview } from "../src/models/smm-dispatch-review.model"
++import { User } from "../src/models/user.model"
++import { assertDispatchQaGate } from "../src/services/smm/dispatch-qa.service"
++
++function check(value: unknown, message: string): asserts value {
++  if (!value) throw new Error(message)
++}
++
++function smoke(name: string, file: string, args: string[], acknowledgements: Record<string, string>) {
++  console.log(`[P37] ${name}: launching synthetic MongoDB smoke (NO NCC IO)`)
++  const child = spawnSync(process.execPath, ["--import", "tsx", file, "--execute", ...args], {
++    cwd: process.cwd(), stdio: "inherit",
++    env: { ...process.env, ...acknowledgements }, timeout: 120_000,
++  })
++  if (child.error || child.status !== 0 || child.signal) {
++    throw new Error(`[P37] ${name} failed (exit=${child.status ?? "none"}, signal=${child.signal ?? "none"})`)
++  }
++  console.log(`[P37] ${name}: passed`)
++}
++
++async function main() {
++  // Use a positive --execute argument so an accidental CLI invocation never
++  // creates the disposable fixtures even if a developer copied CI flags.
++  check(smmP37EphemeralCiAllowed(process.env, process.argv.length === 3 && process.argv[2] === "--execute"),
++    "P37 refuses non-CI, non-loopback or non-ephemeral database settings")
++  // These model imports must not silently auto-create collections before the
++  // empty-database check. CI itself creates each required index explicitly.
++  mongoose.set("autoIndex", false)
++  mongoose.set("autoCreate", false)
++  await connectDB()
++  const db = mongoose.connection.db
++  check(db && db.databaseName === "vnhost_smm_ci_staging", "P37 wrong database")
++  check((await db.admin().command({ hello: 1 })).setName === "rs0", "P37 requires local rs0 replica set")
++  // Never reuse an existing QA or production database. Fixture setup is only
++  // allowed in a fresh ephemeral runner, before creating even a single index.
++  const existing = await db.listCollections({}, { nameOnly: true }).toArray()
++  check(existing.length === 0, "P37 refuses non-empty DB; start a fresh MongoDB container")
++
++  // The application itself MUST run against actual unique indexes. Creating
++  // them is part of disposable CI fixture provisioning, not the QA services.
++  for (const model of [User, SmmProvider, SmmCategory, SmmService, SmmOrder,
++    SmmWalletOperation, SmmDispatchAttempt, SmmDispatchReview]) await model.createIndexes()
++  await assertDispatchQaGate()
++
++  const nonce = randomUUID().replaceAll("-", "").slice(0, 12)
++  const users = await User.create([
++    { username: `p37_customer_${nonce}`, email: `p37_customer_${nonce}@example.invalid`,
++      password: "CI_DISABLED_AUTH_NOT_A_PASSWORD", money: 1_000_000_000, reservedMoney: 0,
++      banned: 0, admin: 0 },
++    ...["a", "b", "c"].map(label => ({
++      username: `p37_admin_${label}_${nonce}`, email: `p37_admin_${label}_${nonce}@example.invalid`,
++      password: "CI_DISABLED_AUTH_NOT_A_PASSWORD", money: 0, reservedMoney: 0,
++      banned: 0, admin: 1,
++    })),
++  ])
++  const provider = await SmmProvider.create({ name: `P37 local synthetic NCC ${nonce}`,
++    endpoint: "https://example.invalid/never-contact", encryptedApiKey: "CI_NO_PROVIDER_SECRET",
++    enabled: true, currency: "VND", fxVndPerCurrency: "1", markupBps: 2000 })
++  const category = await SmmCategory.create({ providerId: provider._id,
++    externalName: "P37 synthetic", title: "P37 synthetic", active: true })
++  const service = await SmmService.create({ providerId: provider._id,
++    categoryId: category._id, externalId: "P37-CI-1", name: "Synthetic QA only",
++    ratePerThousand: "10000", min: 1, max: 10000, type: "Default",
++    canRefill: false, canCancel: false, canDripfeed: false, visible: true, available: true })
++  const [customer, adminA, adminB, adminC] = users.map(user => String(user._id))
++  const serviceId = String(service._id)
++  // Discard the parent DB connection while the independent CLI processes run.
++  // They each connect, transact and close their own sessions.
++  await mongoose.disconnect()
++
++  for (const mode of ["accepted", "accepted-partial", "rejected", "timeout"]) {
++    smoke(`P24 ${mode}`, "scripts/smm-p24-staging-smoke.ts",
++      [customer, serviceId, "https://example.com/p37-qa-only", "100", mode],
++      { SMM_P24_E2E_ACK: "STAGING_MUTATIONS_ARE_OK" })
++  }
++  smoke("P26 concurrent reserves and rollback", "scripts/smm-p26-concurrency-rollback-smoke.ts",
++    [customer, serviceId, adminA, adminB], {
++      SMM_P26_RACE_ACK: "STAGING_P26_WRITES_ARE_OK",
++      SMM_P26_ROLLBACK_PROBE_ACK: "STAGING_P26_ROLLBACK_IS_OK",
++    })
++  smoke("P36 distinct approvers and settlement rollback", "scripts/smm-p36-unknown-review-race-rollback-smoke.ts",
++    [customer, serviceId, adminA, adminB, adminC], {
++      SMM_P36_RACE_ACK: "STAGING_P36_RACE_WRITES_ARE_OK",
++      SMM_P36_SETTLEMENT_ROLLBACK_ACK: "STAGING_P36_SETTLEMENT_ROLLBACK_IS_OK",
++    })
++
++  // Independent postcondition across ALL smoke processes (not just their logs).
++  // connectDB uses a long-lived application cache; after deliberately closing
++  // this CI parent connection, reconnect the underlying client explicitly.
++  await mongoose.connect(process.env.MONGODB_URI!)
++  const [allOrders, liveOrders, actualSupplierSends, duplicatedKeys, wallet] = await Promise.all([
++    SmmOrder.countDocuments({ qaSandbox: true }),
++    SmmOrder.countDocuments({ qaSandbox: { $ne: true } }),
++    SmmDispatchAttempt.countDocuments({ supplierRequestSent: true }),
++    SmmWalletOperation.aggregate([{ $group: { _id: "$businessKey", count: { $sum: 1 } } },
++      { $match: { count: { $gt: 1 } } }, { $limit: 1 }]),
++    User.findById(customer).select("money reservedMoney balanceReservations").lean(),
++  ])
++  check(allOrders >= 10 && liveOrders === 0 && actualSupplierSends === 0 &&
++    duplicatedKeys.length === 0 && wallet, "P37 final cross-script invariant failed")
++  const heldOrders = await SmmOrder.find({ userId: customer, qaSandbox: true,
++    status: { $in: ["RESERVED", "SUBMITTING", "UNKNOWN_UPSTREAM"] } }).select("reservedVnd").lean()
++  const heldSum = heldOrders.reduce((sum, order) => sum + order.reservedVnd, 0)
++  check(wallet.reservedMoney === heldSum, "P37 wallet reservedMoney differs from QA held orders")
++  console.log(JSON.stringify({ p37: "ephemeral-ci", mongoReplicaSet: "rs0",
++    qaOrdersAudited: allOrders, supplierCallsMade: 0, duplicateBusinessKeys: 0,
++    heldMoneyMatchesOrders: true, outcome: "PASS", productionValidated: false }, null, 2))
++}
++main().catch(error => {
++  console.error(error instanceof Error ? error.message : "P37 ephemeral integration failure")
++  process.exitCode = 1
++}).finally(async () => { await mongoose.disconnect() })
+diff --git a/src/lib/smm/ephemeral-ci-gate.ts b/src/lib/smm/ephemeral-ci-gate.ts
+new file mode 100644
+index 0000000..05e5f7b
+--- /dev/null
++++ b/src/lib/smm/ephemeral-ci-gate.ts
+@@ -0,0 +1,31 @@
++/**
++ * P37: explicit, narrowly-scoped authorization for destructive QA fixtures.
++ * Unlike a generic "staging" flag, this accepts ONE local, credential-free,
++ * disposable MongoDB replica-set URI and cannot target a remote/production DB.
++ * Pure helper, evaluated BEFORE any network connection or database mutation.
++ */
++export const SMM_P37_EPHEMERAL_DB = "vnhost_smm_ci_staging"
++export const SMM_P37_EPHEMERAL_ACK = "EPHEMERAL_P37_MONGO_WRITES_ARE_OK"
++
++export type SmmP37CiConfig = Record<string, string | undefined>
++
++export function smmP37EphemeralCiAllowed(env: SmmP37CiConfig, execute: boolean): boolean {
++  if (!execute || env.CI !== "true" || env.GITHUB_ACTIONS !== "true" ||
++      env.NODE_ENV !== "development" || env.SMM_MODE !== "mock" ||
++      env.SMM_CHECKOUT_ENABLED !== "false" ||
++      env.SMM_FINANCE_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      env.SMM_DISPATCH_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      env.SMM_UNKNOWN_REVIEW_QA_ENABLED !== "STAGING_ONLY_I_ACCEPT" ||
++      env.SMM_P37_CI_ACK !== SMM_P37_EPHEMERAL_ACK ||
++      env.SMM_FINANCE_STAGING_DB_NAME !== SMM_P37_EPHEMERAL_DB) return false
++  try {
++    // Exact equality rejects alternate hosts, embedded credentials, TLS options,
++    // SRV records, URI fragments and any unexpected query parameter.
++    const uri = new URL(env.MONGODB_URI ?? "")
++    return uri.protocol === "mongodb:" && uri.hostname === "127.0.0.1" &&
++      uri.port === "27017" && uri.username === "" && uri.password === "" &&
++      uri.pathname === `/${SMM_P37_EPHEMERAL_DB}` && uri.hash === "" &&
++      uri.searchParams.size === 2 && uri.searchParams.get("replicaSet") === "rs0" &&
++      uri.searchParams.get("directConnection") === "true"
++  } catch { return false }
++}
+diff --git a/tests/smm-p37-ephemeral-ci.test.mjs b/tests/smm-p37-ephemeral-ci.test.mjs
+new file mode 100644
+index 0000000..bcaf474
+--- /dev/null
++++ b/tests/smm-p37-ephemeral-ci.test.mjs
+@@ -0,0 +1,78 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  smmP37EphemeralCiAllowed, SMM_P37_EPHEMERAL_DB, SMM_P37_EPHEMERAL_ACK,
++} from '../src/lib/smm/ephemeral-ci-gate.ts'
++
++const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
++const good = {
++  CI:'true', GITHUB_ACTIONS:'true', NODE_ENV:'development', SMM_MODE:'mock',
++  SMM_CHECKOUT_ENABLED:'false', SMM_FINANCE_QA_ENABLED:'STAGING_ONLY_I_ACCEPT',
++  SMM_DISPATCH_QA_ENABLED:'STAGING_ONLY_I_ACCEPT',
++  SMM_UNKNOWN_REVIEW_QA_ENABLED:'STAGING_ONLY_I_ACCEPT',
++  SMM_FINANCE_STAGING_DB_NAME:SMM_P37_EPHEMERAL_DB,
++  SMM_P37_CI_ACK:SMM_P37_EPHEMERAL_ACK,
++  MONGODB_URI:`mongodb://127.0.0.1:27017/${SMM_P37_EPHEMERAL_DB}?replicaSet=rs0&directConnection=true`,
++}
++test('P37: explicit disposable CI MongoDB credentials-free URI passes', () => {
++  assert.equal(smmP37EphemeralCiAllowed(good,true),true)
++  assert.equal(smmP37EphemeralCiAllowed(good,false),false)
++})
++test('P37: every mandatory acknowledgement and mock-mode flag fails closed', () => {
++  for (const field of Object.keys(good).filter(k=>k !== 'MONGODB_URI')) {
++    assert.equal(smmP37EphemeralCiAllowed({...good,[field]:undefined},true),false,field)
++  }
++  assert.equal(smmP37EphemeralCiAllowed({...good,NODE_ENV:'production'},true),false)
++  assert.equal(smmP37EphemeralCiAllowed({...good,SMM_CHECKOUT_ENABLED:'true'},true),false)
++})
++test('P37: rejects remote/SRV/authenticated and wrong-database URIs', () => {
++  const invalid = [
++    'mongodb://mongo.internal:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true',
++    'mongodb+srv://127.0.0.1/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true',
++    'mongodb://admin:pass@127.0.0.1:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true',
++    'mongodb://127.0.0.1:27017/vnhost_production?replicaSet=rs0&directConnection=true',
++    'mongodb://localhost:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true',
++    'mongodb://127.0.0.1:27017/vnhost_smm_ci_staging?replicaSet=rs1&directConnection=true',
++    'mongodb://127.0.0.1:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=false',
++    'mongodb://127.0.0.1:27017/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true&tls=true',
++    'mongodb://127.0.0.1:27018/vnhost_smm_ci_staging?replicaSet=rs0&directConnection=true',
++    '',
++  ]
++  for (const MONGODB_URI of invalid) {
++    assert.equal(smmP37EphemeralCiAllowed({...good,MONGODB_URI},true),false,MONGODB_URI)
++  }
++})
++test('P37: fixture CI script refuses unsafe env before any database connection', () => {
++  const script=read('scripts/smm-p37-ephemeral-ci-integration.ts')
++  assert.ok(script.indexOf('smmP37EphemeralCiAllowed(')<script.indexOf('await connectDB()'))
++  assert.ok(script.indexOf('db.listCollections(')<script.indexOf('model.createIndexes()'))
++  assert.match(script,/existing\.length === 0/)
++  assert.match(script,/assertDispatchQaGate\(\)/)
++  assert.match(script,/await mongoose\.disconnect\(\)/)
++  assert.doesNotMatch(script, /fetch\(|callSmmProvider|axios\.|https\.request/)
++})
++test('P37: CI actually invokes transaction, rollback, unknown-review and checks cross-script journal',()=>{
++  const script=read('scripts/smm-p37-ephemeral-ci-integration.ts')
++  for (const source of [
++    'scripts/smm-p24-staging-smoke.ts',
++    'scripts/smm-p26-concurrency-rollback-smoke.ts',
++    'scripts/smm-p36-unknown-review-race-rollback-smoke.ts',
++  ]) assert.ok(script.includes(source),source)
++  assert.match(script,/spawnSync\(/)
++  assert.match(script,/child\.status !== 0/)
++  assert.match(script,/SmmWalletOperation\.aggregate\(/)
++  assert.match(script,/supplierRequestSent: true/)
++  assert.match(script,/heldSum/)
++})
++test('P37: dedicated workflow provisions only local replica set and tears it down',()=>{
++  const workflow=read('.github/workflows/smm-p37-ephemeral-replica-set.yml')
++  assert.match(workflow, /mongo:7 --replSet rs0 --bind_ip_all/)
++  assert.match(workflow, /127\.0\.0\.1:27017:27017/)
++  assert.match(workflow, /rs\.initiate\(/)
++  assert.match(workflow, /npm run smm:ci:staging/)
++  assert.match(workflow, /docker rm -f smm-p37-ephemeral/)
++  assert.doesNotMatch(workflow, /\$\{\{\s*secrets\./)
++  assert.equal(JSON.parse(read('package.json')).scripts['smm:ci:staging'],
++    'tsx scripts/smm-p37-ephemeral-ci-integration.ts --execute')
++})

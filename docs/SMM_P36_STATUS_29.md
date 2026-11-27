@@ -1,0 +1,55 @@
+# Trạng thái VNHOST + SMM sau P35
+
+**Tổng cộng 29 chức năng: 29 có mã triển khai một phần, 0 chưa bắt đầu, 0 đã nghiệm thu 100%, 29 còn phải hoàn thiện/nghiệm thu.** Không đồng nhất “đã có code” với “đã hoàn thành”.
+
+| Mã | Chức năng | Trạng thái và phụ thuộc nghiệm thu |
+|---|---|---|
+| C01 | NCC SMMv2 | Một phần; NCC sandbox và secrets thật chưa nghiệm thu |
+| C02 | Đồng bộ dịch vụ | Một phần; đã viết transaction nguyên tử và smoke rollback, nhưng chưa chạy trên replica set staging |
+| C03 | Giá/lợi nhuận | Một phần; đối chiếu giá vốn NCC thật chưa xong |
+| C04 | Giao diện đặt đơn | Một phần; checkout production đang tắt |
+| C05 | Thanh toán ví VNHOST | Một phần; P31 thêm kiểm tra định danh sổ ví QA; P32 siết duyệt UNKNOWN; P33 chặn hoàn tất/đọc lại nếu thiếu, trùng hoặc sai bút toán CAPTURE/RELEASE/REFUND; MongoDB staging và checkout thật chưa nghiệm thu |
+| C06 | Đối soát và hoàn tiền | Một phần; P31 siết kiểm toán tiền; P32 chặn duyệt UNKNOWN nếu sai send-intent/worker; P33 xác minh chứng cứ ví/worker trước xử lý và khi đọc lại kết quả; status NCC/hoàn tiền thực chưa nghiệm thu; P29 có audit QA hậu mãi |
+| C07 | Cancel và Refill | Một phần; P28 QA intent, P29 audit chỉ đọc; chưa gọi NCC thật |
+| C08 | Quản lý đơn SMM | Một phần; workflow admin hoàn chỉnh chưa nghiệm thu |
+| C09 | API SMMv2 đại lý | Một phần; chỉ đọc, chưa có add/cancel/refill thật |
+| C10 | Báo cáo doanh thu/lợi nhuận | Một phần; giá vốn chưa quyết toán NCC |
+| A01 | Lên lịch | Một phần; mới xem trước, chưa có worker thật |
+| A02 | Dripfeed | Một phần; chưa có batch settlement |
+| A03 | Bulk nhiều link | Một phần; chỉ xem trước |
+| A04 | AI bình luận | Một phần; bản nháp, chưa test provider thật |
+| A05 | Giá theo hạng khách | Một phần; checkout snapshot chưa nghiệm thu |
+| A06 | AI chat | Một phần; chưa test AI thật |
+| A07 | Thông báo Email/Telegram | Một phần; outbox chưa nối live |
+| A08 | Coupon/Affiliate | Một phần; chưa consume và quyết toán live |
+| A09 | Ticket nâng cao | Một phần; chưa nghiệm thu tích hợp Ticket/AI |
+| A10 | Import dữ liệu cũ | Một phần; staging chưa chạy |
+| A11 | Child Panel | Một phần; chưa cấp DNS/SSL/checkout tenant |
+| A12 | Admin API | Một phần; chỉ ghi yêu cầu rà soát QA |
+| X02 | Đa tiền tệ | Một phần; chủ yếu hiển thị trong SMM |
+| X03 | Đa ngôn ngữ | Một phần; chỉ màn hình SMM chọn lọc |
+| X04 | RBAC Admin | Một phần; chưa triển khai/kiểm chứng rộng toàn VNHOST |
+| X05 | Bảo mật phiên | Một phần; chưa ngắt mọi WebSocket đang mở |
+| X06 | Menu/theme động | Một phần; chỉ vùng SMM |
+| X07 | Log/UTM | Một phần; TTL UTM, chưa dọn toàn hệ thống |
+| X08 | Admin hỗ trợ khách | Một phần; chỉ xem khi đồng ý, chưa nghiệm thu DB/RBAC |
+
+**P31:** Bộ kiểm toán QA tài chính (C05/C06) đối chiếu thêm orderId, userId, businessKey của từng bút toán, quyền sở hữu send-intent và hai admin, kiểm tra unique index (chỉ đọc), không đổi số nghiệm thu. C02 P30 vẫn chưa chạy staging rollback. P30 vẫn không mở gửi NCC thật hay giao dịch ví production.
+
+
+**P32:** Bổ sung kiểm soát NGAY TRONG transaction duyệt UNKNOWN QA: xác thực chủ đơn/chủ ví/NCC, trạng thái worker kết thúc, dấu claim, thời điểm ghi kết quả và chưa có bút toán terminal. Lệnh duyệt lặp phải đối chiếu bút toán CAPTURE/RELEASE đã có, đúng người, đúng khoá và chỉ có một bút toán. Không mở NCC/checkout production. **Nghiệm thu vẫn 0/29.**
+
+
+**P33:** Thêm fence trong transaction QA tại `qaSimulateSmmDispatchResult` cho cả xử lý lần đầu và kết quả idempotent: định danh đơn/chủ ví/NCC; một khoản RESERVE; không có CAPTURE/RELEASE/REFUND trước khi xử lý; bằng chứng CAPTURE/RELEASE hợp lệ khi lặp; hoàn tiền PARTIAL/CANCELED hợp lệ; dấu worker và thời điểm. Bổ sung smoke staging mới (chưa chạy MongoDB thật). Không có NCC HTTP, không bật thanh toán production. **Nghiệm thu 0/29.**
+
+
+**P34:** Đã bổ sung fence tài chính cho bước cách ly worker QA `CLAIMED` bị treo; xác thực một RESERVE, không có CAPTURE/RELEASE/REFUND, đúng orderId/userId/providerId, dấu claim và thời điểm trong một transaction. Có công cụ staging chỉ đọc báo cáo worker treo và lệnh cách ly thủ công từng đơn, mặc định khóa. Chưa chạy MongoDB staging thật, NCC thật hoặc build toàn dự án. **Vẫn 0/29 nghiệm thu đầy đủ.**
+
+
+## Bổ sung P35
+
+P35 siết C05/C06: kiểm tra **toàn bộ sổ tiền** (một RESERVE, đúng chủ/đơn, không có dòng lạ) trước khi quyết toán UNKNOWN và chứng cứ REFUND/trạng thái ví khi lặp lại phê duyệt. **Chưa có thử nghiệm MongoDB staging thật hoặc NCC sandbox**, do đó **0/29 chức năng nghiệm thu đầy đủ**.
+
+## Bổ sung P36
+
+Đã bổ sung chốt kiểm tra **unique index thực tế, đầy đủ và không partial/sparse** trước giao dịch duyệt `UNKNOWN_UPSTREAM` (C05/C06), cùng fault injection sau khi ghi toàn bộ state trong transaction và staging smoke cho **3 admin: 1 đề xuất, 2 cạnh tranh phê duyệt**. Các thay đổi này mới được kiểm chứng bằng 276 kiểm thử SMM offline và 175 Marketplace; chưa chạy MongoDB replica set staging hay NCC sandbox. **Vẫn 29/29 có mã một phần, 0/29 nghiệm thu đầy đủ, 29 cần hoàn thiện/nghiệm thu.**

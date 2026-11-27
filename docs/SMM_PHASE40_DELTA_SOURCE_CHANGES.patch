@@ -1,0 +1,348 @@
+diff --git a/.github/workflows/smm-p37-ephemeral-replica-set.yml b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+--- a/.github/workflows/smm-p37-ephemeral-replica-set.yml
++++ b/.github/workflows/smm-p37-ephemeral-replica-set.yml
+@@ -1,4 +1,4 @@
+-name: SMM P39 - isolated transaction and VNHOST balance-log audit
++name: SMM P40 - isolated transaction and continuous VNHOST balance-history audit
+ on:
+   workflow_dispatch:
+   pull_request:
+@@ -62,11 +62,38 @@
+             sleep 2
+           done
+           test "$ready" -eq 1
+-      - name: Run real MongoDB transaction and P39 cross-ledger QA audit
++      - name: Run real MongoDB transaction and P40 cross-ledger continuity audit
+         run: npm run smm:ci:staging
++      - name: Preserve verified synthetic CI receipt (not a production attestation)
++        uses: actions/upload-artifact@v4
++        with:
++          name: smm-p40-ephemeral-mongo-receipt
++          path: ${{ runner.temp }}/smm-p40-mongo-ci-receipt.json
++          if-no-files-found: error
++          retention-days: 14
+       - name: Show isolated MongoDB diagnostics on failure
+         if: failure()
+         run: docker logs --tail 100 smm-p37-ephemeral || true
+       - name: Destroy ephemeral MongoDB container
+         if: always()
+         run: docker rm -f smm-p37-ephemeral || true
++  application-typecheck-build:
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    env:
++      NODE_ENV: production
++      NEXT_TELEMETRY_DISABLED: '1'
++      SMM_MODE: mock
++      SMM_CHECKOUT_ENABLED: 'false'
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++          cache: npm
++      - name: Install locked dependencies
++        run: npm ci
++      - name: Validate full application TypeScript
++        run: npm run typecheck
++      - name: Validate full Next.js production build (no checkout/NCC writes)
++        run: npm run build
+diff --git a/scripts/smm-p37-ephemeral-ci-integration.ts b/scripts/smm-p37-ephemeral-ci-integration.ts
+--- a/scripts/smm-p37-ephemeral-ci-integration.ts
++++ b/scripts/smm-p37-ephemeral-ci-integration.ts
+@@ -15,6 +15,8 @@
+  * npm run smm:ci:staging
+  */
+ import { randomUUID } from "node:crypto"
++import { writeFile } from "node:fs/promises"
++import { join } from "node:path"
+ import { spawnSync } from "node:child_process"
+ import mongoose from "mongoose"
+ import { connectDB } from "../src/lib/db"
+@@ -31,6 +33,7 @@
+ import { assertDispatchQaGate } from "../src/services/smm/dispatch-qa.service"
+ import { auditSmmP38CiSnapshot, SMM_EPHEMERAL_CI_INITIAL_MONEY } from "../src/lib/smm/ephemeral-ci-audit"
+ import { auditSmmP39CiBalanceLogs } from "../src/lib/smm/ephemeral-ci-balance-log-audit"
++import { auditSmmP40CiBalanceTrail } from "../src/lib/smm/ephemeral-ci-balance-trail"
+ 
+ function check(value: unknown, message: string): asserts value {
+   if (!value) throw new Error(message)
+@@ -159,12 +162,48 @@
+   })))
+   check(balanceLogReport.errors.length === 0,
+     `P39 VNHOST LogBalance audit failed: ${balanceLogReport.errors.join(",")}`)
+-  console.log(JSON.stringify({ p38: "full-ephemeral-ledger-audit", mongoReplicaSet: "rs0",
++  // P40: per-log arithmetic and the net sum do NOT establish a continuous
++  // balance history. Audit that all rows can form one path from the starting
++  // wallet balance to the final wallet balance, independent of timestamp ties.
++  const moneyEdges = balanceLogs.map(row => ({ moneyBefore: row.moneyBefore,
++    moneyChange: row.moneyChange, moneyAfter: row.moneyAfter }))
++  const trailReport = auditSmmP40CiBalanceTrail(snapshot.initialMoney,
++    snapshot.wallet.money, moneyEdges)
++  check(trailReport.errors.length === 0,
++    `P40 VNHOST balance-history continuity failed: ${trailReport.errors.join(",")}`)
++  // Negative control: a corrupted but arithmetically valid log can pass P39.
++  // Make a memory-only copy (NEVER a database write) and verify P40 detects it.
++  check(moneyEdges.length > 0, "P40 requires captured QA balance history")
++  const forgedEdges = moneyEdges.map((row, index) => index === 0 ? {
++    ...row, moneyBefore: row.moneyBefore + 100_000_000,
++    moneyAfter: row.moneyAfter + 100_000_000,
++  } : row)
++  const forgedReport = auditSmmP40CiBalanceTrail(snapshot.initialMoney,
++    snapshot.wallet.money, forgedEdges)
++  check(forgedReport.errors.includes("CI_BALANCE_TRAIL_DISCONNECTED") ||
++    forgedReport.errors.includes("CI_BALANCE_TRAIL_BROKEN_LINK") ||
++    forgedReport.errors.includes("CI_BALANCE_TRAIL_ENDPOINT_MISSING"),
++    "P40 negative continuity control was not detected")
++  // Persist an auditable GitHub Actions receipt ONLY after every check passed.
++  // A PASS in stdout without an artifact cannot independently establish that
++  // MongoDB CI executed. Never include credentials, customer data or URLs.
++  const runnerTemp = process.env.RUNNER_TEMP
++  const commitSha = process.env.GITHUB_SHA
++  const runId = process.env.GITHUB_RUN_ID
++  check(Boolean(runnerTemp && /^[a-f\d]{40}$/i.test(commitSha ?? "") &&
++    /^\d+$/.test(runId ?? "")), "P40 requires GitHub Actions receipt context")
++  const receipt = { schema: "smm-p40-ephemeral-ci-receipt-v1", commitSha,
++    runId, mongoReplicaSet: "rs0", syntheticDb: "vnhost_smm_ci_staging",
+     qaOrdersAudited: report.auditedOrders, journalRowsAudited: report.auditedOperations,
+-    supplierCallsMade: 0, vnhostBalanceLogsAudited: balanceLogReport.checkedLogs,
++    vnhostBalanceLogsAudited: balanceLogReport.checkedLogs,
++    continuousBalanceHistoryAudited: trailReport.checkedLogs,
++    negativeContinuityControlDetected: true, supplierCallsMade: 0,
+     expectedMoney: report.expectedMoney,
+     expectedReservedMoney: report.expectedReservedMoney,
+-    outcome: "PASS", productionValidated: false }, null, 2))
++    outcome: "PASS", productionValidated: false }
++  await writeFile(join(runnerTemp!, "smm-p40-mongo-ci-receipt.json"),
++    JSON.stringify(receipt, null, 2) + "\n", { flag: "wx", mode: 0o600 })
++  console.log(JSON.stringify(receipt, null, 2))
+ }
+ main().catch(error => {
+   console.error(error instanceof Error ? error.message : "P37 ephemeral integration failure")
+diff --git a/src/lib/smm/ephemeral-ci-balance-trail.ts b/src/lib/smm/ephemeral-ci-balance-trail.ts
+new file mode 100644
+--- /dev/null
++++ b/src/lib/smm/ephemeral-ci-balance-trail.ts
+@@ -0,0 +1,90 @@
++/**
++ * P40: independent, order-agnostic balance-history continuity audit.
++ *
++ * P39 checks each VNHOST LogBalance row and its total against SMM financial
++ * operations, but self-consistent, mislinked moneyBefore/moneyAfter pairs can
++ * still hide a discontinuity. A genuine sequence of balance mutations must
++ * form a directed Euler trail from the CI wallet's initial money to its final
++ * money, using EVERY log exactly once.
++ *
++ * We check the Euler degree conditions and weak connectivity instead of
++ * sorting createdAt. Concurrent MongoDB transactions may have equal/overlap-
++ * ping timestamps even when their wallet writes are correctly serialized.
++ * No I/O, side effects, balance modification, or NCC calls.
++ */
++export type P40BalanceEdge = {
++  moneyBefore: number
++  moneyChange: number
++  moneyAfter: number
++}
++export type P40BalanceTrailAudit = {
++  checkedLogs: number
++  checkedBalances: number
++  netChange: number
++  errors: string[]
++}
++
++export function auditSmmP40CiBalanceTrail(
++  initialMoney: number,
++  finalMoney: number,
++  logs: readonly P40BalanceEdge[],
++): P40BalanceTrailAudit {
++  const errors = new Set<string>()
++  const issue = (code: string) => { errors.add(code) }
++  if (!Number.isSafeInteger(initialMoney) || initialMoney < 0 ||
++      !Number.isSafeInteger(finalMoney) || finalMoney < 0 ||
++      logs.length > 1_500) issue("CI_BALANCE_TRAIL_INPUT_INVALID")
++
++  const incoming = new Map<number, number>()
++  const outgoing = new Map<number, number>()
++  const connected = new Map<number, Set<number>>()
++  let netChange = 0
++  let acceptedEdges = 0
++  for (const row of logs) {
++    if (![row.moneyBefore, row.moneyChange, row.moneyAfter].every(Number.isSafeInteger) ||
++        row.moneyBefore < 0 || row.moneyAfter < 0 || row.moneyChange === 0 ||
++        row.moneyBefore + row.moneyChange !== row.moneyAfter) {
++      issue("CI_BALANCE_TRAIL_EDGE_INVALID")
++      continue
++    }
++    netChange += row.moneyChange
++    acceptedEdges += 1
++    outgoing.set(row.moneyBefore, (outgoing.get(row.moneyBefore) ?? 0) + 1)
++    incoming.set(row.moneyAfter, (incoming.get(row.moneyAfter) ?? 0) + 1)
++    if (!connected.has(row.moneyBefore)) connected.set(row.moneyBefore, new Set())
++    if (!connected.has(row.moneyAfter)) connected.set(row.moneyAfter, new Set())
++    connected.get(row.moneyBefore)!.add(row.moneyAfter)
++    connected.get(row.moneyAfter)!.add(row.moneyBefore)
++  }
++  if (!Number.isSafeInteger(netChange) || initialMoney + netChange !== finalMoney) {
++    issue("CI_BALANCE_TRAIL_NET_CHANGE")
++  }
++  if (acceptedEdges !== logs.length) issue("CI_BALANCE_TRAIL_INCOMPLETE")
++  // An empty history is valid only when the wallet has not changed.
++  if (acceptedEdges > 0) {
++    const reachable = new Set<number>([initialMoney])
++    const todo = [initialMoney]
++    while (todo.length > 0) {
++      const node = todo.pop()!
++      for (const neighbor of connected.get(node) ?? []) {
++        if (!reachable.has(neighbor)) { reachable.add(neighbor); todo.push(neighbor) }
++      }
++    }
++    if (reachable.size !== connected.size) issue("CI_BALANCE_TRAIL_DISCONNECTED")
++    for (const balance of connected.keys()) {
++      const actual = (outgoing.get(balance) ?? 0) - (incoming.get(balance) ?? 0)
++      const expected = initialMoney === finalMoney ? 0 :
++        balance === initialMoney ? 1 : balance === finalMoney ? -1 : 0
++      if (actual !== expected) issue("CI_BALANCE_TRAIL_BROKEN_LINK")
++    }
++    if (!connected.has(initialMoney) || !connected.has(finalMoney)) {
++      issue("CI_BALANCE_TRAIL_ENDPOINT_MISSING")
++    }
++  }
++  return {
++    checkedLogs: logs.length,
++    checkedBalances: connected.size,
++    netChange,
++    errors: [...errors].sort(),
++  }
++}
+diff --git a/tests/smm-p40-balance-trail.test.mjs b/tests/smm-p40-balance-trail.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/smm-p40-balance-trail.test.mjs
+@@ -0,0 +1,127 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { auditSmmP40CiBalanceTrail } from '../src/lib/smm/ephemeral-ci-balance-trail.ts'
++import { auditSmmP39CiBalanceLogs } from '../src/lib/smm/ephemeral-ci-balance-log-audit.ts'
++
++const from = 1_000
++const edges = () => [
++  {moneyBefore:1000,moneyChange:-100,moneyAfter:900},
++  {moneyBefore:900,moneyChange:-100,moneyAfter:800},
++  {moneyBefore:800,moneyChange:40,moneyAfter:840},
++  {moneyBefore:840,moneyChange:100,moneyAfter:940},
++]
++const check = (rows,initial=from,final=940) => auditSmmP40CiBalanceTrail(initial,final,rows)
++const contains = (rows, code, initial=from, final=940) =>
++  assert.ok(check(rows,initial,final).errors.includes(code),`${code}: ${check(rows,initial,final).errors}`)
++
++test('P40 accepts a continuous debit/refund history across multiple orders', () => {
++  assert.deepEqual(check(edges()).errors,[])
++  assert.equal(check(edges()).checkedLogs,4)
++  assert.equal(check(edges()).netChange,-60)
++})
++test('P40 accepts rows in arbitrary query order, including tied MongoDB timestamps', () => {
++  const rows=edges()
++  assert.deepEqual(check([rows[3],rows[1],rows[0],rows[2]]).errors,[])
++})
++test('P40 rejects a self-consistent but detached row without changing net money', () => {
++  const rows=edges()
++  rows[0]={...rows[0],moneyBefore:5000,moneyAfter:4900}
++  contains(rows,'CI_BALANCE_TRAIL_DISCONNECTED')
++  contains(rows,'CI_BALANCE_TRAIL_BROKEN_LINK')
++  assert.equal(rows.reduce((sum,row)=>sum+row.moneyChange,0),-60)
++})
++test('P40 rejects a detached negative/positive cycle even though wallet total is right', () => {
++  const rows=edges()
++  rows[1]={...rows[1],moneyBefore:6000,moneyAfter:5900}
++  rows[3]={...rows[3],moneyBefore:5900,moneyAfter:6000}
++  contains(rows,'CI_BALANCE_TRAIL_DISCONNECTED')
++})
++test('P40 catches impossible branching with valid row arithmetic and exact net total', () => {
++  const rows=edges()
++  rows[1]={...rows[1],moneyBefore:1000,moneyAfter:900}
++  contains(rows,'CI_BALANCE_TRAIL_BROKEN_LINK')
++})
++test('P40 detects wrong final wallet money', () => contains(edges(),'CI_BALANCE_TRAIL_NET_CHANGE',1000,941))
++test('P40 rejects negative balances, non-integers and zero movements', () => {
++  const samples=[
++    {moneyBefore:-1,moneyChange:-100,moneyAfter:-101},
++    {moneyBefore:900,moneyChange:-0.5,moneyAfter:899.5},
++    {moneyBefore:900,moneyChange:0,moneyAfter:900},
++  ]
++  for(const row of samples) contains([...edges(),row],'CI_BALANCE_TRAIL_EDGE_INVALID')
++})
++test('P40 detects a missing edge even if all remaining rows individually balance', () => {
++  const rows=edges();rows.splice(2,1)
++  contains(rows,'CI_BALANCE_TRAIL_NET_CHANGE')
++})
++test('P40 empty history is allowed only for an unchanged wallet', () => {
++  assert.deepEqual(check([],1000,1000).errors,[])
++  contains([],'CI_BALANCE_TRAIL_NET_CHANGE',1000,999)
++})
++test('P40 supports a fully refunded history with the same initial/final money', () => {
++  const rows=[{moneyBefore:1000,moneyChange:-100,moneyAfter:900},
++    {moneyBefore:900,moneyChange:100,moneyAfter:1000}]
++  assert.deepEqual(check(rows,1000,1000).errors,[])
++})
++test('P40 rejects oversized or unsafe financial histories', () => {
++  contains(Array.from({length:1501},()=>edges()[0]),'CI_BALANCE_TRAIL_INPUT_INVALID')
++  contains(edges(),'CI_BALANCE_TRAIL_INPUT_INVALID',Number.MAX_SAFE_INTEGER+1,940)
++})
++test('P40 closes a real P39 false-negative: correct journal, amounts and net, broken balance path', () => {
++  const oid=i=>i.toString(16).padStart(24,'0')
++  const orderA=oid(1), orderB=oid(2), userId=oid(3)
++  const snapshot={expectedUserId:userId, initialMoney:1000,wallet:{money:900},
++    orders:[{id:orderA,chargedVnd:100,refundedVnd:0},
++            {id:orderB,chargedVnd:100,refundedVnd:100}],
++    operations:[
++      {orderId:orderA,kind:'CAPTURE',status:'APPLIED',amountVnd:100},
++      {orderId:orderB,kind:'CAPTURE',status:'APPLIED',amountVnd:100},
++      {orderId:orderB,kind:'REFUND',status:'APPLIED',amountVnd:100},
++    ]}
++  const logs=[
++    {userId,content:`SMM QA CAPTURE ${orderA}`,moneyBefore:1000,moneyChange:-100,moneyAfter:900},
++    {userId,content:`SMM QA CAPTURE ${orderB}`,moneyBefore:900,moneyChange:-100,moneyAfter:800},
++    {userId,content:`SMM QA REFUND ${orderB}`,moneyBefore:800,moneyChange:100,moneyAfter:900},
++  ]
++  assert.deepEqual(auditSmmP39CiBalanceLogs(snapshot,logs).errors,[])
++  const corrupt=structuredClone(logs)
++  corrupt[0].moneyBefore+=10000
++  corrupt[0].moneyAfter+=10000
++  assert.deepEqual(auditSmmP39CiBalanceLogs(snapshot,corrupt).errors,[])
++  contains(corrupt,'CI_BALANCE_TRAIL_DISCONNECTED',1000,900)
++})
++test('P40 final CI runner verifies continuity and memory-only negative control before PASS', () => {
++  const source=readFileSync(new URL('../scripts/smm-p37-ephemeral-ci-integration.ts',import.meta.url),'utf8')
++  assert.ok(source.indexOf('auditSmmP40CiBalanceTrail(')<source.indexOf('outcome: "PASS"'))
++  assert.ok(source.indexOf('negative continuity control was not detected')<source.indexOf('outcome: "PASS"'))
++  assert.match(source,/negativeContinuityControlDetected: true/)
++  assert.doesNotMatch(source,/updateOne\(|deleteOne\(|dropDatabase\(|fetch\(/)
++})
++test('P40 CI receipt is written only after all three ledger/history audits and negative control', () => {
++  const source=readFileSync(new URL('../scripts/smm-p37-ephemeral-ci-integration.ts',import.meta.url),'utf8')
++  const markers=[
++    'check(report.errors.length === 0',
++    'check(balanceLogReport.errors.length === 0',
++    'check(trailReport.errors.length === 0',
++    'P40 negative continuity control was not detected',
++    'await writeFile(',
++    'console.log(JSON.stringify(receipt, null, 2))',
++  ]
++  const positions=markers.map(marker=>source.indexOf(marker))
++  assert.ok(positions.every(n=>n>=0),`missing markers: ${positions}`)
++  assert.ok(positions.every((n,i)=>i===0||n>positions[i-1]),'Receipt must be written after all checks')
++  assert.match(source,/smm-p40-mongo-ci-receipt\.json/)
++  assert.match(source,/flag: "wx", mode: 0o600/)
++  assert.match(source,/productionValidated: false/)
++})
++test('P40 GitHub Actions uploads receipt and separately checks TypeScript and Next.js build', () => {
++  const yaml=readFileSync(new URL('../.github/workflows/smm-p37-ephemeral-replica-set.yml',import.meta.url),'utf8')
++  assert.match(yaml,/actions\/upload-artifact@v4/)
++  assert.match(yaml,/if-no-files-found: error/)
++  assert.match(yaml,/smm-p40-mongo-ci-receipt\.json/)
++  assert.match(yaml,/application-typecheck-build:/)
++  assert.match(yaml,/run: npm run typecheck/)
++  assert.match(yaml,/run: npm run build/)
++  assert.doesNotMatch(yaml,/\$\{\{\s*secrets\./)
++})
